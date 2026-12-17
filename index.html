@@ -798,7 +798,12 @@ var CONTRACT = {
         { k: 'enlace_codigo', t: 'text', calc: true, d: 'Código del enlace del presupuesto. No compartir fuera del enlace.' },
         { k: 'respuesta', t: 'text', calc: true, d: 'Última respuesta del cliente (Autorizo, No autorizo, Consulta).' },
         { k: 'respuesta_detalle', t: 'long', calc: true, d: 'Quién respondió, cuándo, mensaje y opcionales aceptados.' },
-        { k: 'cerrado_en', t: 'datetime', calc: true, d: 'Cuándo se confirmó la autorización o el rechazo.' }
+        { k: 'cerrado_en', t: 'datetime', calc: true, d: 'Cuándo se confirmó la autorización o el rechazo.' },
+        { k: 'fondo', t: 'money', d: '1.35: fondo para compras y trabajos adicionales (anticipo), monto final a transferir. No es un cobro: cuando llega el pago, lo que sobra queda a favor del cliente.' },
+        { k: 'fondo_texto', t: 'text', d: '1.35: cómo se explica el fondo al cliente. Vacío = "Fondo para compras y trabajos adicionales (anticipo, se rinde con boletas y facturas)".' },
+        { k: 'incluir_saldo', t: 'bool', d: '1.35: Sí = la página suma el saldo pendiente de las cuentas anteriores del cliente (del control económico al publicar) en el total a transferir.' },
+        { k: 'resumen_saldo', t: 'money', calc: true, d: 'Saldo de cuentas anteriores al publicar (positivo = debe; negativo = a favor).' },
+        { k: 'resumen_saldo_al', t: 'date', calc: true, d: 'Fecha del saldo publicado.' }
       ]
     },
     PRESUPUESTO_ITEMS: {
@@ -3347,12 +3352,22 @@ function presupuestoContenido_(ctx, ps) {
       return o;
     }),
     iva_pct: iva, totales: presupuestoTotales_(items, iva, acept || undefined),
+    resumen: presupuestoResumen_(ps),
     cobro: cobroPublico_(ctx, ps.cobro), taller: TALLER_PUBLICO
   };
 }
+var FONDO_TEXTO = 'Fondo para compras y trabajos adicionales (anticipo, se rinde con boletas y facturas)';
+/** 1.35: resumen a transferir (saldo de cuentas anteriores congelado al publicar + fondo). null si no hay nada que sumar. */
+function presupuestoResumen_(ps) {
+  var fondo = Number(ps.fondo) || 0, conSaldo = ps.incluir_saldo === true && !isEmpty_(ps.resumen_saldo_al);
+  if (!fondo && !conSaldo) return null;
+  var r = { fondo: fondo, fondo_texto: fondo ? String(ps.fondo_texto || FONDO_TEXTO) : '' };
+  if (conSaldo) { r.saldo = Number(ps.resumen_saldo) || 0; r.saldo_al = String(ps.resumen_saldo_al); }
+  return r;
+}
 /** Lo que el cliente aceptaría (sin fechas ni estado): sirve para saber si la BASE cambió después de publicar. */
 function presupuestoHuellaCliente_(c) {
-  return historialSha_(stableJson_({ titulo: c.titulo, diagnostico: c.diagnostico, condiciones: c.condiciones, vehiculo: c.vehiculo, cobro: c.cobro,
+  return historialSha_(stableJson_({ titulo: c.titulo, diagnostico: c.diagnostico, condiciones: c.condiciones, vehiculo: c.vehiculo, cobro: c.cobro, resumen: c.resumen ? { f: c.resumen.fondo, t: c.resumen.fondo_texto, s: c.resumen.saldo_al ? true : false } : null,
     items: (c.items || []).map(function (x) { var a = [x.id, x.tipo, x.descripcion, x.cantidad, x.unidad, x.precio_unitario, x.total, x.opcional === true]; if (x.alternativa) a.push(String(x.alternativa)); if (x.etapa) a.push('E:' + String(x.etapa)); return a; }) }));
 }
 /** Último contenido publicado del presupuesto (o null). */
@@ -3403,8 +3418,9 @@ function presupuestoGuardar_(ctx, p) {
   requireAdmin_(ctx);
   var h = p.presupuesto || {}, items = Array.isArray(p.items) ? p.items : [], warnings = [];
   if (items.length > 80) fail_('VALOR_INVALIDO', 'Máximo 80 ítems por presupuesto.');
-  var campos = ['trabajo_id', 'titulo', 'diagnostico', 'condiciones', 'validez_dias', 'cobro', 'notas'];
+  var campos = ['trabajo_id', 'titulo', 'diagnostico', 'condiciones', 'validez_dias', 'cobro', 'notas', 'fondo', 'fondo_texto', 'incluir_saldo'];
   var datos = {}; campos.forEach(function (k) { if (h[k] !== undefined) datos[k] = h[k]; });
+  if (!isEmpty_(datos.fondo) && Number(datos.fondo) < 0) fail_('VALOR_INVALIDO', 'El fondo no puede ser negativo.');
   var ps;
   if (isEmpty_(h.id)) {
     var r = insertRow_(ctx, 'PRESUPUESTOS', datos, { opId: p.op_id });
@@ -3453,9 +3469,17 @@ function presupuestoPublicar_(ctx, p) {
   var pub = historialPublico_(ctx), ahora = now_(ctx);
   var validez = isEmpty_(ps.validez_dias) ? cfgEntero_(ctx, 'presupuesto_validez_dias', 15, 1, 365) : Number(ps.validez_dias);
   var codigo = isEmpty_(ps.enlace_codigo) ? historialCodigoNuevo_() : ps.enlace_codigo;
+  // 1.35: el saldo de cuentas anteriores se congela al publicar (solo si el control económico cuadra).
+  var resumen = { resumen_saldo: '', resumen_saldo_al: '' };
+  if (ps.incluir_saldo === true) {
+    var cliS = mustGet_(ctx, 'CLIENTES', ps.cliente_id, 'Cliente'), prob = cuentaProblema_(ctx, cliS);
+    if (prob) fail_('CUENTA_NO_CUADRA', 'No se puede sumar el saldo de cuentas anteriores: ' + prob + ' Corrígelo o desmarca "Incluir saldo".');
+    var tce = vistaControlEconomico_(ctx, { cliente_id: cliS.id }).data.totales;
+    resumen = { resumen_saldo: (tce.cobrado_confirmado || 0) - (tce.pagado_confirmado || 0), resumen_saldo_al: today_(ctx) };
+  }
   ctx._presupuestoAccion = true;
   try {
-    ps = sysUpdate_(ctx, 'PRESUPUESTOS', ps.id, { estado: 'Publicado', enlace_codigo: codigo, vence_en: sumarDias_(today_(ctx), validez), publicado_en: ahora }, 'Presupuesto publicado');
+    ps = sysUpdate_(ctx, 'PRESUPUESTOS', ps.id, Object.assign({ estado: 'Publicado', enlace_codigo: codigo, vence_en: sumarDias_(today_(ctx), validez), publicado_en: ahora }, resumen), 'Presupuesto publicado');
     enlaceAsegurar_(pub, ps.id, PRESUPUESTO_TIPO, codigo, ahora);
     var r = contenidoPublicar_(ctx, pub, ps.id, PRESUPUESTO_TIPO, presupuestoContenido_(ctx, ps));
     sysUpdate_(ctx, 'PRESUPUESTOS', ps.id, { revision: r.revision }, 'Revisión publicada');
@@ -6763,6 +6787,11 @@ function editorPresupuesto(x){
     '<label class="f"><span>Condiciones (garantía, plazo, abono)</span><textarea class="i" id="psCond" rows="3">' + esc(p.condiciones || '') + '</textarea></label>' +
     '<label class="f"><span>Validez (días; vacío = la de Ajustes)</span><input class="i" id="psVal" inputmode="numeric" value="' + esc(p.validez_dias == null ? '' : p.validez_dias) + '"></label>' +
     '<div class="f"><span>Medios de pago a mostrar</span>' + ((PSU.cobros || []).length ? PSU.cobros.map(function(c){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="psCobro" value="' + esc(c.codigo) + '"' + (cobro.indexOf(c.codigo) >= 0 ? ' checked' : '') + '> ' + esc(c.nombre) + '</label>'; }).join('') : '<p class="s" style="margin:0">No hay medios de cobro. Agrégalos en Web → Medios de cobro.</p>') + '</div>' +
+    '<div class="f"><span>Resumen a transferir (una sola transferencia)</span>' +
+      '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" id="psSaldo"' + (p.incluir_saldo === true ? ' checked' : '') + '> Sumar el saldo pendiente de cuentas anteriores del cliente (se toma del control económico al publicar)</label>' +
+      (p.resumen_saldo_al ? '<p class="s" style="margin:0">Publicado con saldo ' + pesos(p.resumen_saldo) + ' al ' + esc(fmtFecha(p.resumen_saldo_al)) + '.</p>' : '') + '</div>' +
+    '<label class="f"><span>Fondo para compras y trabajos adicionales (anticipo, monto final a transferir; no es un cobro: lo que sobra queda a favor)</span><input class="i" id="psFondo" inputmode="numeric" value="' + esc(p.fondo == null ? '' : p.fondo) + '" placeholder="Vacío = sin fondo"></label>' +
+    '<label class="f"><span>Texto del fondo para el cliente</span><input class="i" id="psFondoTxt" maxlength="160" value="' + esc(p.fondo_texto || '') + '" placeholder="Fondo para compras y trabajos adicionales (anticipo, se rinde con boletas y facturas)"></label>' +
     '<label class="f"><span>Notas internas (no se publican)</span><textarea class="i" id="psNotas" rows="2">' + esc(p.notas || '') + '</textarea></label></div>' +
     '<h3 style="margin:14px 0 6px">Ítems</h3><div id="psItems"></div>' +
     '<button class="btn" type="button" data-act="ps-item" style="margin-bottom:10px">+ Agregar ítem</button>' +
@@ -6834,7 +6863,8 @@ function guardarPresupuesto(btn, luego){
   if (!$('psTit').value.trim()) { toast('Escribe el título.', 'err'); return Promise.reject(); }
   if (PSU.items.some(function(it){ return !it.descripcion; })) { toast('Cada ítem necesita descripción.', 'err'); return Promise.reject(); }
   var cab = { trabajo_id: p.trabajo_id, titulo: $('psTit').value.trim(), diagnostico: $('psDiag').value.trim(), condiciones: $('psCond').value.trim(), validez_dias: $('psVal').value.trim() === '' ? '' : Number($('psVal').value), notas: $('psNotas').value.trim(),
-    cobro: Array.prototype.map.call(document.querySelectorAll('.psCobro:checked'), function(c){ return c.value; }).join(',') };
+    cobro: Array.prototype.map.call(document.querySelectorAll('.psCobro:checked'), function(c){ return c.value; }).join(','),
+    incluir_saldo: $('psSaldo').checked, fondo: $('psFondo').value.replace(/[^\d]/g, '') === '' ? '' : Number($('psFondo').value.replace(/[^\d]/g, '')), fondo_texto: $('psFondoTxt').value.trim() };
   if (p.id) { cab.id = p.id; cab.version = p.version; delete cab.trabajo_id; }
   var items = PSU.items.map(function(it, i){
     var o = { orden: i + 1, tipo: it.tipo, descripcion: it.descripcion, cantidad: it.cantidad, catalogo_id: it.catalogo_id, costo_unitario: it.costo_unitario, margen_pct: it.margen_pct, precio_unitario: it.precio_unitario, opcional: it.opcional, alternativa: it.alternativa || '', etapa: it.etapa || '' };
@@ -7644,5 +7674,9 @@ arrancar();
 })();
 </script>
 <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { scope: './' }).catch(function () {});</script>
+<script>/* 1.35: corrector ortográfico en español en todos los campos de texto (lo pone el navegador o el teclado). */
+(function () { function on(e) { var el = e.target; if (!el || !el.tagName) return; var t = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && /^(text|search|)$/.test(el.type || '') && el.getAttribute('inputmode') !== 'numeric' && el.getAttribute('inputmode') !== 'decimal');
+  if (!t || el.hasAttribute('data-sinorto')) return; el.spellcheck = true; el.setAttribute('lang', 'es'); el.setAttribute('autocorrect', 'on'); if (!el.hasAttribute('autocapitalize')) el.setAttribute('autocapitalize', 'sentences'); }
+  document.addEventListener('focusin', on, true); })();</script>
 </body>
 </html>
