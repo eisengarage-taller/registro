@@ -490,7 +490,8 @@ var CONTRACT = {
         { k: 'fuente', t: 'text' },
         { k: 'notas', t: 'long' },
         { k: 'factura', t: 'enum', e: 'factura_concepto', d: '1.36: Se factura (queda en "Por facturar" hasta que una factura o boleta emitida lo cubra), No se factura (compra por encargo, reembolso) o Por definir (vacío).' },
-        { k: 'grupo_cliente', t: 'text', d: '1.36: texto que ve el cliente en su estado de cuenta. Los cobros del mismo cliente con el mismo texto salen juntos en una sola línea (el detalle queda interno). Vacío = la descripción.' }
+        { k: 'grupo_cliente', t: 'text', d: '1.36: texto que ve el cliente en su estado de cuenta. Los cobros del mismo cliente con el mismo texto salen juntos en una sola línea (el detalle queda interno). Vacío = la descripción.' },
+        { k: 'nota_cliente', t: 'text', d: '1.36.3: nota que el cliente ve junto al cobro (ej. "Importación en curso: monto provisorio"). Si un abono cubre un cobro con nota, sale "Pendiente de cierre".' }
       ]
     },
     PAGOS: {
@@ -2558,6 +2559,7 @@ function vistaClientes_(ctx, p) {
     var top = vs[0] || null;
     return {
       cliente_id: c.id, codigo: c.codigo, nombre: c.nombre, tipo: c.tipo, estado: c.estado,
+      portal_url: isEmpty_(c.portal_codigo) || isEmpty_(ctx.config && ctx.config.publico_url_base) ? '' : enlaceUrl_(ctx, 'portal', c.portal_codigo), // 1.36.5
       ultima_fecha: top ? top.ultima_fecha : '', en_curso: vs.reduce(function (s, v) { return s + v.en_curso; }, 0),
       pendientes_vigentes: vs.reduce(function (s, v) { return s + v.pendientes_vigentes; }, 0),
       contactos: contactos.filter(function (k) { return k.cliente_id === c.id; }).map(function (k) { return { nombre: k.nombre, tipo: k.tipo, telefono: k.telefono, correo: k.correo }; }),
@@ -3690,16 +3692,20 @@ function cuentaContenido_(ctx, c, vence) {
   var det = {}; (ce.conceptos || []).forEach(function (x) { det[x.concepto_id] = x; });
   var cons = activeRows_(ctx, 'CONCEPTOS').filter(function (x) { return x.cliente_id === c.id && x.aportante === 'Taller' && x.etapa === 'Confirmado'; });
   // 1.36: los cobros con el mismo "grupo_cliente" salen juntos en una línea; el detalle queda interno.
+  var pagado_ = function (x) { var d = det[x.id]; return d ? d.por_cubrir === 0 : false; };
+  // 1.36.2: lo pagado y lo pendiente de un mismo trabajo (o de "Otros cobros") van en líneas separadas,
+  // para que "Pendiente de pago" muestre solo lo que falta pagar.
   var porTrabajo = {}, orden = [];
   cons.forEach(function (x) {
     var g = String(x.grupo_cliente || '').trim();
-    var k = g ? 'g:' + g : (x.trabajo_id || '');
+    var k = (g ? 'g:' + g : 't:' + (x.trabajo_id || '')) + '|' + (pagado_(x) ? 'p' : 'a');
     if (!porTrabajo[k]) { porTrabajo[k] = []; orden.push(k); }
     porTrabajo[k].push(x);
   });
-  var pagado_ = function (x) { var d = det[x.id]; return d ? d.por_cubrir === 0 : false; };
+  var abonado_ = function (xs) { return xs.reduce(function (s, x) { var d = det[x.id]; return s + (d ? d.imputado || 0 : 0); }, 0); };
   var trabajos = orden.map(function (k) {
-    var xs = porTrabajo[k], saldado = xs.every(pagado_);
+    var xs = porTrabajo[k], saldado = xs.every(pagado_), abonado = abonado_(xs);
+    k = k.replace(/\|[pa]$/, '');
     if (k.indexOf('g:') === 0) {
       var tot = sumBy_(xs, 'monto_cliente'), fecha = '', vehs = [];
       xs.forEach(function (x) {
@@ -3707,15 +3713,30 @@ function cuentaContenido_(ctx, c, vence) {
         var f = t ? localDate_(t.fecha_fin || t.fecha_inicio || '') : localDate_(x.creado_en || '');
         if (f > fecha) fecha = f;
       });
-      return { codigo: '', fecha: fecha, descripcion: k.slice(2), vehiculo: '', cobros: [{ descripcion: k.slice(2), monto: tot }], total: tot, saldado: saldado };
+      var notaG = xs.map(function (x) { return String(x.nota_cliente || '').trim(); }).filter(Boolean)[0] || '';
+      var cg = { descripcion: k.slice(2), monto: tot }; if (notaG) cg.nota = notaG.slice(0, 160);
+      return { codigo: '', fecha: fecha, descripcion: k.slice(2), vehiculo: '', cobros: [cg], total: tot, saldado: saldado, abonado: abonado };
     }
+    k = k.slice(2);
     var t = k ? getRow_(ctx, 'TRABAJOS', k) : null, e = t ? getRow_(ctx, 'EQUIPOS', t.equipo_id) : null;
-    var cobros = xs.map(function (x) { return { descripcion: x.descripcion, monto: Number(x.monto_cliente) || 0 }; });
+    var cobros = xs.map(function (x) { var o = { descripcion: x.descripcion, monto: Number(x.monto_cliente) || 0 }; var n = String(x.nota_cliente || '').trim(); if (n) o.nota = n.slice(0, 160); return o; });
     var fechaT = t ? localDate_(t.fecha_fin || t.fecha_inicio || t.creado_en || '') : xs.reduce(function (m, x) { var f = localDate_(x.creado_en || ''); return f > m ? f : m; }, '');
-    return { codigo: t ? t.codigo : '', fecha: fechaT, descripcion: t ? sinPatente_(t.descripcion, e && e.patente) : 'Otros cobros', vehiculo: e ? [sinPatente_(e.nombre_corto, e.patente, true), patenteMascara_(e.patente)].filter(Boolean).join(' · ') : '', cobros: cobros, total: sumBy_(cobros, 'monto'), saldado: saldado };
+    return { codigo: t ? t.codigo : '', fecha: fechaT, descripcion: t ? sinPatente_(t.descripcion, e && e.patente) : 'Otros cobros', vehiculo: e ? [sinPatente_(e.nombre_corto, e.patente, true), patenteMascara_(e.patente)].filter(Boolean).join(' · ') : '', cobros: cobros, total: sumBy_(cobros, 'monto'), saldado: saldado, abonado: abonado };
   }).sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0; });
+  // 1.36.1: cada pago con lo que cubrió (como lo ve el cliente) y lo que quedó a su favor.
+  var consById = {}; cons.forEach(function (x) { consById[x.id] = x; });
+  var impsCli = activeRows_(ctx, 'IMPUTACIONES').filter(function (i) { return i.cliente_id === c.id; });
   var pagos = activeRows_(ctx, 'PAGOS').filter(function (x) { return x.cliente_id === c.id && x.confirmado === true; }).map(function (x) {
-    return { fecha: /^\d{4}-\d{2}-\d{2}$/.test(String(x.fecha)) ? String(x.fecha) : localDate_(x.fecha), monto: Number(x.monto) || 0, medio: x.medio || '' };
+    var cub = {}, cubOrden = [], usado = 0, cierre = false;
+    impsCli.filter(function (i) { return i.pago_id === x.id; }).forEach(function (i) {
+      var co = consById[i.concepto_id]; var m = Number(i.monto) || 0; usado += m;
+      var d = co ? (String(co.grupo_cliente || '').trim() || co.descripcion) : 'Otros cobros';
+      if (!cub[d]) { cub[d] = { descripcion: d, monto: 0 }; cubOrden.push(d); }
+      cub[d].monto += m;
+      var n = co ? String(co.nota_cliente || '').trim() : '';
+      if (n) { cierre = true; if (!cub[d].nota) cub[d].nota = n.slice(0, 160); }
+    });
+    return { pendiente_cierre: cierre, fecha: /^\d{4}-\d{2}-\d{2}$/.test(String(x.fecha)) ? String(x.fecha) : localDate_(x.fecha), monto: Number(x.monto) || 0, medio: x.medio || '', cubre: cubOrden.map(function (k) { return cub[k]; }), sin_asignar: (Number(x.monto) || 0) - usado };
   }).sort(function (a, b) { return a.fecha < b.fecha ? 1 : -1; });
   var docs = activeRows_(ctx, 'DOC_VENTA').filter(function (x) { return x.cliente_id === c.id && x.estado === 'Emitido'; }).map(function (x) {
     return { tipo: x.tipo, folio: x.folio || '', fecha: x.fecha || '', total: isEmpty_(x.total) ? null : Number(x.total) };
@@ -3731,6 +3752,26 @@ function cuentaContenido_(ctx, c, vence) {
   return {
     formato: CUENTA_FORMATO, al: today_(ctx), vence: vence || '', trabajos: trabajos, pagos: pagos, documentos: docs,
     por_facturar: pfOrden.map(function (k) { return pf[k]; }),
+    // 1.36.4: cobros marcados explícitamente "Por definir": la facturación se evalúa más adelante.
+    por_evaluar: (function () {
+      var sf = {}, so = [];
+      cons.filter(function (x) { return x.factura === 'Por definir'; }).forEach(function (x) {
+        var d = String(x.grupo_cliente || '').trim() || x.descripcion;
+        if (!sf[d]) { sf[d] = { descripcion: d, monto: 0 }; so.push(d); }
+        sf[d].monto += Number(x.monto_cliente) || 0;
+        var n = String(x.nota_cliente || '').trim(); if (n && !sf[d].nota) sf[d].nota = n.slice(0, 160);
+      });
+      return so.map(function (k) { return sf[k]; });
+    })(),
+    sin_factura: (function () {
+      var sf = {}, so = [];
+      cons.filter(function (x) { return x.factura === 'No se factura'; }).forEach(function (x) {
+        var d = String(x.grupo_cliente || '').trim() || x.descripcion;
+        if (!sf[d]) { sf[d] = { descripcion: d, monto: 0, pagado: true }; so.push(d); }
+        sf[d].monto += Number(x.monto_cliente) || 0; if (!pagado_(x)) sf[d].pagado = false;
+      });
+      return so.map(function (k) { return sf[k]; });
+    })(),
     totales: { cobrado: cobrado, pagado: pagado, saldo: cobrado - pagado },
     cobro: cobroPublico_(ctx, c.portal_cobro)
   };
@@ -6328,15 +6369,17 @@ function abrirCliente(id){
   if (c.contactos.length) h += '<div class="block"><h3>Contactos</h3><ul style="margin:0;padding-left:18px">' + c.contactos.map(function(k){
     return '<li>' + esc(k.nombre) + (k.tipo ? ' · ' + esc(k.tipo) : '') + (k.telefono ? '<br><span style="user-select:all">' + esc(k.telefono) + '</span>' : '') + (k.correo ? '<br><span style="user-select:all">' + esc(k.correo) + '</span>' : '') + '</li>';
   }).join('') + '</ul></div>';
+  h += '<div style="display:grid;gap:8px;margin-bottom:14px"><button class="btn big go" type="button" data-act="po-abrir" data-id="' + esc(c.cliente_id) + '">Portal del cliente</button>' +
+    '<button class="btn big ghost" type="button" data-act="ps-lista-cli" data-id="' + esc(c.cliente_id) + '">Presupuestos</button>' +
+    '<button class="btn big ghost" type="button" data-act="cli-control" data-id="' + esc(c.cliente_id) + '">Control económico</button>' +
+    '<button class="btn big ghost" type="button" data-act="cli-contexto" data-id="' + esc(c.cliente_id) + '">Contexto para IA</button>' +
+    // 1.36.5: enlace del portal a mano, sin volver a publicar.
+    (c.portal_url ? '<div class="inline" style="gap:8px"><button class="btn ghost" type="button" data-act="po-copiar" data-url="' + esc(c.portal_url) + '" style="flex:1">📋 Copiar enlace del portal</button><a class="btn ghost" href="' + esc(c.portal_url) + '" target="_blank" rel="noopener" style="flex:1;text-align:center;text-decoration:none">↗ Abrir portal</a></div>' : '<p class="s" style="margin:0;color:var(--acero)">Portal aún no publicado.</p>') + '</div>';
   h += '<div class="block"><h3>Vehículos</h3>' + (c.equipos.length ? '<div class="list">' + c.equipos.map(function(v){
     return '<button class="item" type="button" data-act="ficha" data-id="' + esc(v.equipo_id) + '">' + plate(v.patente) + '<div class="body"><div class="t">' + esc(v.nombre_corto) + '</div>' +
       '<div class="s">' + esc(ultimaTxt(v)) + (v.ultima_descripcion ? ' · ' + esc(v.ultima_descripcion.slice(0, 70)) : '') + '</div>' +
       '<div class="chips"><span class="chip">' + v.trabajos + ' trabajo' + (v.trabajos === 1 ? '' : 's') + '</span>' + (v.en_curso ? '<span class="chip live">En curso</span>' : '') + (v.pendientes_vigentes ? '<span class="chip warn">' + v.pendientes_vigentes + ' pendiente' + (v.pendientes_vigentes > 1 ? 's' : '') + '</span>' : '') + '</div></div></button>';
   }).join('') + '</div>' : '<p style="margin:0;color:var(--acero)">Sin vehículos registrados.</p>') + '</div>';
-  h += '<div style="display:grid;gap:8px"><button class="btn big go" type="button" data-act="po-abrir" data-id="' + esc(c.cliente_id) + '">Portal del cliente</button>' +
-    '<button class="btn big ghost" type="button" data-act="ps-lista-cli" data-id="' + esc(c.cliente_id) + '">Presupuestos</button>' +
-    '<button class="btn big ghost" type="button" data-act="cli-control" data-id="' + esc(c.cliente_id) + '">Control económico</button>' +
-    '<button class="btn big ghost" type="button" data-act="cli-contexto" data-id="' + esc(c.cliente_id) + '">Contexto para IA</button></div>';
   abrirHoja(c.nombre, h);
 }
 
@@ -7633,6 +7676,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'sol-descartar-ok') { var mot = $('sdMotivo').value.trim(); if (!mot) { toast('Indica el motivo.', 'err'); return; } el.disabled = true; cambiarSolicitud(id, 'Descartada', { motivo: mot }).then(function(){ cerrarHoja(); toast('Solicitud descartada.'); }).catch(function(){ el.disabled = false; }); }
   else if (a === 'res-revisada') call('respuesta_estado', { id: id, estado: 'Revisada', op_id: opId() }).then(function(){ renderWeb(); }).catch(function(){});
   else if (a === 'po-abrir') asegurarClientes().then(function(){ abrirPortal(id); }).catch(function(){});
+  else if (a === 'po-copiar') { var u = el.getAttribute('data-url'); (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(u) : Promise.reject()).then(function(){ toast('Enlace copiado.'); }).catch(function(){ prompt('Copia el enlace:', u); }); }
   else if (a === 'po-publicar') publicarPortal(el);
   else if (a === 'po-revocar') abrirRevocarPortal();
   else if (a === 'po-revocar-ok') { var pm = $('prMotivo').value.trim(); if (!pm) { toast('Indica el motivo.', 'err'); return; } el.disabled = true; call('portal_revocar', { cliente_id: S.portal.cliente_id, motivo: pm, op_id: opId() }).then(function(){ toast('Portal revocado.'); abrirPortal(S.portal.cliente_id); }).catch(function(){ el.disabled = false; }); }
