@@ -820,7 +820,8 @@ var CONTRACT = {
         { k: 'total', t: 'money', calc: true, d: 'Cantidad × precio unitario (neto).' },
         { k: 'concepto_id', t: 'ref', ref: 'CONCEPTOS', calc: true, d: 'Cobro creado al confirmar la autorización.' },
         { k: 'notas', t: 'long', d: 'Notas internas (no se publican).' },
-        { k: 'alternativa', t: 'text', d: '1.33: grupo de alternativas (ej. "Bujías"). Los ítems con el mismo texto son opciones (original, alternativa japonesa, china…): el cliente elige una. Si son opcionales, puede no elegir ninguna.' }
+        { k: 'alternativa', t: 'text', d: '1.33: grupo de alternativas (ej. "Bujías"). Los ítems con el mismo texto son opciones (original, alternativa japonesa, china…): el cliente elige una. Si son opcionales, puede no elegir ninguna.' },
+        { k: 'etapa', t: 'text', d: '1.34: etapa o sección del presupuesto (ej. "Etapa 1 · nacional", "Opcionales"). Los ítems con el mismo texto salen juntos con su subtotal; en la página parten marcados y el cliente puede desmarcar la etapa entera o ítems sueltos (solo los opcionales).' }
       ]
     },
 
@@ -2101,6 +2102,8 @@ var RULES_ = {
       row.cliente_id = ps.cliente_id;
       row.alternativa = String(row.alternativa == null ? '' : row.alternativa).replace(/\s+/g, ' ').trim();
       if (row.alternativa.length > 40) fail_('VALOR_INVALIDO', 'El nombre del grupo de alternativas es de máximo 40 letras.');
+      row.etapa = String(row.etapa == null ? '' : row.etapa).replace(/\s+/g, ' ').trim();
+      if (row.etapa.length > 40) fail_('VALOR_INVALIDO', 'El nombre de la etapa es de máximo 40 letras.');
       if (isEmpty_(row.cantidad)) row.cantidad = 1;
       if (!(Number(row.cantidad) > 0)) fail_('VALOR_INVALIDO', 'La cantidad debe ser mayor que cero.');
       if (!isEmpty_(row.catalogo_id) && isEmpty_(row.costo_unitario)) {
@@ -3310,6 +3313,12 @@ function presupuestoTotales_(items, ivaPct, aceptados) {
   var con = function (n) { return { neto: n, iva: Math.round(n * ivaPct / 100), total: n + Math.round(n * ivaPct / 100) }; };
   var r = { necesario: con(nec), opcional: con(opc), aceptado: con(fijo + acept) };
   if (desde) r.necesario.desde = true;
+  // 1.34: con etapas, la página parte con todo marcado (en grupos, la primera opción): ese es el total "todo".
+  if (items.some(function (x) { return !isEmpty_(x.etapa); })) {
+    var todo = 0; items.forEach(function (x) { if (isEmpty_(x.alternativa)) todo += Number(x.total) || 0; });
+    presupuestoGrupos_(items).forEach(function (g) { todo += Number(g.items[0].total) || 0; });
+    r.todo = con(todo);
+  }
   return r;
 }
 function vehiculoPublico_(e) {
@@ -3333,6 +3342,7 @@ function presupuestoContenido_(ctx, ps) {
     items: items.map(function (x) {
       var o = { id: x.id, tipo: x.tipo, descripcion: x.descripcion, cantidad: Number(x.cantidad) || 1, unidad: x.unidad || '', precio_unitario: Number(x.precio_unitario) || 0, total: Number(x.total) || 0, opcional: x.opcional === true };
       if (!isEmpty_(x.alternativa)) o.alternativa = String(x.alternativa);
+      if (!isEmpty_(x.etapa)) o.etapa = String(x.etapa);
       if (acept && presupuestoElegible_(x)) o.aceptado = acept.indexOf(x.id) >= 0;
       return o;
     }),
@@ -3343,7 +3353,7 @@ function presupuestoContenido_(ctx, ps) {
 /** Lo que el cliente aceptaría (sin fechas ni estado): sirve para saber si la BASE cambió después de publicar. */
 function presupuestoHuellaCliente_(c) {
   return historialSha_(stableJson_({ titulo: c.titulo, diagnostico: c.diagnostico, condiciones: c.condiciones, vehiculo: c.vehiculo, cobro: c.cobro,
-    items: (c.items || []).map(function (x) { var a = [x.id, x.tipo, x.descripcion, x.cantidad, x.unidad, x.precio_unitario, x.total, x.opcional === true]; if (x.alternativa) a.push(String(x.alternativa)); return a; }) }));
+    items: (c.items || []).map(function (x) { var a = [x.id, x.tipo, x.descripcion, x.cantidad, x.unidad, x.precio_unitario, x.total, x.opcional === true]; if (x.alternativa) a.push(String(x.alternativa)); if (x.etapa) a.push('E:' + String(x.etapa)); return a; }) }));
 }
 /** Último contenido publicado del presupuesto (o null). */
 function presupuestoPublicado_(ctx, ps) {
@@ -3405,7 +3415,7 @@ function presupuestoGuardar_(ctx, p) {
     var u = updateRow_(ctx, 'PRESUPUESTOS', h.id, h.version, datos, { opId: p.op_id, noRect: true });
     ps = u.row; warnings = warnings.concat(u.warnings);
   }
-  var itemCampos = ['orden', 'tipo', 'descripcion', 'cantidad', 'unidad', 'catalogo_id', 'costo_unitario', 'margen_pct', 'precio_unitario', 'opcional', 'notas', 'alternativa'];
+  var itemCampos = ['orden', 'tipo', 'descripcion', 'cantidad', 'unidad', 'catalogo_id', 'costo_unitario', 'margen_pct', 'precio_unitario', 'opcional', 'notas', 'alternativa', 'etapa'];
   items.forEach(function (it, i) {
     var d = {}; itemCampos.forEach(function (k) { if (it[k] !== undefined) d[k] = it[k]; });
     if (isEmpty_(d.orden)) d.orden = i + 1;
@@ -3870,7 +3880,7 @@ function contextoTexto_(ctx, c) {
     L.push(''); L.push('## Presupuestos');
     pss.forEach(function (x) {
       var tr = getRow_(ctx, 'TRABAJOS', x.trabajo_id), tot = presupuestoTotales_(presupuestoItems_(ctx, x), ivaPct_(ctx));
-      L.push('- ' + x.codigo + (tr ? ' (' + tr.codigo + ')' : '') + ' · ' + celda(x.titulo, 100) + ' · ' + x.estado + (x.vence_en && x.estado === 'Publicado' ? ' hasta ' + x.vence_en : '') + ' · necesario ' + (tot.necesario.desde ? 'desde ' : '') + '$' + miles(tot.necesario.total) + ' con IVA' + (tot.opcional.neto ? ' · opcional $' + miles(tot.opcional.total) : '') + (x.respuesta ? ' · respuesta: ' + x.respuesta : ''));
+      L.push('- ' + x.codigo + (tr ? ' (' + tr.codigo + ')' : '') + ' · ' + celda(x.titulo, 100) + ' · ' + x.estado + (x.vence_en && x.estado === 'Publicado' ? ' hasta ' + x.vence_en : '') + ' · necesario ' + (tot.necesario.desde ? 'desde ' : '') + '$' + miles(tot.necesario.total) + ' con IVA' + (tot.opcional.neto ? ' · opcional $' + miles(tot.opcional.total) : '') + (tot.todo ? ' · todo marcado $' + miles(tot.todo.total) : '') + (x.respuesta ? ' · respuesta: ' + x.respuesta : ''));
     });
   }
   L.push(''); L.push('## Vehículos y equipos');
@@ -6730,6 +6740,7 @@ function filaItemPs(it, i){
     '<div class="row2"><label class="f"><span>Costo neto (interno)</span><input class="i piCosto" inputmode="numeric" value="' + esc(numEditor(it.costo_unitario)) + '"></label><label class="f"><span>Margen %</span><input class="i piMargen" inputmode="decimal" value="' + esc(numEditor(it.margen_pct)) + '"></label></div>' +
     '<label class="f"><span>Precio neto unitario al cliente (vacío = costo y margen)</span><input class="i piPrecio" inputmode="numeric" value="' + esc(numEditor(precioVisible(it))) + '"></label>' +
     '<label class="f"><span>Grupo de alternativas (ej. Bujías: mismo texto = el cliente elige una)</span><input class="i piAlt" maxlength="40" value="' + esc(it.alternativa || '') + '" placeholder="Vacío = ítem normal"></label>' +
+    '<label class="f"><span>Etapa (ej. Etapa 1 · nacional: mismo texto = misma sección con subtotal; en la web parte marcado)</span><input class="i piEtapa" maxlength="40" value="' + esc(it.etapa || '') + '" placeholder="Vacío = sin etapas"></label>' +
     '<div class="inline" style="justify-content:space-between;flex-wrap:wrap"><label class="inline" style="gap:8px"><input type="checkbox" class="piOpc"' + (it.opcional === true ? ' checked' : '') + '> Opcional (recomendado)</label><span class="s piCalc" style="color:var(--acero)"></span><span class="inline" style="gap:6px"><button class="btn ghost" type="button" data-act="ps-alt" title="Agrega otra opción de este ítem (ej. original / japonesa / china)">+ Alternativa</button><button class="btn ghost" type="button" data-act="ps-quitar">Quitar</button></span></div></div>';
 }
 function editorPresupuesto(x){
@@ -6772,6 +6783,7 @@ function leerItemsPs(){
     it.costo_unitario = num('.piCosto'); it.margen_pct = num('.piMargen'); it.precio_unitario = num('.piPrecio');
     it.opcional = el.querySelector('.piOpc').checked;
     it.alternativa = el.querySelector('.piAlt').value.replace(/\s+/g, ' ').trim();
+    it.etapa = el.querySelector('.piEtapa').value.replace(/\s+/g, ' ').trim();
   });
 }
 function calcItemPs(it){
@@ -6789,13 +6801,16 @@ function pintarItemsPs(){
 }
 function totalesPs(){
   leerItemsPs();
-  var iva = (PSU.actual && PSU.actual.iva_pct) || 19, nec = 0, opc = 0, costo = 0, ventaC = 0, grupos = {}, desde = false, avisoG = [];
+  var iva = (PSU.actual && PSU.actual.iva_pct) || 19, nec = 0, opc = 0, costo = 0, ventaC = 0, grupos = {}, desde = false, avisoG = [], etapasPs = {}, etapasOrden = [];
   Array.prototype.forEach.call(document.querySelectorAll('.psItem'), function(el){
     var it = PSU.items[+el.getAttribute('data-i')], c = calcItemPs(it);
     el.querySelector('.piCalc').textContent = c.total == null ? 'Falta precio' : pesos(c.precio) + ' c/u · total ' + pesos(c.total) + ' neto';
     if (it.alternativa) { var gk = it.alternativa.toLowerCase(); (grupos[gk] = grupos[gk] || { nombre: it.alternativa, items: [] }).items.push({ opcional: !!it.opcional, total: c.total }); }
     else if (c.total != null) { if (it.opcional) opc += c.total; else nec += c.total; }
     if (c.costo != null) { costo += c.costo * c.cant; if (c.total != null) ventaC += c.total; }
+    if (it.etapa) { var ek = it.etapa.toLowerCase(); if (!etapasPs[ek]) { etapasPs[ek] = { nombre: it.etapa, total: 0, grupos: {} }; etapasOrden.push(ek); }
+      var gk2 = it.alternativa ? it.alternativa.toLowerCase() : null;
+      if (!gk2) etapasPs[ek].total += c.total || 0; else if (!etapasPs[ek].grupos[gk2]) { etapasPs[ek].grupos[gk2] = true; etapasPs[ek].total += c.total || 0; } }
   });
   // 1.33: de cada grupo cuenta la opción más barata ("desde"); el grupo debe tener 2+ opciones, todas necesarias u opcionales.
   Object.keys(grupos).forEach(function(k){
@@ -6809,6 +6824,8 @@ function totalesPs(){
   t.innerHTML = (avisoG.length ? '<p class="s" style="margin:0 0 6px;color:var(--senal)">Grupos: ' + esc(avisoG.join('; ')) + '. Así no se puede publicar.</p>' : '') +
     '<dl class="kv"><dt>Necesario neto' + (desde ? ' (desde)' : '') + '</dt><dd>' + pesos(nec) + '</dd><dt>IVA ' + iva + ' %</dt><dd>' + pesos(Math.round(nec * iva / 100)) + '</dd><dt><b>Total al cliente' + (desde ? ' desde' : '') + '</b></dt><dd><b>' + pesos(ci(nec)) + '</b></dd>' +
     (opc ? '<dt>Opcional</dt><dd>' + pesos(ci(opc)) + ' con IVA</dd>' : '') +
+    etapasOrden.map(function(k){ return '<dt>' + esc(etapasPs[k].nombre) + '</dt><dd>' + pesos(ci(etapasPs[k].total)) + ' con IVA</dd>'; }).join('') +
+    (etapasOrden.length ? '<dt><b>Todo marcado (como parte en la web)</b></dt><dd><b>' + pesos(ci(etapasOrden.reduce(function(s, k){ return s + etapasPs[k].total; }, 0) + PSU.items.filter(function(it){ return !it.etapa; }).reduce(function(s, it){ var c = calcItemPs(it); return s + (it.alternativa ? 0 : (c.total || 0)); }, 0))) + '</b></dd>' : '') +
     (costo ? '<dt>Costo (interno)</dt><dd>' + pesos(costo) + (ventaC ? ' · margen ' + Math.round((1 - costo / ventaC) * 100) + ' % en ítems con costo' : '') + '</dd>' : '') + '</dl>';
 }
 function guardarPresupuesto(btn, luego){
@@ -6820,7 +6837,7 @@ function guardarPresupuesto(btn, luego){
     cobro: Array.prototype.map.call(document.querySelectorAll('.psCobro:checked'), function(c){ return c.value; }).join(',') };
   if (p.id) { cab.id = p.id; cab.version = p.version; delete cab.trabajo_id; }
   var items = PSU.items.map(function(it, i){
-    var o = { orden: i + 1, tipo: it.tipo, descripcion: it.descripcion, cantidad: it.cantidad, catalogo_id: it.catalogo_id, costo_unitario: it.costo_unitario, margen_pct: it.margen_pct, precio_unitario: it.precio_unitario, opcional: it.opcional, alternativa: it.alternativa || '' };
+    var o = { orden: i + 1, tipo: it.tipo, descripcion: it.descripcion, cantidad: it.cantidad, catalogo_id: it.catalogo_id, costo_unitario: it.costo_unitario, margen_pct: it.margen_pct, precio_unitario: it.precio_unitario, opcional: it.opcional, alternativa: it.alternativa || '', etapa: it.etapa || '' };
     if (it.id) { o.id = it.id; o.version = it.version; }
     return o;
   });
@@ -6856,7 +6873,7 @@ function abrirConfirmarPs(respId){
   var dec = r ? (r.respuesta === 'Autorizo' ? 'Autorizado' : 'Rechazado') : 'Autorizado';
   var h = (r ? '<p style="margin:0 0 8px">Respuesta web de <b>' + esc(r.nombre) + '</b> (' + esc(fechaHora(r.recibido_en)) + '): <b>' + esc(r.respuesta) + '</b>.</p>' : '<label class="f"><span>¿Cómo respondió? *</span><input class="i" id="pcDet" placeholder="Ej. Autorizó por WhatsApp el 27-10"></label>') +
     '<label class="f"><span>Resultado</span><select class="i" id="pcDec"' + (r ? ' disabled' : '') + '>' + options(['Autorizado', 'Rechazado'], dec) + '</select></label>' +
-    grpHtml + (opc.length ? '<div class="f" id="pcOpcF"><span>Opcionales aceptados</span>' + opc.map(function(it){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="pcOpc" value="' + esc(it.id) + '"' + (opsResp.indexOf(it.id) >= 0 ? ' checked' : '') + (r ? ' disabled' : '') + '> ' + esc(it.descripcion) + ' · ' + pesos(it.total) + ' neto</label>'; }).join('') + '</div>' : '') +
+    grpHtml + (opc.length ? '<div class="f" id="pcOpcF"><span>Opcionales aceptados</span>' + opc.map(function(it){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="pcOpc" value="' + esc(it.id) + '"' + (opsResp.indexOf(it.id) >= 0 ? ' checked' : '') + (r ? ' disabled' : '') + '> ' + (it.etapa ? '<span class="chip">' + esc(it.etapa) + '</span> ' : '') + esc(it.descripcion) + ' · ' + pesos(it.total) + ' neto</label>'; }).join('') + '</div>' : '') +
     (r ? '<p class="s" style="color:var(--acero)">Se confirma exactamente lo que el cliente eligió en la web. Si aceptó otra cosa, cierra esta hoja y usa "Registrar respuesta por otro medio" con el detalle.</p>' : '') +
     '<p class="s" style="color:var(--acero)">Autorizado crea los cobros (con IVA incluido) de lo necesario, de la opción elegida en cada grupo y de los opcionales marcados, y deja el trabajo Autorizado.</p>' +
     '<button class="btn big go" type="button" data-act="ps-confirmar-ok" data-id="' + esc(respId || '') + '">Confirmar</button>';
@@ -7404,7 +7421,7 @@ document.addEventListener('click', function(ev){
     // 1.33: otra opción del mismo ítem; si no tenía grupo, el grupo toma su descripción.
     leerItemsPs(); var ai = +el.closest('.psItem').getAttribute('data-i'), base = PSU.items[ai]; if (!base) return;
     if (!base.alternativa) base.alternativa = (base.descripcion || 'Opción').slice(0, 40);
-    PSU.items.splice(ai + 1, 0, { tipo: base.tipo, cantidad: base.cantidad, opcional: base.opcional, alternativa: base.alternativa, descripcion: base.descripcion ? base.descripcion + ' (alternativa)' : '' });
+    PSU.items.splice(ai + 1, 0, { tipo: base.tipo, cantidad: base.cantidad, opcional: base.opcional, alternativa: base.alternativa, etapa: base.etapa, descripcion: base.descripcion ? base.descripcion + ' (alternativa)' : '' });
     pintarItemsPs();
   }
   else if (a === 'ps-quitar') { leerItemsPs(); var bi = +el.closest('.psItem').getAttribute('data-i'), q = PSU.items[bi]; if (q && q.id) PSU.borrar.push(q.id); PSU.items.splice(bi, 1); pintarItemsPs(); }
