@@ -517,5 +517,9 @@ pintar();
 verificarUsuario().catch(function () { return usuarioGuardado(); }).then(function (u) { return adoptarSinDueno(u); })
   .then(function () { return cargarCompartido(); }).then(function () { pintar(); procesar(); cargarClientes(); }).catch(function () { pintar(); });
 </script>
+<script>/* 1.35: corrector ortográfico en español en todos los campos de texto (lo pone el navegador o el teclado). */
+(function () { function on(e) { var el = e.target; if (!el || !el.tagName) return; var t = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && /^(text|search|)$/.test(el.type || '') && el.getAttribute('inputmode') !== 'numeric' && el.getAttribute('inputmode') !== 'decimal');
+  if (!t || el.hasAttribute('data-sinorto')) return; el.spellcheck = true; el.setAttribute('lang', 'es'); el.setAttribute('autocorrect', 'on'); if (!el.hasAttribute('autocapitalize')) el.setAttribute('autocapitalize', 'sentences'); }
+  document.addEventListener('focusin', on, true); })();</script>
 </body>
 </html>
