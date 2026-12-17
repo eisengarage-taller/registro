@@ -229,7 +229,8 @@ var CONTRACT = {
     pago_familia: ['Yo', 'Mamá'],
     documento_gasto: ['Factura', 'Boleta', 'Sin documento', 'Otro'],
     categoria_gasto: ['Insumos', 'Herramientas', 'Repuestos para stock', 'Arriendo', 'Servicios básicos', 'Combustible', 'Mantención del local', 'Transporte y envíos', 'Publicidad', 'Honorarios', 'Software y suscripciones', 'Otro'],
-    pagado_con: ['Cuenta empresa', 'Dinero personal (reembolsar)', 'Por definir']
+    pagado_con: ['Cuenta empresa', 'Dinero personal (reembolsar)', 'Por definir'],
+    factura_concepto: ['Por definir', 'Se factura', 'No se factura']
   },
 
   /** Listas editables (hoja LISTAS). Se agregan filas sin cambiar la estructura; se desactivan, no se borran. */
@@ -487,7 +488,9 @@ var CONTRACT = {
         { k: 'doc_proveedor', t: 'text' },
         { k: 'facturar_a_id', t: 'ref', ref: 'CONTACTOS' },
         { k: 'fuente', t: 'text' },
-        { k: 'notas', t: 'long' }
+        { k: 'notas', t: 'long' },
+        { k: 'factura', t: 'enum', e: 'factura_concepto', d: '1.36: Se factura (queda en "Por facturar" hasta que una factura o boleta emitida lo cubra), No se factura (compra por encargo, reembolso) o Por definir (vacío).' },
+        { k: 'grupo_cliente', t: 'text', d: '1.36: texto que ve el cliente en su estado de cuenta. Los cobros del mismo cliente con el mismo texto salen juntos en una sola línea (el detalle queda interno). Vacío = la descripción.' }
       ]
     },
     PAGOS: {
@@ -802,6 +805,7 @@ var CONTRACT = {
         { k: 'fondo', t: 'money', d: '1.35: fondo para compras y trabajos adicionales (anticipo), monto final a transferir. No es un cobro: cuando llega el pago, lo que sobra queda a favor del cliente.' },
         { k: 'fondo_texto', t: 'text', d: '1.35: cómo se explica el fondo al cliente. Vacío = "Fondo para compras y trabajos adicionales (anticipo, se rinde con boletas y facturas)".' },
         { k: 'incluir_saldo', t: 'bool', d: '1.35: Sí = la página suma el saldo pendiente de las cuentas anteriores del cliente (del control económico al publicar) en el total a transferir.' },
+        { k: 'saldo_texto', t: 'text', d: '1.36: nombre de la línea del saldo anterior en el resumen a transferir. Vacío = "Saldo pendiente de cuentas anteriores".' },
         { k: 'resumen_saldo', t: 'money', calc: true, d: 'Saldo de cuentas anteriores al publicar (positivo = debe; negativo = a favor).' },
         { k: 'resumen_saldo_al', t: 'date', calc: true, d: 'Fecha del saldo publicado.' }
       ]
@@ -2359,6 +2363,96 @@ function pendientesDescartarLote_(ctx, p) {
   return { data: { hechos: hechos, saltados: saltados }, warnings: warnings };
 }
 
+/**
+ * 1.36: pedidos en lote desde Cierre.
+ *  accion "instalado": recibido y entregado/instalado (recepción confirmada + salida del inventario + resultado Instalado).
+ *  accion "recibido": recibido, queda en el inventario.
+ *  accion "cancelar": el pedido se cancela (solo si no tiene recepciones confirmadas).
+ * Un pedido "Por pedir" pasa a "Pedido". Lo que cambió mientras se revisaba, o ya estaba listo, se salta y se avisa.
+ */
+function pedidosLote_(ctx, p) {
+  requireAdmin_(ctx);
+  var accion = String(p.accion || '');
+  if (['instalado', 'recibido', 'cancelar'].indexOf(accion) < 0) fail_('VALOR_INVALIDO', 'Acción desconocida: ' + accion);
+  var items = Array.isArray(p.items) ? p.items : [];
+  if (!items.length) fail_('REQUERIDO', 'Selecciona al menos un pedido.');
+  if (items.length > 100) fail_('VALOR_INVALIDO', 'Máximo 100 pedidos por vez.');
+  var hoy = today_(ctx), fecha = isEmpty_(p.fecha) ? hoy : String(p.fecha).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) fail_('VALOR_INVALIDO', 'Fecha inválida.');
+  var evidencia = String(p.evidencia || '').trim() || 'Marcado en lote desde Cierre (' + ctx.user.correo + ')';
+  var op = p.op_id || '';
+  var hechos = [], saltados = [], warnings = [];
+  items.forEach(function (it) {
+    var ped = mustGet_(ctx, 'PEDIDOS', it && it.id);
+    if (ped.ultima_op === op && op) { hechos.push(ped.codigo); return; }
+    if (ped.anulado === true) { saltados.push({ codigo: ped.codigo, motivo: 'anulado' }); return; }
+    if (ped.estado === 'Cancelado') { saltados.push({ codigo: ped.codigo, motivo: 'ya cancelado' }); return; }
+    if (Number(it.version) !== Number(ped.version)) { saltados.push({ codigo: ped.codigo, motivo: 'cambió mientras lo revisabas' }); return; }
+    var recs = activeRows_(ctx, 'RECEPCIONES').filter(function (r) { return r.pedido_id === ped.id && r.estado === 'Confirmada'; });
+    if (accion === 'cancelar') {
+      if (recs.length) { saltados.push({ codigo: ped.codigo, motivo: 'ya tiene recepción' }); return; }
+      var rc = updateRow_(ctx, 'PEDIDOS', ped.id, ped.version, { estado: 'Cancelado' }, { opId: op, motivo: 'Cancelado en lote desde Cierre', noRect: true });
+      hechos.push(ped.codigo); warnings = warnings.concat(rc.warnings || []); return;
+    }
+    var recibido = sumBy_(recs, 'cantidad'), pedida = isEmpty_(ped.cantidad) ? null : Number(ped.cantidad);
+    if (pedida !== null ? recibido >= pedida : recs.length > 0) {
+      if (accion === 'recibido') { saltados.push({ codigo: ped.codigo, motivo: 'ya recibido' }); return; }
+    }
+    var cambios = {};
+    if (ped.estado === 'Por pedir') { cambios.estado = 'Pedido'; if (isEmpty_(ped.fecha_pedido)) cambios.fecha_pedido = fecha; }
+    if (Object.keys(cambios).length) ped = updateRow_(ctx, 'PEDIDOS', ped.id, ped.version, cambios, { opId: op + ':e', motivo: 'Recibido en lote', noRect: true }).row;
+    var item = isEmpty_(ped.item_id) ? null : getRow_(ctx, 'INVENTARIO', ped.item_id);
+    var unidad = item ? item.unidad : (ped.unidad || 'un');
+    var falta = pedida !== null ? pedida - recibido : (recs.length ? 0 : 1);
+    if (falta > 0) {
+      var r = insertRow_(ctx, 'RECEPCIONES', { cliente_id: ped.cliente_id, pedido_id: ped.id, fecha: fecha, cantidad: falta, unidad: unidad, evidencia: evidencia.slice(0, 200), estado: 'Confirmada', responsable_id: ctx.user.id, notas: 'Lote desde Cierre' }, { opId: op + ':r:' + ped.id });
+      warnings = warnings.concat((r.warnings || []).filter(function (w) { return w.code !== 'SOBRE_PEDIDO'; }));
+    }
+    if (accion === 'instalado') {
+      ped = getRow_(ctx, 'PEDIDOS', ped.id);
+      var itemId = ped.item_id, it2 = itemId ? getRow_(ctx, 'INVENTARIO', itemId) : null;
+      if (it2) {
+        var stock = stockItem_(ctx, it2);
+        var sale = Math.min(stock, pedida !== null ? pedida : Math.max(falta, recibido, 1));
+        if (sale > 0) insertRow_(ctx, 'MOV_INVENTARIO', { item_id: itemId, fecha: fecha + 'T12:00:00', tipo: 'Salida', cantidad: sale, unidad: it2.unidad, cliente_id: ped.cliente_id, responsable_id: ctx.user.id, notas: 'Instalado o entregado (' + ped.codigo + ', lote desde Cierre)' }, { opId: op + ':s:' + ped.id });
+      }
+      if (ped.resultado !== 'Instalado') updateRow_(ctx, 'PEDIDOS', ped.id, ped.version, { resultado: 'Instalado' }, { opId: op, motivo: 'Instalado en lote', noRect: true });
+    }
+    hechos.push(ped.codigo);
+  });
+  if (saltados.length) warnings.push({ code: 'SALTADOS', message: saltados.length + ' pedido(s) no se cambiaron: ' + saltados.map(function (x) { return x.codigo + ' ' + x.motivo; }).join('; ') + '.' });
+  return { data: { hechos: hechos, saltados: saltados }, warnings: warnings };
+}
+
+/** 1.36: stock actual de un artículo (conteo inicial confirmado + movimientos). */
+function stockItem_(ctx, item) {
+  var n = item.conteo_confirmado === true ? Number(item.conteo_inicial) || 0 : 0;
+  activeRows_(ctx, 'MOV_INVENTARIO').forEach(function (m) {
+    if (m.item_id !== item.id) return;
+    var c = Number(m.cantidad) || 0;
+    n += (m.tipo === 'Entrada' || m.tipo === 'Ajuste positivo') ? c : -c;
+  });
+  return n;
+}
+
+/** 1.36: panel "Por hacer" al abrir la app: cuántas cosas esperan en cada pestaña. */
+function vistaPorHacer_(ctx, p) {
+  requireAdmin_(ctx);
+  var c = vistaCierre_(ctx, { dias: p.dias }).data, hoy = today_(ctx);
+  var aportes = 0;
+  ['DETALLE', 'PENDIENTES'].forEach(function (t) { aportes += activeRows_(ctx, t).filter(function (r) { return r.estado_aporte === 'Borrador'; }).length; });
+  var recordatorios = activeRows_(ctx, 'RECORDATORIOS').filter(function (r) { return r.estado === 'Pendiente' && localDate_(r.cuando || '') <= hoy; }).length;
+  var publicados = activeRows_(ctx, 'PRESUPUESTOS').filter(function (x) { return x.estado === 'Publicado'; }).length;
+  var capturas = activeRows_(ctx, 'CAPTURAS').filter(function (x) { return x.estado === 'Nueva'; }).length;
+  return { data: {
+    dias: c.dias,
+    trabajos_sin_cobro: c.trabajos_sin_cobro.length, horas_sin_cobrar: c.sesiones_sin_cobro.length, pagos_pendientes: c.pagos_pendientes.length,
+    pedidos_atrasados: c.pedidos_atrasados.length, repuestos_por_devolver: c.repuestos_por_devolver.length, repuestos_sin_confirmar: c.repuestos_sin_confirmar.length,
+    por_facturar: c.por_facturar.length, total_por_facturar: c.total_por_facturar, total_por_cobrar: c.total_por_cobrar,
+    aportes: aportes, recordatorios_hoy: recordatorios, presupuestos_publicados: publicados, capturas_nuevas: capturas
+  }, warnings: [] };
+}
+
 /** Aportes en borrador con su contexto (cliente, vehículo y trabajo) para la pestaña Revisar. */
 function vistaAportesPorRevisar_(ctx, p) {
   requireAdmin_(ctx);
@@ -2761,7 +2855,7 @@ function vistaCierre_(ctx, p) {
     var antig = diasEntre_(base, hoy);
     var vencido = x.estado === 'Pedido' && !isEmpty_(x.entrega_esperada) && diasEntre_(x.entrega_esperada, hoy) > 0;
     if (!vencido && !(antig !== null && antig > dias)) return;
-    pedidos.push({ pedido_id: x.id, codigo: x.codigo, cliente_id: x.cliente_id, cliente: nombreCli(x.cliente_id), articulo: x.articulo, estado: x.estado, proveedor: x.proveedor || '', desde: base || '', dias: antig, entrega_esperada: x.entrega_esperada || '', vencido: vencido, recibido: recibido, cantidad: isEmpty_(x.cantidad) ? null : Number(x.cantidad) });
+    pedidos.push({ pedido_id: x.id, version: x.version, codigo: x.codigo, cliente_id: x.cliente_id, cliente: nombreCli(x.cliente_id), articulo: x.articulo, estado: x.estado, proveedor: x.proveedor || '', desde: base || '', dias: antig, entrega_esperada: x.entrega_esperada || '', vencido: vencido, recibido: recibido, cantidad: isEmpty_(x.cantidad) ? null : Number(x.cantidad) });
   });
   pedidos.sort(function (a, b) { return (b.dias || 0) - (a.dias || 0); });
 
@@ -2794,7 +2888,11 @@ function vistaCierre_(ctx, p) {
   });
   saldos.sort(function (a, b) { return (b.saldo_por_cobrar || 0) - (a.saldo_por_cobrar || 0); });
 
+  // 6 (1.36). Por facturar: cobros "Se factura" sin factura o boleta emitida que los cubra. Víctor decide cuándo.
+  var porFact = porFacturar_(ctx).map(function (x) { return Object.assign(x, { cliente: nombreCli(x.cliente_id) }); }).sort(function (a, b) { return a.fecha < b.fecha ? 1 : -1; });
+
   return { data: {
+    por_facturar: porFact, total_por_facturar: sumBy_(porFact, 'pendiente'),
     hoy: hoy, dias: dias,
     trabajos_sin_cobro: sinCobro, sesiones_sin_cobro: sesiones, pagos_pendientes: pagos, pedidos_atrasados: pedidos, saldos: saldos,
     repuestos_por_devolver: porDevolver, repuestos_sin_confirmar: sinConfirmar,
@@ -3362,12 +3460,12 @@ function presupuestoResumen_(ps) {
   var fondo = Number(ps.fondo) || 0, conSaldo = ps.incluir_saldo === true && !isEmpty_(ps.resumen_saldo_al);
   if (!fondo && !conSaldo) return null;
   var r = { fondo: fondo, fondo_texto: fondo ? String(ps.fondo_texto || FONDO_TEXTO) : '' };
-  if (conSaldo) { r.saldo = Number(ps.resumen_saldo) || 0; r.saldo_al = String(ps.resumen_saldo_al); }
+  if (conSaldo) { r.saldo = Number(ps.resumen_saldo) || 0; r.saldo_al = String(ps.resumen_saldo_al); if (!isEmpty_(ps.saldo_texto)) r.saldo_texto = String(ps.saldo_texto).slice(0, 80); }
   return r;
 }
 /** Lo que el cliente aceptaría (sin fechas ni estado): sirve para saber si la BASE cambió después de publicar. */
 function presupuestoHuellaCliente_(c) {
-  return historialSha_(stableJson_({ titulo: c.titulo, diagnostico: c.diagnostico, condiciones: c.condiciones, vehiculo: c.vehiculo, cobro: c.cobro, resumen: c.resumen ? { f: c.resumen.fondo, t: c.resumen.fondo_texto, s: c.resumen.saldo_al ? true : false } : null,
+  return historialSha_(stableJson_({ titulo: c.titulo, diagnostico: c.diagnostico, condiciones: c.condiciones, vehiculo: c.vehiculo, cobro: c.cobro, resumen: c.resumen ? (function (r) { var o = { f: r.fondo, t: r.fondo_texto, s: r.saldo_al ? true : false }; if (r.saldo_texto) o.st = r.saldo_texto; return o; })(c.resumen) : null,
     items: (c.items || []).map(function (x) { var a = [x.id, x.tipo, x.descripcion, x.cantidad, x.unidad, x.precio_unitario, x.total, x.opcional === true]; if (x.alternativa) a.push(String(x.alternativa)); if (x.etapa) a.push('E:' + String(x.etapa)); return a; }) }));
 }
 /** Último contenido publicado del presupuesto (o null). */
@@ -3418,7 +3516,7 @@ function presupuestoGuardar_(ctx, p) {
   requireAdmin_(ctx);
   var h = p.presupuesto || {}, items = Array.isArray(p.items) ? p.items : [], warnings = [];
   if (items.length > 80) fail_('VALOR_INVALIDO', 'Máximo 80 ítems por presupuesto.');
-  var campos = ['trabajo_id', 'titulo', 'diagnostico', 'condiciones', 'validez_dias', 'cobro', 'notas', 'fondo', 'fondo_texto', 'incluir_saldo'];
+  var campos = ['trabajo_id', 'titulo', 'diagnostico', 'condiciones', 'validez_dias', 'cobro', 'notas', 'fondo', 'fondo_texto', 'incluir_saldo', 'saldo_texto'];
   var datos = {}; campos.forEach(function (k) { if (h[k] !== undefined) datos[k] = h[k]; });
   if (!isEmpty_(datos.fondo) && Number(datos.fondo) < 0) fail_('VALOR_INVALIDO', 'El fondo no puede ser negativo.');
   var ps;
@@ -3589,17 +3687,32 @@ function cuentaProblema_(ctx, c) {
 }
 function cuentaContenido_(ctx, c, vence) {
   var ce = vistaControlEconomico_(ctx, { cliente_id: c.id }).data;
+  var det = {}; (ce.conceptos || []).forEach(function (x) { det[x.concepto_id] = x; });
   var cons = activeRows_(ctx, 'CONCEPTOS').filter(function (x) { return x.cliente_id === c.id && x.aportante === 'Taller' && x.etapa === 'Confirmado'; });
+  // 1.36: los cobros con el mismo "grupo_cliente" salen juntos en una línea; el detalle queda interno.
   var porTrabajo = {}, orden = [];
   cons.forEach(function (x) {
-    var k = x.trabajo_id || '';
+    var g = String(x.grupo_cliente || '').trim();
+    var k = g ? 'g:' + g : (x.trabajo_id || '');
     if (!porTrabajo[k]) { porTrabajo[k] = []; orden.push(k); }
     porTrabajo[k].push(x);
   });
+  var pagado_ = function (x) { var d = det[x.id]; return d ? d.por_cubrir === 0 : false; };
   var trabajos = orden.map(function (k) {
+    var xs = porTrabajo[k], saldado = xs.every(pagado_);
+    if (k.indexOf('g:') === 0) {
+      var tot = sumBy_(xs, 'monto_cliente'), fecha = '', vehs = [];
+      xs.forEach(function (x) {
+        var t = x.trabajo_id ? getRow_(ctx, 'TRABAJOS', x.trabajo_id) : null;
+        var f = t ? localDate_(t.fecha_fin || t.fecha_inicio || '') : localDate_(x.creado_en || '');
+        if (f > fecha) fecha = f;
+      });
+      return { codigo: '', fecha: fecha, descripcion: k.slice(2), vehiculo: '', cobros: [{ descripcion: k.slice(2), monto: tot }], total: tot, saldado: saldado };
+    }
     var t = k ? getRow_(ctx, 'TRABAJOS', k) : null, e = t ? getRow_(ctx, 'EQUIPOS', t.equipo_id) : null;
-    var cobros = porTrabajo[k].map(function (x) { return { descripcion: x.descripcion, monto: Number(x.monto_cliente) || 0 }; });
-    return { codigo: t ? t.codigo : '', fecha: t ? localDate_(t.fecha_fin || t.fecha_inicio || t.creado_en || '') : '', descripcion: t ? sinPatente_(t.descripcion, e && e.patente) : 'Otros cobros', vehiculo: e ? [sinPatente_(e.nombre_corto, e.patente, true), patenteMascara_(e.patente)].filter(Boolean).join(' · ') : '', cobros: cobros, total: sumBy_(cobros, 'monto') };
+    var cobros = xs.map(function (x) { return { descripcion: x.descripcion, monto: Number(x.monto_cliente) || 0 }; });
+    var fechaT = t ? localDate_(t.fecha_fin || t.fecha_inicio || t.creado_en || '') : xs.reduce(function (m, x) { var f = localDate_(x.creado_en || ''); return f > m ? f : m; }, '');
+    return { codigo: t ? t.codigo : '', fecha: fechaT, descripcion: t ? sinPatente_(t.descripcion, e && e.patente) : 'Otros cobros', vehiculo: e ? [sinPatente_(e.nombre_corto, e.patente, true), patenteMascara_(e.patente)].filter(Boolean).join(' · ') : '', cobros: cobros, total: sumBy_(cobros, 'monto'), saldado: saldado };
   }).sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0; });
   var pagos = activeRows_(ctx, 'PAGOS').filter(function (x) { return x.cliente_id === c.id && x.confirmado === true; }).map(function (x) {
     return { fecha: /^\d{4}-\d{2}-\d{2}$/.test(String(x.fecha)) ? String(x.fecha) : localDate_(x.fecha), monto: Number(x.monto) || 0, medio: x.medio || '' };
@@ -3607,12 +3720,34 @@ function cuentaContenido_(ctx, c, vence) {
   var docs = activeRows_(ctx, 'DOC_VENTA').filter(function (x) { return x.cliente_id === c.id && x.estado === 'Emitido'; }).map(function (x) {
     return { tipo: x.tipo, folio: x.folio || '', fecha: x.fecha || '', total: isEmpty_(x.total) ? null : Number(x.total) };
   });
+  // 1.36: lo que se factura y aún no tiene documento emitido (agrupado como lo ve el cliente).
+  var pf = {}, pfOrden = [];
+  porFacturar_(ctx, c.id).forEach(function (x) {
+    var k = x.grupo || x.descripcion;
+    if (!pf[k]) { pf[k] = { descripcion: k, monto: 0 }; pfOrden.push(k); }
+    pf[k].monto += x.pendiente;
+  });
   var cobrado = ce.totales.cobrado_confirmado || 0, pagado = ce.totales.pagado_confirmado || 0;
   return {
     formato: CUENTA_FORMATO, al: today_(ctx), vence: vence || '', trabajos: trabajos, pagos: pagos, documentos: docs,
+    por_facturar: pfOrden.map(function (k) { return pf[k]; }),
     totales: { cobrado: cobrado, pagado: pagado, saldo: cobrado - pagado },
     cobro: cobroPublico_(ctx, c.portal_cobro)
   };
+}
+
+/** 1.36: cobros que se facturan ("Se factura") y aún no están cubiertos por una factura o boleta emitida. */
+function porFacturar_(ctx, clienteId) {
+  var emitidos = {};
+  activeRows_(ctx, 'DOC_VENTA').forEach(function (d) { if (d.estado === 'Emitido') emitidos[d.id] = true; });
+  var doc = {};
+  activeRows_(ctx, 'DOC_CONCEPTOS').forEach(function (d) { if (emitidos[d.documento_id]) doc[d.concepto_id] = (doc[d.concepto_id] || 0) + (Number(d.monto) || 0); });
+  return activeRows_(ctx, 'CONCEPTOS').filter(function (x) {
+    return (!clienteId || x.cliente_id === clienteId) && x.factura === 'Se factura' && x.aportante === 'Taller' && x.etapa === 'Confirmado' && !isEmpty_(x.monto_cliente);
+  }).map(function (x) {
+    var m = Number(x.monto_cliente) || 0;
+    return { concepto_id: x.id, codigo: x.codigo, cliente_id: x.cliente_id, descripcion: x.descripcion, grupo: String(x.grupo_cliente || '').trim(), monto: m, documentado: doc[x.id] || 0, pendiente: m - (doc[x.id] || 0), fecha: localDate_(x.creado_en || '') };
+  }).filter(function (x) { return x.pendiente > 0; });
 }
 
 /* ── Portal del cliente ── */
@@ -4961,7 +5096,7 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -5286,6 +5421,8 @@ function handleInner_(ctx, action, p) {
     case 'aportes_por_revisar': return vistaAportesPorRevisar_(ctx, p);
     case 'pendientes_abiertos': return vistaPendientesAbiertos_(ctx, p);
     case 'pendientes_descartar_lote': return pendientesDescartarLote_(ctx, p);
+    case 'pedidos_lote': return pedidosLote_(ctx, p);
+    case 'por_hacer': return vistaPorHacer_(ctx, p);
     case 'presupuestos': return vistaPresupuestos_(ctx, p);
     case 'presupuesto_guardar': return presupuestoGuardar_(ctx, p);
     case 'presupuesto_publicar': return presupuestoPublicar_(ctx, p);
@@ -5780,7 +5917,7 @@ function renderTrabajos(){
   var ts = S.inicio.trabajos || [];
   var abierta = S.inicio.sesion_abierta;
   var h = '<h2 class="section-title">' + (isAdmin() ? 'Trabajos abiertos' : 'Mis trabajos') + '</h2>';
-  if (isAdmin()) h += '<div id="bandejaAviso">' + avisoBandejaHtml() + '</div>' + bloqueRecordatorios() + '<div class="inline" style="flex-wrap:wrap;margin-bottom:14px"><button class="btn big" type="button" data-act="nt-elegir">+ Nuevo trabajo</button><button class="btn big ghost" type="button" data-act="nr-abrir">🎙 Nota rápida</button></div>';
+  if (isAdmin()) h += '<div id="bandejaAviso">' + avisoBandejaHtml() + '</div><div id="porHacer">' + porHacerHtml() + '</div>' + bloqueRecordatorios() + '<div class="inline" style="flex-wrap:wrap;margin-bottom:14px"><button class="btn big" type="button" data-act="nt-elegir">+ Nuevo trabajo</button><button class="btn big ghost" type="button" data-act="nr-abrir">🎙 Nota rápida</button></div>';
   if (!ts.length) h += '<div class="empty">' + (isAdmin() ? 'No hay trabajos abiertos. Crea uno con "Nuevo trabajo".' : 'No tienes trabajos asignados. Pide a administración que te asigne uno.') + '</div>';
   h += '<div class="list">' + ts.map(function(x){
     var t = x.trabajo, live = abierta && abierta.trabajo_id === t.id;
@@ -5790,7 +5927,34 @@ function renderTrabajos(){
       (x.asignados.length ? '<span class="chip">' + esc(x.asignados.join(', ')) + '</span>' : '') + (live ? '<span class="chip live">Tu sesión corre aquí</span>' : '') + '</div></div></button>';
   }).join('') + '</div>';
   $('main').innerHTML = h;
-  if (isAdmin()) avisoBandeja();
+  if (isAdmin()) { avisoBandeja(); porHacer(); }
+}
+
+/* ───── 1.36: panel "Por hacer" al abrir: cuántas cosas esperan en cada pestaña (toca para ir) ───── */
+var PORHACER = { f: 0, d: null };
+function porHacerHtml(){
+  var d = PORHACER.d; if (!d) return '';
+  var it = [
+    [d.trabajos_sin_cobro, 'trabajo(s) sin cobro', 'cierre'], [d.horas_sin_cobrar, 'trabajo(s) con horas sin cobrar', 'cierre'],
+    [d.pagos_pendientes, 'pago(s) sin confirmar o asignar', 'cierre'], [d.pedidos_atrasados, 'pedido(s) sin recibir', 'cierre'],
+    [d.repuestos_por_devolver, 'repuesto(s) por devolver', 'cierre'], [d.repuestos_sin_confirmar, 'repuesto(s) sin confirmar si sirvió', 'cierre'],
+    [d.por_facturar, 'cobro(s) por facturar' + (d.total_por_facturar ? ' (' + pesos(d.total_por_facturar) + ')' : ''), 'cierre'],
+    [d.aportes, 'aporte(s) de técnicos por revisar', 'revisar'], [d.presupuestos_publicados, 'presupuesto(s) esperando respuesta', 'clientes'],
+    [d.capturas_nuevas, 'captura(s) nuevas', 'datos']
+  ].filter(function(x){ return x[0] > 0; });
+  if (!it.length) return '<div class="block" style="margin-bottom:12px;color:var(--acero)">✅ Por hacer: nada pendiente.</div>';
+  return '<div class="block" style="margin-bottom:12px"><div class="t" style="font-weight:700;margin-bottom:6px">📋 Por hacer' + (d.total_por_cobrar ? ' · por cobrar ' + pesos(d.total_por_cobrar) : '') + '</div><div class="chips" style="display:flex;flex-wrap:wrap;gap:6px">' +
+    it.map(function(x){ return '<button type="button" class="chip warn" data-act="tab" data-tab="' + x[2] + '" style="cursor:pointer">' + x[0] + ' ' + esc(x[1]) + '</button>'; }).join('') + '</div></div>';
+}
+function porHacer(forzar){
+  if (DEMO || !isAdmin()) return;
+  if (!forzar && Date.now() - PORHACER.f < 120000) return;
+  PORHACER.f = Date.now();
+  api('por_hacer', { dias: cierreDias() }).then(function(r){
+    if (!r.ok) return;
+    PORHACER.d = r.data;
+    var el = $('porHacer'); if (el) el.innerHTML = porHacerHtml();
+  });
 }
 
 /* ───── 1.31: aviso al entrar de los paquetes por revisar (Bandeja EG) y de qué cliente es cada uno ───── */
@@ -6789,6 +6953,7 @@ function editorPresupuesto(x){
     '<div class="f"><span>Medios de pago a mostrar</span>' + ((PSU.cobros || []).length ? PSU.cobros.map(function(c){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="psCobro" value="' + esc(c.codigo) + '"' + (cobro.indexOf(c.codigo) >= 0 ? ' checked' : '') + '> ' + esc(c.nombre) + '</label>'; }).join('') : '<p class="s" style="margin:0">No hay medios de cobro. Agrégalos en Web → Medios de cobro.</p>') + '</div>' +
     '<div class="f"><span>Resumen a transferir (una sola transferencia)</span>' +
       '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" id="psSaldo"' + (p.incluir_saldo === true ? ' checked' : '') + '> Sumar el saldo pendiente de cuentas anteriores del cliente (se toma del control económico al publicar)</label>' +
+      '<label class="f" style="margin:4px 0 0"><span>Nombre de la línea del saldo (vacío = "Saldo pendiente de cuentas anteriores")</span><input class="i" id="psSaldoTxt" maxlength="80" value="' + esc(p.saldo_texto || '') + '" placeholder="Saldo pendiente de cuentas anteriores"></label>' +
       (p.resumen_saldo_al ? '<p class="s" style="margin:0">Publicado con saldo ' + pesos(p.resumen_saldo) + ' al ' + esc(fmtFecha(p.resumen_saldo_al)) + '.</p>' : '') + '</div>' +
     '<label class="f"><span>Fondo para compras y trabajos adicionales (anticipo, monto final a transferir; no es un cobro: lo que sobra queda a favor)</span><input class="i" id="psFondo" inputmode="numeric" value="' + esc(p.fondo == null ? '' : p.fondo) + '" placeholder="Vacío = sin fondo"></label>' +
     '<label class="f"><span>Texto del fondo para el cliente</span><input class="i" id="psFondoTxt" maxlength="160" value="' + esc(p.fondo_texto || '') + '" placeholder="Fondo para compras y trabajos adicionales (anticipo, se rinde con boletas y facturas)"></label>' +
@@ -6864,7 +7029,7 @@ function guardarPresupuesto(btn, luego){
   if (PSU.items.some(function(it){ return !it.descripcion; })) { toast('Cada ítem necesita descripción.', 'err'); return Promise.reject(); }
   var cab = { trabajo_id: p.trabajo_id, titulo: $('psTit').value.trim(), diagnostico: $('psDiag').value.trim(), condiciones: $('psCond').value.trim(), validez_dias: $('psVal').value.trim() === '' ? '' : Number($('psVal').value), notas: $('psNotas').value.trim(),
     cobro: Array.prototype.map.call(document.querySelectorAll('.psCobro:checked'), function(c){ return c.value; }).join(','),
-    incluir_saldo: $('psSaldo').checked, fondo: $('psFondo').value.replace(/[^\d]/g, '') === '' ? '' : Number($('psFondo').value.replace(/[^\d]/g, '')), fondo_texto: $('psFondoTxt').value.trim() };
+    incluir_saldo: $('psSaldo').checked, fondo: $('psFondo').value.replace(/[^\d]/g, '') === '' ? '' : Number($('psFondo').value.replace(/[^\d]/g, '')), fondo_texto: $('psFondoTxt').value.trim(), saldo_texto: $('psSaldoTxt').value.trim() };
   if (p.id) { cab.id = p.id; cab.version = p.version; delete cab.trabajo_id; }
   var items = PSU.items.map(function(it, i){
     var o = { orden: i + 1, tipo: it.tipo, descripcion: it.descripcion, cantidad: it.cantidad, catalogo_id: it.catalogo_id, costo_unitario: it.costo_unitario, margen_pct: it.margen_pct, precio_unitario: it.precio_unitario, opcional: it.opcional, alternativa: it.alternativa || '', etapa: it.etapa || '' };
@@ -6983,20 +7148,49 @@ function renderCierre(){
     h += seccion('Pagos sin confirmar o sin asignar', d.pagos_pendientes, function(x){
       return '<button class="item" type="button" data-act="cli-control" data-id="' + esc(x.cliente_id) + '"><div class="body"><div class="t">' + esc(x.codigo) + ' · ' + pesos(x.monto) + '</div><div class="s">' + esc(x.cliente) + ' · ' + esc(fmtFecha(x.fecha)) + '</div><div class="chips">' + (x.confirmado ? '' : '<span class="chip warn">Sin confirmar</span> ') + (x.sin_asignar > 0 ? '<span class="chip warn">' + pesos(x.sin_asignar) + ' sin asignar</span>' : '') + '</div></div></button>';
     }, 'Todos los pagos están confirmados y asignados.');
-    h += seccion('Pedidos sin recibir (más de ' + d.dias + ' días o con entrega vencida)', d.pedidos_atrasados, function(x){
+    var peds = d.pedidos_atrasados;
+    h += '<h3 class="section-title" style="font-size:19px;margin-top:18px">Pedidos sin recibir (más de ' + d.dias + ' días o con entrega vencida)' + (peds.length ? ' <span class="chip warn">' + peds.length + '</span>' : '') + '</h3>';
+    if (!peds.length) h += '<p style="margin:0 0 6px;color:var(--acero)">No hay pedidos atrasados.</p>';
+    else h += '<div class="inline" style="flex-wrap:wrap;gap:8px;margin-bottom:8px"><label class="inline" style="gap:6px"><input type="checkbox" id="ciPedTodos"> Todos</label>' +
+      '<button class="btn" type="button" data-pl="instalado" disabled>Recibido e instalado / entregado</button><button class="btn ghost" type="button" data-pl="recibido" disabled>Recibido (queda en inventario)</button><button class="btn ghost" type="button" data-pl="cancelar" disabled>Cancelar pedido</button></div>' +
+      '<div class="list">' + peds.map(function(x, i){ return '<div class="inline" style="gap:8px;align-items:stretch"><input type="checkbox" class="ciPed" data-i="' + i + '" style="width:22px;flex:none">' + (function(x){
       return '<button class="item" type="button" data-act="ci-datos" data-t="PEDIDOS" data-id="' + esc(x.cliente_id) + '"><div class="body"><div class="t">' + esc(x.codigo + ' · ' + x.articulo) + '</div><div class="s">' + esc(x.cliente) + (x.proveedor ? ' · ' + esc(x.proveedor) : '') + ' · ' + esc(x.estado) + (x.dias !== null ? ' hace ' + x.dias + ' días' : '') + '</div><div class="chips">' + (x.vencido ? '<span class="chip warn">Entrega esperada ' + esc(fmtFecha(x.entrega_esperada)) + '</span>' : '') + (x.recibido ? ' <span class="chip">Recibido ' + esc(x.recibido) + (x.cantidad !== null ? ' de ' + esc(x.cantidad) : '') + '</span>' : '') + '</div></div></button>';
-    }, 'No hay pedidos atrasados.');
+    })(x).replace('<button class="item"', '<button class="item" style="flex:1"') + '</div>'; }).join('') + '</div>';
     h += seccion('Repuestos por devolver al proveedor', d.repuestos_por_devolver || [], function(x){
       return '<button class="item" type="button" data-act="ci-datos" data-t="PEDIDOS" data-id="' + esc(x.cliente_id) + '"><div class="body"><div class="t">' + esc(x.codigo + ' · ' + x.articulo) + '</div><div class="s">' + esc(x.cliente) + (x.equipo ? ' · ' + esc(x.equipo) : '') + (x.proveedor ? ' · ' + esc(x.proveedor) : '') + (x.dias !== null ? ' · hace ' + x.dias + ' días' : '') + '</div><div class="chips"><span class="chip warn">' + esc(x.resultado) + '</span></div></div></button>';
     }, 'No hay repuestos por devolver.');
     h += seccion('Repuestos usados sin confirmar si sirvieron', d.repuestos_sin_confirmar || [], function(x){
       return '<button class="item" type="button" data-act="ci-datos" data-t="PEDIDOS" data-id="' + esc(x.cliente_id) + '"><div class="body"><div class="t">' + esc(x.codigo + ' · ' + x.articulo) + '</div><div class="s">' + esc(x.cliente) + (x.equipo ? ' · ' + esc(x.equipo) : '') + (x.proveedor ? ' · ' + esc(x.proveedor) : '') + ' · pedido ' + esc(fmtFecha(x.desde)) + '</div><div class="chips"><span class="chip">' + esc(x.motivo) + '</span></div></div></button>';
     }, 'Todo lo comprado tiene su resultado (instalado, sobrante, no corresponde o defectuoso).');
+    h += seccion('Por facturar' + (d.total_por_facturar ? ' · ' + pesos(d.total_por_facturar) : ''), d.por_facturar || [], function(x){
+      return '<button class="item" type="button" data-act="ci-datos" data-t="CONCEPTOS" data-id="' + esc(x.cliente_id) + '"><div class="body"><div class="t">' + esc(x.codigo) + ' · ' + pesos(x.pendiente) + '</div><div class="s">' + esc(x.cliente) + ' · ' + esc(x.grupo || x.descripcion) + (x.documentado ? ' · ya documentado ' + pesos(x.documentado) : '') + '</div></div></button>';
+    }, 'No hay cobros por facturar. (Marca "Se factura" en el cobro para que aparezca aquí hasta emitir la factura o boleta.)');
     if (d.saldos.length) h += seccion('Saldos por cliente', d.saldos, function(x){
       return '<button class="item" type="button" data-act="cli-control" data-id="' + esc(x.cliente_id) + '"><div class="body"><div class="t">' + esc(x.cliente) + '</div><div class="s">Por cobrar ' + pesos(x.saldo_por_cobrar) + (x.pago_sin_imputar > 0 ? ' · pago sin asignar ' + pesos(x.pago_sin_imputar) : '') + '</div>' + (x.estado !== 'OK' ? '<div class="chips"><span class="chip warn">' + (x.estado === 'REVISAR' ? 'Revisar' : 'Incompleto') + '</span></div>' : '') + '</div></button>';
     }, '');
     $('ciBody').outerHTML = '<div id="ciBody">' + h + '</div>';
+    cierrePedidosLote(peds);
   }).catch(function(e){ $('ciBody').outerHTML = '<div id="ciBody" class="empty">' + esc(e.message || 'No se pudo cargar.') + '</div>'; });
+}
+
+/* 1.36: pedidos en lote desde Cierre */
+function cierrePedidosLote(peds){
+  if (!peds || !peds.length) return;
+  var cbs = [].slice.call(document.querySelectorAll('.ciPed')), btns = [].slice.call(document.querySelectorAll('[data-pl]'));
+  function sel(){ return cbs.filter(function(c){ return c.checked; }).map(function(c){ return peds[Number(c.getAttribute('data-i'))]; }); }
+  function act(){ var n = sel().length; btns.forEach(function(b){ b.disabled = !n; }); $('ciPedTodos').checked = n === cbs.length; }
+  cbs.forEach(function(c){ c.addEventListener('change', act); });
+  $('ciPedTodos').addEventListener('change', function(){ var v = this.checked; cbs.forEach(function(c){ c.checked = v; }); act(); });
+  btns.forEach(function(b){ b.addEventListener('click', function(){
+    var lista = sel(), accion = b.getAttribute('data-pl'); if (!lista.length) return;
+    var txt = { instalado: 'marcar como recibidos e instalados / entregados', recibido: 'marcar como recibidos (quedan en inventario)', cancelar: 'cancelar' }[accion];
+    if (!confirm('¿' + txt.charAt(0).toUpperCase() + txt.slice(1) + ' ' + lista.length + ' pedido(s)?\n' + lista.map(function(x){ return x.codigo + ' · ' + x.articulo; }).slice(0, 12).join('\n'))) return;
+    btns.forEach(function(x){ x.disabled = true; }); b.textContent = 'Guardando…';
+    call('pedidos_lote', { accion: accion, items: lista.map(function(x){ return { id: x.pedido_id, version: x.version }; }), op_id: opId() }).then(function(r){
+      toast(r.data.hechos.length + ' pedido(s) listos.' + (r.data.saltados.length ? ' ' + r.data.saltados.length + ' saltado(s).' : ''));
+      PORHACER.f = 0; renderCierre();
+    }).catch(function(){ renderCierre(); });
+  }); });
 }
 
 /* ───── pestaña Revisar (administración) ───── */
