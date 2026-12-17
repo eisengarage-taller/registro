@@ -288,8 +288,8 @@ var CONTRACT = {
         { k: 'giro', t: 'text' },
         { k: 'direccion', t: 'text' },
         { k: 'comuna', t: 'text' },
-        { k: 'telefono', t: 'text' },
-        { k: 'correo', t: 'email' },
+        { k: 'telefono', t: 'text', d: '1.33: ya no se guarda (decisión 16-12-2026: los celulares quedan en el teléfono de Víctor). Solo se puede vaciar.' },
+        { k: 'correo', t: 'email', d: '1.33: ya no se guarda (decisión 16-12-2026). Solo se puede vaciar.' },
         { k: 'rol_solicitante', t: 'bool' },
         { k: 'rol_propietario', t: 'bool' },
         { k: 'rol_pagador', t: 'bool' },
@@ -819,7 +819,8 @@ var CONTRACT = {
         { k: 'opcional', t: 'bool', d: 'Sí = recomendado: el cliente elige si lo acepta.' },
         { k: 'total', t: 'money', calc: true, d: 'Cantidad × precio unitario (neto).' },
         { k: 'concepto_id', t: 'ref', ref: 'CONCEPTOS', calc: true, d: 'Cobro creado al confirmar la autorización.' },
-        { k: 'notas', t: 'long', d: 'Notas internas (no se publican).' }
+        { k: 'notas', t: 'long', d: 'Notas internas (no se publican).' },
+        { k: 'alternativa', t: 'text', d: '1.33: grupo de alternativas (ej. "Bujías"). Los ítems con el mismo texto son opciones (original, alternativa japonesa, china…): el cliente elige una. Si son opcionales, puede no elegir ninguna.' }
       ]
     },
 
@@ -1397,6 +1398,8 @@ function updateRow_(ctx, table, id, version, changes, meta) {
       if (String(a) === String(b)) return;
       // Completar un dato vacío no es una corrección; cambiar un dato existente sí.
       if (isEmpty_(a) || a === false && k !== 'anulado') return;
+      // 1.33: vaciar el teléfono o correo antiguo de un contacto no deja copia en RECTIFICACIONES.
+      if (table === 'CONTACTOS' && (k === 'telefono' || k === 'correo') && isEmpty_(b)) return;
       rects.push({ cliente_id: row.cliente_id || '', tabla: table, registro_id: row.codigo || row.id, campo: k, valor_anterior: String(a), valor_nuevo: String(b), motivo: meta.motivo || '', fuente: meta.fuente || '', autor: ctx.user.correo, fecha: at });
     });
   }
@@ -1552,6 +1555,14 @@ function tarifaVigente_(ctx, usuarioId, tipoTrabajo, fecha) {
 }
 
 var RULES_ = {
+  // 1.33 (decisión de Víctor 16-12-2026): no se guardan celulares ni correos de personas; solo se pueden vaciar.
+  CONTACTOS: {
+    before: function (ctx, row, prev) {
+      ['telefono', 'correo'].forEach(function (k) {
+        if (!isEmpty_(row[k]) && (!prev || String(prev[k]) !== String(row[k]))) fail_('DATO_NO_PERMITIDO', 'No se guardan ' + (k === 'telefono' ? 'teléfonos' : 'correos') + ' de personas en EG Registro (quedan en el teléfono de Víctor). Deja ese campo vacío.');
+      });
+    }
+  },
   EQUIPOS: {
     before: function (ctx, row, prev, w) {
       // P-1: si el vehículo pasa a otro cliente, la autorización del historial y su enlace quedan anulados
@@ -2088,6 +2099,8 @@ var RULES_ = {
       if (prev && prev.presupuesto_id !== row.presupuesto_id) fail_('VALOR_INVALIDO', 'Un ítem no se cambia de presupuesto.');
       if (PRESUPUESTO_CERRADOS.indexOf(ps.estado) >= 0 && ctx._presupuestoAccion !== true) fail_('PRESUPUESTO_CERRADO', 'El presupuesto ' + ps.codigo + ' está ' + ps.estado + ': sus ítems ya no se cambian.');
       row.cliente_id = ps.cliente_id;
+      row.alternativa = String(row.alternativa == null ? '' : row.alternativa).replace(/\s+/g, ' ').trim();
+      if (row.alternativa.length > 40) fail_('VALOR_INVALIDO', 'El nombre del grupo de alternativas es de máximo 40 letras.');
       if (isEmpty_(row.cantidad)) row.cantidad = 1;
       if (!(Number(row.cantidad) > 0)) fail_('VALOR_INVALIDO', 'La cantidad debe ser mayor que cero.');
       if (!isEmpty_(row.catalogo_id) && isEmpty_(row.costo_unitario)) {
@@ -3244,14 +3257,60 @@ function presupuestoItems_(ctx, ps) {
     return oa !== ob ? oa - ob : (String(a.codigo) < String(b.codigo) ? -1 : 1);
   });
 }
+/** 1.33: grupos de alternativas de un presupuesto, en el orden en que aparecen. { nombre, opcional, items } */
+function presupuestoGrupos_(items) {
+  var g = {}, orden = [];
+  items.forEach(function (x) {
+    if (isEmpty_(x.alternativa)) return;
+    var k = String(x.alternativa).toLowerCase();
+    if (!g[k]) { g[k] = { nombre: String(x.alternativa), opcional: x.opcional === true, items: [] }; orden.push(k); }
+    g[k].items.push(x);
+  });
+  return orden.map(function (k) { return g[k]; });
+}
+/** Problemas de los grupos (vacío = bien): todas las opciones de un grupo son necesarias u opcionales, y hay al menos dos. */
+function presupuestoGruposProblema_(items) {
+  var p = [];
+  presupuestoGrupos_(items).forEach(function (g) {
+    if (g.items.some(function (x) { return (x.opcional === true) !== g.opcional; })) p.push('En "' + g.nombre + '" todas las opciones deben ser necesarias o todas opcionales.');
+    else if (g.items.length < 2) p.push('El grupo "' + g.nombre + '" tiene una sola opción: agrega otra o deja el grupo vacío.');
+  });
+  return p;
+}
+/** Ítems que el cliente puede elegir (opcionales y opciones de grupos). */
+function presupuestoElegible_(x) { return x.opcional === true || !isEmpty_(x.alternativa); }
+/** Problema de una elección (ids aceptados) al autorizar: vacío = válida. */
+function presupuestoEleccionProblema_(items, ops) {
+  if (ops.some(function (id) { return !items.some(function (x) { return x.id === id && presupuestoElegible_(x); }); })) return 'Un ítem elegido no es opcional ni alternativa de este presupuesto.';
+  var mal = '';
+  presupuestoGrupos_(items).forEach(function (g) {
+    var n = g.items.filter(function (x) { return ops.indexOf(x.id) >= 0; }).length;
+    if (!mal && n > 1) mal = 'En "' + g.nombre + '" se eligió más de una opción.';
+    if (!mal && n === 0 && !g.opcional) mal = 'Falta elegir una opción en "' + g.nombre + '".';
+  });
+  return mal;
+}
+/**
+ * Totales con IVA. necesario = lo fijo + la opción más barata de cada grupo necesario (desde = true si hay grupos con precios distintos).
+ * opcional = opcionales sueltos + la opción más barata de cada grupo opcional. aceptado = lo fijo + lo elegido (aceptados).
+ */
 function presupuestoTotales_(items, ivaPct, aceptados) {
-  var nec = 0, opc = 0, acept = 0;
+  var fijo = 0, opc = 0, acept = 0, desde = false;
   items.forEach(function (x) {
     var t = Number(x.total) || 0;
-    if (x.opcional === true) { opc += t; if (aceptados && aceptados.indexOf(x.id) >= 0) acept += t; } else nec += t;
+    if (aceptados && aceptados.indexOf(x.id) >= 0 && presupuestoElegible_(x)) acept += t;
+    if (!isEmpty_(x.alternativa)) return;
+    if (x.opcional === true) opc += t; else fijo += t;
+  });
+  var nec = fijo;
+  presupuestoGrupos_(items).forEach(function (g) {
+    var ts = g.items.map(function (x) { return Number(x.total) || 0; }), min = Math.min.apply(null, ts);
+    if (g.opcional) opc += min; else { nec += min; if (Math.max.apply(null, ts) !== min) desde = true; }
   });
   var con = function (n) { return { neto: n, iva: Math.round(n * ivaPct / 100), total: n + Math.round(n * ivaPct / 100) }; };
-  return { necesario: con(nec), opcional: con(opc), aceptado: con(nec + acept) };
+  var r = { necesario: con(nec), opcional: con(opc), aceptado: con(fijo + acept) };
+  if (desde) r.necesario.desde = true;
+  return r;
 }
 function vehiculoPublico_(e) {
   if (!e) return null;
@@ -3260,7 +3319,7 @@ function vehiculoPublico_(e) {
 /** Opcionales aceptados de un presupuesto autorizado: los que tienen su cobro creado. */
 function presupuestoAceptados_(ps, items) {
   if (ps.estado !== 'Autorizado') return null;
-  return items.filter(function (x) { return x.opcional === true && !isEmpty_(x.concepto_id); }).map(function (x) { return x.id; });
+  return items.filter(function (x) { return presupuestoElegible_(x) && !isEmpty_(x.concepto_id); }).map(function (x) { return x.id; });
 }
 function presupuestoContenido_(ctx, ps) {
   var items = presupuestoItems_(ctx, ps), iva = ivaPct_(ctx);
@@ -3273,7 +3332,8 @@ function presupuestoContenido_(ctx, ps) {
     cliente: { nombre: String(cli.nombre_publico || '').trim() }, vehiculo: vehiculoPublico_(getRow_(ctx, 'EQUIPOS', ps.equipo_id)),
     items: items.map(function (x) {
       var o = { id: x.id, tipo: x.tipo, descripcion: x.descripcion, cantidad: Number(x.cantidad) || 1, unidad: x.unidad || '', precio_unitario: Number(x.precio_unitario) || 0, total: Number(x.total) || 0, opcional: x.opcional === true };
-      if (acept && o.opcional) o.aceptado = acept.indexOf(x.id) >= 0;
+      if (!isEmpty_(x.alternativa)) o.alternativa = String(x.alternativa);
+      if (acept && presupuestoElegible_(x)) o.aceptado = acept.indexOf(x.id) >= 0;
       return o;
     }),
     iva_pct: iva, totales: presupuestoTotales_(items, iva, acept || undefined),
@@ -3283,7 +3343,7 @@ function presupuestoContenido_(ctx, ps) {
 /** Lo que el cliente aceptaría (sin fechas ni estado): sirve para saber si la BASE cambió después de publicar. */
 function presupuestoHuellaCliente_(c) {
   return historialSha_(stableJson_({ titulo: c.titulo, diagnostico: c.diagnostico, condiciones: c.condiciones, vehiculo: c.vehiculo, cobro: c.cobro,
-    items: (c.items || []).map(function (x) { return [x.id, x.tipo, x.descripcion, x.cantidad, x.unidad, x.precio_unitario, x.total, x.opcional === true]; }) }));
+    items: (c.items || []).map(function (x) { var a = [x.id, x.tipo, x.descripcion, x.cantidad, x.unidad, x.precio_unitario, x.total, x.opcional === true]; if (x.alternativa) a.push(String(x.alternativa)); return a; }) }));
 }
 /** Último contenido publicado del presupuesto (o null). */
 function presupuestoPublicado_(ctx, ps) {
@@ -3345,7 +3405,7 @@ function presupuestoGuardar_(ctx, p) {
     var u = updateRow_(ctx, 'PRESUPUESTOS', h.id, h.version, datos, { opId: p.op_id, noRect: true });
     ps = u.row; warnings = warnings.concat(u.warnings);
   }
-  var itemCampos = ['orden', 'tipo', 'descripcion', 'cantidad', 'unidad', 'catalogo_id', 'costo_unitario', 'margen_pct', 'precio_unitario', 'opcional', 'notas'];
+  var itemCampos = ['orden', 'tipo', 'descripcion', 'cantidad', 'unidad', 'catalogo_id', 'costo_unitario', 'margen_pct', 'precio_unitario', 'opcional', 'notas', 'alternativa'];
   items.forEach(function (it, i) {
     var d = {}; itemCampos.forEach(function (k) { if (it[k] !== undefined) d[k] = it[k]; });
     if (isEmpty_(d.orden)) d.orden = i + 1;
@@ -3366,6 +3426,7 @@ function presupuestoGuardar_(ctx, p) {
     if (x.anulado !== true) anularRow_(ctx, 'PRESUPUESTO_ITEMS', id, x.version, 'Quitado del presupuesto', p.op_id, 'App · Presupuesto');
   });
   if (!presupuestoItems_(ctx, ps).length) warnings.push({ code: 'SIN_ITEMS', message: 'El presupuesto no tiene ítems todavía.' });
+  presupuestoGruposProblema_(presupuestoItems_(ctx, ps)).forEach(function (m) { warnings.push({ code: 'GRUPO', message: m + ' Así no se puede publicar.' }); });
   // Avisos repetidos (por ejemplo, el mismo "PUBLICADO" de cada ítem) se muestran una vez.
   var vistos = {}; warnings = warnings.filter(function (w) { var k = w.code + '|' + w.message; if (vistos[k]) return false; vistos[k] = true; return true; });
   return { data: vistaPresupuestos_(ctx, { presupuesto_id: ps.id }).data[0], warnings: warnings };
@@ -3377,6 +3438,7 @@ function presupuestoPublicar_(ctx, p) {
   if (ctx._opRepetida && ps.estado === 'Publicado' && !isEmpty_(ps.enlace_codigo)) return { data: { url: enlaceUrl_(ctx, 'presupuesto', ps.enlace_codigo), revision: Number(ps.revision) || 1, nueva: false, vence: ps.vence_en }, warnings: [], duplicate: true };
   if (ps.estado !== 'Borrador' && ps.estado !== 'Publicado') fail_('PRESUPUESTO_CERRADO', 'El presupuesto ' + ps.codigo + ' está ' + ps.estado + '.');
   if (!presupuestoItems_(ctx, ps).length) fail_('SIN_CONTENIDO', 'Agrega al menos un ítem antes de publicar.');
+  var gp = presupuestoGruposProblema_(presupuestoItems_(ctx, ps)); if (gp.length) fail_('GRUPO', gp.join(' '));
   if (isEmpty_(ctx.config && ctx.config.publico_url_base)) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
   var pub = historialPublico_(ctx), ahora = now_(ctx);
   var validez = isEmpty_(ps.validez_dias) ? cfgEntero_(ctx, 'presupuesto_validez_dias', 15, 1, 365) : Number(ps.validez_dias);
@@ -3405,7 +3467,9 @@ function presupuestoCerrar_(ctx, p) {
   if (ps.estado !== 'Borrador' && ps.estado !== 'Publicado') fail_('PRESUPUESTO_CERRADO', 'El presupuesto ' + ps.codigo + ' ya está ' + ps.estado + '.');
   if (p.decision !== 'Autorizado' && p.decision !== 'Rechazado') fail_('VALOR_INVALIDO', 'Decisión: Autorizado o Rechazado.');
   var ops = Array.isArray(p.opcionales) ? p.opcionales : [];
-  ops.forEach(function (id) { if (!items.some(function (x) { return x.id === id && x.opcional === true; })) fail_('VALOR_INVALIDO', 'Un opcional aceptado no es de este presupuesto.'); });
+  ops = ops.map(String);
+  if (ops.some(function (id) { return !items.some(function (x) { return x.id === id && presupuestoElegible_(x); }); })) fail_('VALOR_INVALIDO', 'Un opcional aceptado no es de este presupuesto.');
+  if (p.decision === 'Autorizado') { var gp = presupuestoGruposProblema_(items), el = presupuestoEleccionProblema_(items, ops); if (gp.length) fail_('GRUPO', gp.join(' ')); if (el) fail_('ELECCION', el); }
   var resp = null, avisos = [];
   if (!isEmpty_(p.respuesta_id)) {
     resp = presupuestoRespuestas_(ctx, ps).filter(function (r) { return r.id === p.respuesta_id; })[0];
@@ -3429,7 +3493,7 @@ function presupuestoCerrar_(ctx, p) {
   try {
     if (p.decision === 'Autorizado') {
       if (!items.length) fail_('SIN_CONTENIDO', 'El presupuesto no tiene ítems.');
-      var ok = items.filter(function (x) { return x.opcional !== true || ops.indexOf(x.id) >= 0; });
+      var ok = items.filter(function (x) { return presupuestoElegible_(x) ? ops.indexOf(x.id) >= 0 : true; });
       // P-8: el IVA se calcula sobre el total (igual que lo publicado) y se reparte entre los cobros;
       // la diferencia de redondeo va al último, así los cobros suman exactamente el total autorizado.
       var totalCon = presupuestoTotales_(items, iva, ops).aceptado.total;
@@ -3451,7 +3515,7 @@ function presupuestoCerrar_(ctx, p) {
     }
     ps = sysUpdate_(ctx, 'PRESUPUESTOS', ps.id, {
       estado: p.decision, cerrado_en: ahora, respuesta: resp ? resp.respuesta : (p.decision === 'Autorizado' ? 'Autorizo' : 'No autorizo'),
-      respuesta_detalle: detalle + (ops.length ? ' · opcionales aceptados: ' + items.filter(function (x) { return ops.indexOf(x.id) >= 0; }).map(function (x) { return x.codigo; }).join(', ') : '')
+      respuesta_detalle: detalle + (ops.length ? ' · elegidos: ' + items.filter(function (x) { return ops.indexOf(x.id) >= 0; }).map(function (x) { return x.codigo; }).join(', ') : '')
     }, 'Presupuesto ' + p.decision.toLowerCase());
     // Si estaba publicado, el cliente ve el resultado (y ya no puede responder).
     if (!isEmpty_(ps.enlace_codigo) && ctx.publico) {
@@ -3806,7 +3870,7 @@ function contextoTexto_(ctx, c) {
     L.push(''); L.push('## Presupuestos');
     pss.forEach(function (x) {
       var tr = getRow_(ctx, 'TRABAJOS', x.trabajo_id), tot = presupuestoTotales_(presupuestoItems_(ctx, x), ivaPct_(ctx));
-      L.push('- ' + x.codigo + (tr ? ' (' + tr.codigo + ')' : '') + ' · ' + celda(x.titulo, 100) + ' · ' + x.estado + (x.vence_en && x.estado === 'Publicado' ? ' hasta ' + x.vence_en : '') + ' · necesario $' + miles(tot.necesario.total) + ' con IVA' + (tot.opcional.neto ? ' · opcional $' + miles(tot.opcional.total) : '') + (x.respuesta ? ' · respuesta: ' + x.respuesta : ''));
+      L.push('- ' + x.codigo + (tr ? ' (' + tr.codigo + ')' : '') + ' · ' + celda(x.titulo, 100) + ' · ' + x.estado + (x.vence_en && x.estado === 'Publicado' ? ' hasta ' + x.vence_en : '') + ' · necesario ' + (tot.necesario.desde ? 'desde ' : '') + '$' + miles(tot.necesario.total) + ' con IVA' + (tot.opcional.neto ? ' · opcional $' + miles(tot.opcional.total) : '') + (x.respuesta ? ' · respuesta: ' + x.respuesta : ''));
     });
   }
   L.push(''); L.push('## Vehículos y equipos');
@@ -6623,7 +6687,7 @@ function abrirPresupuestos(filtro){
       (r.data.length ? '<div class="list">' + r.data.map(function(x){
         var p = x.presupuesto, m = x.totales.necesario.neto ? Math.round((1 - x.costo_neto / (x.totales.necesario.neto + x.totales.opcional.neto)) * 100) : null;
         return '<button class="item" type="button" data-act="ps-abrir" data-id="' + esc(p.id) + '"><div class="body"><div class="t">' + esc(p.codigo) + ' · ' + esc(p.titulo) + '</div>' +
-          '<div class="s">' + esc(x.trabajo.codigo || '') + ' · ' + pesos(x.totales.necesario.total) + ' con IVA' + (x.totales.opcional.neto ? ' + opcional ' + pesos(x.totales.opcional.total) : '') + (x.costo_neto && m !== null ? ' · margen aprox. ' + m + ' %' : '') + '</div>' +
+          '<div class="s">' + esc(x.trabajo.codigo || '') + ' · ' + (x.totales.necesario.desde ? 'desde ' : '') + pesos(x.totales.necesario.total) + ' con IVA' + (x.totales.opcional.neto ? ' + opcional ' + pesos(x.totales.opcional.total) : '') + (x.costo_neto && m !== null ? ' · margen aprox. ' + m + ' %' : '') + '</div>' +
           '<div class="chips">' + chipPs(p.estado) + (p.vence_en && p.estado === 'Publicado' ? '<span class="chip">hasta ' + esc(fmtFecha(p.vence_en)) + '</span>' : '') + (x.respuestas.filter(function(z){ return z.estado === 'Nueva'; }).length ? '<span class="chip warn">respuesta nueva</span>' : '') + '</div></div></button>';
       }).join('') + '</div>' : '<div class="empty">Sin presupuestos.</div>');
     abrirHoja('Presupuestos', h);
@@ -6665,7 +6729,8 @@ function filaItemPs(it, i){
     '<label class="f"><span>Repuesto del catálogo (opcional)</span><select class="i piCat">' + catOpts + '</select></label>' +
     '<div class="row2"><label class="f"><span>Costo neto (interno)</span><input class="i piCosto" inputmode="numeric" value="' + esc(numEditor(it.costo_unitario)) + '"></label><label class="f"><span>Margen %</span><input class="i piMargen" inputmode="decimal" value="' + esc(numEditor(it.margen_pct)) + '"></label></div>' +
     '<label class="f"><span>Precio neto unitario al cliente (vacío = costo y margen)</span><input class="i piPrecio" inputmode="numeric" value="' + esc(numEditor(precioVisible(it))) + '"></label>' +
-    '<div class="inline" style="justify-content:space-between;flex-wrap:wrap"><label class="inline" style="gap:8px"><input type="checkbox" class="piOpc"' + (it.opcional === true ? ' checked' : '') + '> Opcional (recomendado)</label><span class="s piCalc" style="color:var(--acero)"></span><button class="btn ghost" type="button" data-act="ps-quitar">Quitar</button></div></div>';
+    '<label class="f"><span>Grupo de alternativas (ej. Bujías: mismo texto = el cliente elige una)</span><input class="i piAlt" maxlength="40" value="' + esc(it.alternativa || '') + '" placeholder="Vacío = ítem normal"></label>' +
+    '<div class="inline" style="justify-content:space-between;flex-wrap:wrap"><label class="inline" style="gap:8px"><input type="checkbox" class="piOpc"' + (it.opcional === true ? ' checked' : '') + '> Opcional (recomendado)</label><span class="s piCalc" style="color:var(--acero)"></span><span class="inline" style="gap:6px"><button class="btn ghost" type="button" data-act="ps-alt" title="Agrega otra opción de este ítem (ej. original / japonesa / china)">+ Alternativa</button><button class="btn ghost" type="button" data-act="ps-quitar">Quitar</button></span></div></div>';
 }
 function editorPresupuesto(x){
   var p = x.presupuesto, cerrado = ['Autorizado', 'Rechazado', 'Retirado'].indexOf(p.estado) >= 0;
@@ -6706,6 +6771,7 @@ function leerItemsPs(){
     it.cantidad = num('.piCant'); it.catalogo_id = el.querySelector('.piCat').value;
     it.costo_unitario = num('.piCosto'); it.margen_pct = num('.piMargen'); it.precio_unitario = num('.piPrecio');
     it.opcional = el.querySelector('.piOpc').checked;
+    it.alternativa = el.querySelector('.piAlt').value.replace(/\s+/g, ' ').trim();
   });
 }
 function calcItemPs(it){
@@ -6723,16 +6789,25 @@ function pintarItemsPs(){
 }
 function totalesPs(){
   leerItemsPs();
-  var iva = (PSU.actual && PSU.actual.iva_pct) || 19, nec = 0, opc = 0, costo = 0, ventaC = 0;
+  var iva = (PSU.actual && PSU.actual.iva_pct) || 19, nec = 0, opc = 0, costo = 0, ventaC = 0, grupos = {}, desde = false, avisoG = [];
   Array.prototype.forEach.call(document.querySelectorAll('.psItem'), function(el){
     var it = PSU.items[+el.getAttribute('data-i')], c = calcItemPs(it);
     el.querySelector('.piCalc').textContent = c.total == null ? 'Falta precio' : pesos(c.precio) + ' c/u · total ' + pesos(c.total) + ' neto';
-    if (c.total != null) { if (it.opcional) opc += c.total; else nec += c.total; }
+    if (it.alternativa) { var gk = it.alternativa.toLowerCase(); (grupos[gk] = grupos[gk] || { nombre: it.alternativa, items: [] }).items.push({ opcional: !!it.opcional, total: c.total }); }
+    else if (c.total != null) { if (it.opcional) opc += c.total; else nec += c.total; }
     if (c.costo != null) { costo += c.costo * c.cant; if (c.total != null) ventaC += c.total; }
+  });
+  // 1.33: de cada grupo cuenta la opción más barata ("desde"); el grupo debe tener 2+ opciones, todas necesarias u opcionales.
+  Object.keys(grupos).forEach(function(k){
+    var g = grupos[k], ts = g.items.map(function(x){ return x.total || 0; }), min = Math.min.apply(null, ts), op = g.items[0].opcional;
+    if (g.items.length < 2) avisoG.push('"' + g.nombre + '" tiene una sola opción');
+    if (g.items.some(function(x){ return x.opcional !== op; })) avisoG.push('en "' + g.nombre + '" marca todas como opcionales o ninguna');
+    if (op) opc += min; else { nec += min; if (Math.max.apply(null, ts) !== min) desde = true; }
   });
   var ci = function(n){ return n + Math.round(n * iva / 100); };
   var t = $('psTot'); if (!t) return;
-  t.innerHTML = '<dl class="kv"><dt>Necesario neto</dt><dd>' + pesos(nec) + '</dd><dt>IVA ' + iva + ' %</dt><dd>' + pesos(Math.round(nec * iva / 100)) + '</dd><dt><b>Total</b></dt><dd><b>' + pesos(ci(nec)) + '</b></dd>' +
+  t.innerHTML = (avisoG.length ? '<p class="s" style="margin:0 0 6px;color:var(--senal)">Grupos: ' + esc(avisoG.join('; ')) + '. Así no se puede publicar.</p>' : '') +
+    '<dl class="kv"><dt>Necesario neto' + (desde ? ' (desde)' : '') + '</dt><dd>' + pesos(nec) + '</dd><dt>IVA ' + iva + ' %</dt><dd>' + pesos(Math.round(nec * iva / 100)) + '</dd><dt><b>Total al cliente' + (desde ? ' desde' : '') + '</b></dt><dd><b>' + pesos(ci(nec)) + '</b></dd>' +
     (opc ? '<dt>Opcional</dt><dd>' + pesos(ci(opc)) + ' con IVA</dd>' : '') +
     (costo ? '<dt>Costo (interno)</dt><dd>' + pesos(costo) + (ventaC ? ' · margen ' + Math.round((1 - costo / ventaC) * 100) + ' % en ítems con costo' : '') + '</dd>' : '') + '</dl>';
 }
@@ -6745,7 +6820,7 @@ function guardarPresupuesto(btn, luego){
     cobro: Array.prototype.map.call(document.querySelectorAll('.psCobro:checked'), function(c){ return c.value; }).join(',') };
   if (p.id) { cab.id = p.id; cab.version = p.version; delete cab.trabajo_id; }
   var items = PSU.items.map(function(it, i){
-    var o = { orden: i + 1, tipo: it.tipo, descripcion: it.descripcion, cantidad: it.cantidad, catalogo_id: it.catalogo_id, costo_unitario: it.costo_unitario, margen_pct: it.margen_pct, precio_unitario: it.precio_unitario, opcional: it.opcional };
+    var o = { orden: i + 1, tipo: it.tipo, descripcion: it.descripcion, cantidad: it.cantidad, catalogo_id: it.catalogo_id, costo_unitario: it.costo_unitario, margen_pct: it.margen_pct, precio_unitario: it.precio_unitario, opcional: it.opcional, alternativa: it.alternativa || '' };
     if (it.id) { o.id = it.id; o.version = it.version; }
     return o;
   });
@@ -6770,19 +6845,26 @@ function publicarPresupuesto(btn){
 function abrirConfirmarPs(respId){
   var x = PSU.actual, p = x.presupuesto, r = respId ? x.respuestas.filter(function(z){ return z.id === respId; })[0] : null;
   var opsResp = []; try { opsResp = r && r.opcionales ? JSON.parse(r.opcionales) : []; } catch (e) {}
-  var opc = x.items.filter(function(it){ return it.opcional === true; });
+  var opc = x.items.filter(function(it){ return it.opcional === true && !it.alternativa; });
+  // 1.33: grupos de alternativas: una opción por grupo (radio); en grupos opcionales, "Ninguna".
+  var grp = [], gi = {};
+  x.items.forEach(function(it){ if (!it.alternativa) return; var k = it.alternativa.toLowerCase(); if (gi[k] === undefined) { gi[k] = grp.length; grp.push({ nombre: it.alternativa, opcional: it.opcional === true, items: [] }); } grp[gi[k]].items.push(it); });
+  var grpHtml = grp.map(function(g, n){
+    return '<div class="f"><span>' + esc(g.nombre) + (g.opcional ? ' (opcional)' : ' · elige una') + '</span>' + g.items.map(function(it){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="radio" name="pcG' + n + '" class="pcOpc" value="' + esc(it.id) + '"' + (opsResp.indexOf(it.id) >= 0 ? ' checked' : '') + (r ? ' disabled' : '') + '> ' + esc(it.descripcion) + ' · ' + pesos(it.total) + ' neto</label>'; }).join('') +
+      (g.opcional ? '<label class="inline" style="gap:8px;padding:4px 0"><input type="radio" name="pcG' + n + '" class="pcOpc" value=""' + (g.items.some(function(it){ return opsResp.indexOf(it.id) >= 0; }) ? '' : ' checked') + (r ? ' disabled' : '') + '> Ninguna</label>' : '') + '</div>';
+  }).join('');
   var dec = r ? (r.respuesta === 'Autorizo' ? 'Autorizado' : 'Rechazado') : 'Autorizado';
   var h = (r ? '<p style="margin:0 0 8px">Respuesta web de <b>' + esc(r.nombre) + '</b> (' + esc(fechaHora(r.recibido_en)) + '): <b>' + esc(r.respuesta) + '</b>.</p>' : '<label class="f"><span>¿Cómo respondió? *</span><input class="i" id="pcDet" placeholder="Ej. Autorizó por WhatsApp el 27-10"></label>') +
     '<label class="f"><span>Resultado</span><select class="i" id="pcDec"' + (r ? ' disabled' : '') + '>' + options(['Autorizado', 'Rechazado'], dec) + '</select></label>' +
-    (opc.length ? '<div class="f" id="pcOpcF"><span>Opcionales aceptados</span>' + opc.map(function(it){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="pcOpc" value="' + esc(it.id) + '"' + (opsResp.indexOf(it.id) >= 0 ? ' checked' : '') + (r ? ' disabled' : '') + '> ' + esc(it.descripcion) + ' · ' + pesos(it.total) + ' neto</label>'; }).join('') + '</div>' : '') +
+    grpHtml + (opc.length ? '<div class="f" id="pcOpcF"><span>Opcionales aceptados</span>' + opc.map(function(it){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="pcOpc" value="' + esc(it.id) + '"' + (opsResp.indexOf(it.id) >= 0 ? ' checked' : '') + (r ? ' disabled' : '') + '> ' + esc(it.descripcion) + ' · ' + pesos(it.total) + ' neto</label>'; }).join('') + '</div>' : '') +
     (r ? '<p class="s" style="color:var(--acero)">Se confirma exactamente lo que el cliente eligió en la web. Si aceptó otra cosa, cierra esta hoja y usa "Registrar respuesta por otro medio" con el detalle.</p>' : '') +
-    '<p class="s" style="color:var(--acero)">Autorizado crea los cobros (con IVA incluido) de lo necesario y de los opcionales marcados, y deja el trabajo Autorizado.</p>' +
+    '<p class="s" style="color:var(--acero)">Autorizado crea los cobros (con IVA incluido) de lo necesario, de la opción elegida en cada grupo y de los opcionales marcados, y deja el trabajo Autorizado.</p>' +
     '<button class="btn big go" type="button" data-act="ps-confirmar-ok" data-id="' + esc(respId || '') + '">Confirmar</button>';
   abrirHoja('Confirmar ' + p.codigo, h);
 }
 function confirmarPresupuesto(btn){
   var x = PSU.actual, respId = btn.getAttribute('data-id');
-  var body = { presupuesto_id: x.presupuesto.id, decision: $('pcDec').value, opcionales: $('pcDec').value === 'Autorizado' ? Array.prototype.map.call(document.querySelectorAll('.pcOpc:checked'), function(c){ return c.value; }) : [], op_id: opId() };
+  var body = { presupuesto_id: x.presupuesto.id, decision: $('pcDec').value, opcionales: $('pcDec').value === 'Autorizado' ? Array.prototype.map.call(document.querySelectorAll('.pcOpc:checked'), function(c){ return c.value; }).filter(Boolean) : [], op_id: opId() };
   if (respId) body.respuesta_id = respId; else body.detalle = ($('pcDet').value || '').trim();
   btn.disabled = true;
   call('presupuesto_cerrar', body).then(function(r){
@@ -6971,7 +7053,8 @@ function leerCampo(c){
 function abrirFormulario(fila){
   var t = D.tabla;
   contratoDe(t).then(function(ct){
-    var cols = ct.columnas.filter(function(c){ return !c.calc; });
+    // 1.33: teléfono y correo de contactos ya no se guardan; solo aparecen para vaciar un dato antiguo.
+    var cols = ct.columnas.filter(function(c){ return !c.calc && !(t === 'CONTACTOS' && (c.k === 'telefono' || c.k === 'correo') && !(fila && fila[c.k])); });
     var refTabs = cols.filter(function(c){ return c.t === 'ref'; }).map(function(c){ return c.ref; });
     return Promise.all(refTabs.map(refsDe)).then(function(){
       var h = '<p style="margin-top:0;color:var(--acero)">' + esc(ct.descripcion) + '</p>';
@@ -7317,6 +7400,13 @@ document.addEventListener('click', function(ev){
   else if (a === 'ps-abrir') asegurarClientes().then(function(){ abrirPresupuesto(id); }).catch(function(){ abrirPresupuesto(id); });
   else if (a === 'ps-nuevo') nuevoPresupuesto();
   else if (a === 'ps-item') { leerItemsPs(); PSU.items.push({ tipo: 'Repuesto', cantidad: 1, opcional: false }); pintarItemsPs(); }
+  else if (a === 'ps-alt') {
+    // 1.33: otra opción del mismo ítem; si no tenía grupo, el grupo toma su descripción.
+    leerItemsPs(); var ai = +el.closest('.psItem').getAttribute('data-i'), base = PSU.items[ai]; if (!base) return;
+    if (!base.alternativa) base.alternativa = (base.descripcion || 'Opción').slice(0, 40);
+    PSU.items.splice(ai + 1, 0, { tipo: base.tipo, cantidad: base.cantidad, opcional: base.opcional, alternativa: base.alternativa, descripcion: base.descripcion ? base.descripcion + ' (alternativa)' : '' });
+    pintarItemsPs();
+  }
   else if (a === 'ps-quitar') { leerItemsPs(); var bi = +el.closest('.psItem').getAttribute('data-i'), q = PSU.items[bi]; if (q && q.id) PSU.borrar.push(q.id); PSU.items.splice(bi, 1); pintarItemsPs(); }
   else if (a === 'ps-guardar') guardarPresupuesto(el).catch(function(){});
   else if (a === 'ps-publicar') publicarPresupuesto(el);
