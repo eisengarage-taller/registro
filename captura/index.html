@@ -221,8 +221,8 @@ function procesarItem(item) {
       if (a && a.hecho) return;
       var subida = (a && !a.drive_id) ? subirArchivo(item, a, function (f) { a.avance = f; pintarAvance(item.id, i, f); }).then(function (id) { a.drive_id = id; return cola.poner(item); }) : Promise.resolve();
       return subida.then(function () {
-        var c = { tipo: a ? (i === 0 ? item.tipo : tipoDe(a.mime)) : item.tipo, fecha: item.fecha, origen: item.origen, titulo: item.titulo || (a ? a.nombre : ''), texto: i === 0 ? item.texto : '', url: i === 0 ? item.url : '' };
-        if (a && i === 0 && item.tipo === 'Nota') c.tipo = tipoDe(a.mime);
+        var c = { tipo: item.tipoDoc || (a ? (i === 0 ? item.tipo : tipoDe(a.mime)) : item.tipo), fecha: item.fecha, origen: item.origen, titulo: item.titulo || (a ? a.nombre : ''), texto: i === 0 ? item.texto : '', url: i === 0 ? item.url : '' };
+        if (a && i === 0 && item.tipo === 'Nota' && !item.tipoDoc) c.tipo = tipoDe(a.mime);
         // Destino para todas las partes; montos solo en la primera (un mismo documento no se cuenta dos veces).
         var ex = item.extra || {};
         Object.keys(ex).forEach(function (k) { if (i === 0 || k === 'destino' || k === 'cliente_id') c[k] = ex[k]; });
@@ -279,7 +279,7 @@ function pintar() {
   h += '<div class="card"><label for="cTitulo">Título (opcional: cliente, patente, trabajo)</label><input type="text" id="cTitulo" value="' + esc(F.titulo || '') + '" placeholder="Ej. KFDG29 frenos">' +
     '<label for="cTexto">Nota</label><textarea id="cTexto" placeholder="Lo que quieras dejar anotado">' + esc(F.texto || '') + '</textarea>' +
     (F.mostrarUrl || F.url ? '<label for="cUrl">Enlace</label><input type="url" id="cUrl" value="' + esc(F.url || '') + '" placeholder="https://">' : '') +
-    formDestino() +
+    formTipoDoc() + formDestino() +
     (F.archivos.length ? '<ul class="files">' + F.archivos.map(function (a, i) { return '<li><span>' + esc(a.nombre) + ' · ' + mb(a.blob.size) + '</span><button data-a="quitar" data-i="' + i + '">Quitar</button></li>'; }).join('') + '</ul>' : '') +
     '<div class="row"><button class="btn go" data-a="guardar"' + (guardando ? ' disabled' : '') + '>' + (guardando ? 'Guardando…' : 'Guardar captura') + '</button>' + (tiene ? '<button class="btn ghost" data-a="limpiar">Limpiar</button>' : '') + '</div></div>';
   h += '<div id="listas"></div>';
@@ -303,6 +303,22 @@ function cargarClientes() {
   }).catch(function () {});
 }
 function montoInput(id, label, v) { return '<div><label for="' + id + '">' + label + '</label><input type="text" inputmode="numeric" id="' + id + '" value="' + esc(v == null ? '' : v) + '" placeholder="$"></div>'; }
+/* 1.39: qué documento es (opcional). Todas las fotos de la captura quedan con ese tipo (ej. una factura de 2 hojas). */
+var TIPOS_DOC = ['Factura recibida', 'Factura emitida', 'Cotización recibida', 'Transferencia', 'Diagnóstico'];
+function formTipoDoc() {
+  return '<label>¿Es un documento? (opcional)</label><div class="seg">' + TIPOS_DOC.map(function (d) { return '<button type="button" data-a="tipodoc" data-v="' + d + '" class="' + (F.tipoDoc === d ? 'on' : '') + '">' + d + '</button>'; }).join('') + '</div>' +
+    (/^Factura/.test(F.tipoDoc || '') ? '<p class="s" style="margin:4px 0 0">Las facturas se guardan siempre (no se borran).</p>' : '');
+}
+/* 1.39: fotos más livianas (lado mayor 1600 px, JPEG): una foto del celular baja de ~4 MB a ~300 KB. Si algo falla, va la original. */
+function comprimir(f) {
+  if (!/^image\/(jpeg|png|webp)$/.test(f.type || '') || f.size < 600 * 1024 || typeof createImageBitmap !== 'function') return Promise.resolve(f);
+  return createImageBitmap(f).then(function (bm) {
+    var k = Math.min(1, 1600 / Math.max(bm.width, bm.height)), cv = document.createElement('canvas');
+    cv.width = Math.round(bm.width * k); cv.height = Math.round(bm.height * k);
+    cv.getContext('2d').drawImage(bm, 0, 0, cv.width, cv.height);
+    return new Promise(function (ok) { cv.toBlob(function (b) { ok(b && b.size < f.size ? new File([b], String(f.name || 'foto').replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' }) : f); }, 'image/jpeg', 0.82); });
+  }).catch(function () { return f; });
+}
 function formDestino() {
   var h = '<label>¿Para qué es?</label><div class="seg">' + DESTINOS.map(function (d) { return '<button type="button" data-a="destino" data-v="' + d + '" class="' + (F.destino === d ? 'on' : '') + '">' + (d === 'Personal' ? 'Personal (mamá)' : d) + '</button>'; }).join('') + '</div>';
   if (F.destino === 'Cliente') {
@@ -353,13 +369,18 @@ function leerForm() {
   if ($('cMio')) F.monto_mio = numero($('cMio').value); if ($('cMama')) F.monto_mama = numero($('cMama').value);
 }
 function agregarArchivos(lista, origen) {
-  Array.prototype.forEach.call(lista || [], function (f) {
-    if (f.size > MAX_BYTES) { toast(f.name + ' pesa más de 300 MB: no se puede subir.', true); return; }
-    F.archivos.push({ nombre: f.name || ('captura-' + Date.now()), mime: f.type || 'application/octet-stream', blob: f });
+  var fs = Array.prototype.filter.call(lista || [], function (f) {
+    if (f.size > MAX_BYTES) { toast(f.name + ' pesa más de 300 MB: no se puede subir.', true); return false; }
+    return true;
   });
   if (origen) F.origen = origen;
-  if (F.archivos.length && F.tipo === 'Nota') F.tipo = tipoDe(F.archivos[0].mime);
-  pintar();
+  var form = F;
+  return Promise.all(fs.map(comprimir)).then(function (ls) {
+    if (form !== F) return; // cambió el formulario mientras se comprimía
+    ls.forEach(function (f) { F.archivos.push({ nombre: f.name || ('captura-' + Date.now()), mime: f.type || 'application/octet-stream', blob: f }); });
+    if (F.archivos.length && F.tipo === 'Nota') F.tipo = tipoDe(F.archivos[0].mime);
+    pintar();
+  });
 }
 
 function guardar() {
@@ -372,7 +393,7 @@ function guardar() {
   var u = usuarioGuardado();
   if (u && F.dueno && F.dueno !== u.id) { pintar(); toast('Cambió la cuenta: revisa el formulario antes de guardar.', true); return; } // 1.17.1 (R3-1)
   // El id del formulario se mantiene: si se repite, cola.poner reemplaza la misma entrada (y el servidor la reconoce por op_id).
-  var item = { id: F.id, creado: new Date().toISOString(), fecha: new Date().toISOString(), tipo: tipo, origen: F.origen || 'App', titulo: F.titulo || '', texto: F.texto || '', url: F.url || '', archivos: F.archivos, extra: extraDestino(), usuario: u ? u.id : '' };
+  var item = { id: F.id, creado: new Date().toISOString(), fecha: new Date().toISOString(), tipo: F.tipoDoc || tipo, tipoDoc: F.tipoDoc || '', origen: F.origen || 'App', titulo: F.titulo || '', texto: F.texto || '', url: F.url || '', archivos: F.archivos, extra: extraDestino(), usuario: u ? u.id : '' };
   var compartidos = F.compartidos || [];
   guardando = true; pintar();
   cola.poner(item).then(function () {
@@ -473,6 +494,7 @@ document.addEventListener('click', function (ev) {
   else if (a === 'quitar') { leerForm(); F.archivos.splice(Number(el.getAttribute('data-i')), 1); pintar(); }
   else if (a === 'limpiar') { var cs = F.compartidos || []; F = formNuevo(); cs.forEach(function (id) { cola.sacar(id, 'compartido'); }); pintar(); }
   else if (a === 'guardar') guardar();
+  else if (a === 'tipodoc') { leerForm(); var td = el.getAttribute('data-v'); F.tipoDoc = F.tipoDoc === td ? '' : td; pintar(); }
   else if (a === 'destino') { var v = el.getAttribute('data-v'); F.destino = F.destino === v ? '' : v; if (F.destino === 'Cliente' && !clientesGuardados().length) cargarClientes(); pintar(); }
   else if (a === 'pago') { F.pago_por = el.getAttribute('data-v'); pintar(); }
   else if (a === 'subir') procesar();
