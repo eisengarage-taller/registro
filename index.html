@@ -7566,12 +7566,12 @@ function bloqueHistorial(f){
   var h = '<div class="block"><h3>Historial para el cliente</h3>';
   if (e.historial_publicable !== true) {
     h += '<p style="margin:0 0 10px;color:var(--acero)">Se comparte por enlace (WhatsApp), sin nombre, teléfono ni montos. Primero hay que registrar que el dueño lo autorizó.</p>' +
-      '<button class="btn" type="button" data-act="hi-autorizar">Registrar autorización del dueño</button>';
+      '<div class="inline" style="flex-wrap:wrap"><button class="btn ghost" type="button" data-act="hi-previa">👁 Vista previa y editar</button><button class="btn" type="button" data-act="hi-autorizar">Registrar autorización del dueño</button></div>';
   } else {
     h += '<p style="margin:0 0 6px">Autorizó: <b>' + esc(e.historial_autoriza) + '</b>' + (e.historial_autoriza_fecha ? ' · ' + esc(fmtFecha(e.historial_autoriza_fecha)) : '') + '</p>' +
       '<p class="s" style="margin:0 0 10px;color:var(--acero)">' + n + ' trabajo' + (n === 1 ? '' : 's') + ' marcado' + (n === 1 ? '' : 's') + ' para el historial' + (vig ? ' · enlace activo hasta el ' + esc(fmtFecha(e.historial_vence)) : venc ? ' · <span class="chip">enlace vencido el ' + esc(fmtFecha(e.historial_vence)) + '</span>' : ' · sin enlace todavía') + (e.historial_publicado_en ? ' · publicado ' + esc(fmtFecha(e.historial_publicado_en)) : '') + '</p>' +
       (n ? '' : '<p class="s" style="margin:0 0 10px">Para incluir un trabajo: ábrelo en "Mensaje al cliente", revisa el resumen y marca "Incluir en el historial".</p>') +
-      '<div class="inline" style="flex-wrap:wrap"><button class="btn ghost" type="button" data-act="hi-previa">Vista previa</button>' +
+      '<div class="inline" style="flex-wrap:wrap"><button class="btn ghost" type="button" data-act="hi-previa">👁 Vista previa y editar</button>' +
       (n && vig ? '<button class="btn go" type="button" data-act="hi-publicar">Actualizar y enviar</button><button class="btn" type="button" data-act="hi-nuevo">Enviar de nuevo (enlace nuevo)</button>' : '') +
       (n && !vig ? '<button class="btn go" type="button" data-act="hi-nuevo">Publicar y enviar</button>' : '') +
       (vig ? '<button class="btn danger" type="button" data-act="hi-revocar">Revocar enlace</button>' : '') + '</div>';
@@ -7660,13 +7660,42 @@ function htmlHistorial(c){
   c.trabajos.forEach(function(t){ h += '<div class="block"><div style="font-weight:600;margin-bottom:6px">' + esc(fmtFecha(t.fecha)) + (t.tipo ? ' · ' + esc(t.tipo) : '') + (t.km ? ' · ' + fmtKm(t.km) : '') + '</div><div style="white-space:pre-wrap">' + esc(t.resumen) + '</div></div>'; });
   return h;
 }
+/* 1.44: vista previa del historial con edición: qué trabajos van y con qué texto, antes de publicar (también sin autorización). */
 function vistaPreviaHistorial(){
-  call('historial_vista_previa', { equipo_id: S.ficha.equipo.id }).then(function(r){
+  var f = S.ficha;
+  call('historial_vista_previa', { equipo_id: f.equipo.id }).then(function(r){
     var d = r.data;
-    var h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">Así lo verá el cliente. Solo aparecen los trabajos ejecutados con "Incluir en el historial" marcado; sin nombre, teléfono ni montos, y la patente en parte. ' + (d.vencido ? 'El enlace anterior venció el ' + esc(fmtFecha(d.vence)) + '.' : d.enlace_activo && d.vence ? 'El enlace funciona hasta el ' + esc(fmtFecha(d.vence)) + '.' : 'Un enlace nuevo funciona ' + esc(d.dias_defecto) + ' días.') + '</p>';
-    if (d.avisos && d.avisos.length) h += '<div class="block" style="border-color:var(--amarillo,#c90)"><b>Revisa antes de publicar:</b><ul style="margin:6px 0 0;padding-left:18px">' + d.avisos.map(function(a){ return '<li>' + esc(a) + '</li>'; }).join('') + '</ul><p class="s" style="margin:6px 0 0">Corrige el resumen en "Mensaje al cliente" del trabajo si no debe salir.</p></div>';
+    var ej = f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion === 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; });
+    var h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">Así lo verá el cliente: sin nombre, teléfono ni montos, y la patente en parte. Nada se publica desde aquí.' + (f.equipo.historial_publicable === true ? '' : ' <b>Falta la autorización del dueño para publicar.</b>') + '</p>';
+    if (d.avisos && d.avisos.length) h += '<div class="block" style="border-color:var(--amarillo,#c90)"><b>Revisa antes de publicar:</b><ul style="margin:6px 0 0;padding-left:18px">' + d.avisos.map(function(a){ return '<li>' + esc(a) + '</li>'; }).join('') + '</ul></div>';
     h += d.contenido.trabajos.length ? htmlHistorial(d.contenido) : '<div class="empty">Todavía no hay trabajos marcados para el historial.</div>';
+    h += '<h3 style="margin:16px 0 6px">Editar qué va y el texto</h3>';
+    h += ej.length ? ej.map(function(tt, i){
+      var t = tt.trabajo, txt = t.resumen_cliente || cuerpoResumen(f, tt);
+      return '<div class="block"><label class="inline" style="gap:8px;font-weight:600"><input type="checkbox" class="hpInc" data-i="' + i + '"' + (t.publicable === true && t.resumen_cliente ? ' checked' : '') + ' style="width:20px;height:20px"> ' + esc(t.codigo) + ' · ' + esc(fmtFecha(t.fecha_fin || t.fecha_inicio)) + '</label>' +
+        '<textarea class="i hpTxt" data-i="' + i + '" rows="5" style="margin-top:6px">' + esc(txt) + '</textarea>' + (t.resumen_cliente ? '' : '<p class="s" style="margin:4px 0 0;color:var(--acero)">Texto sugerido (aún no guardado).</p>') + '</div>';
+    }).join('') + '<button class="btn big go" type="button" id="hpGuardar">Guardar cambios</button>' : '<div class="empty">No hay trabajos ejecutados en este equipo.</div>';
     abrirHoja('Vista previa del historial', h);
+    var g = $('hpGuardar'); if (!g) return;
+    g.addEventListener('click', function(){
+      var cola = [];
+      ej.forEach(function(tt, i){
+        var t = tt.trabajo, inc = document.querySelector('.hpInc[data-i="' + i + '"]').checked, txt = document.querySelector('.hpTxt[data-i="' + i + '"]').value.trim(), c = {};
+        if (inc && !txt) return;
+        if ((inc || t.resumen_cliente) && txt !== String(t.resumen_cliente || '').trim()) c.resumen_cliente = txt;
+        if (inc !== (t.publicable === true)) c.publicable = inc;
+        if (Object.keys(c).length) cola.push({ t: t, c: c });
+      });
+      if (!cola.length) return toast('No hay cambios.');
+      g.disabled = true; g.textContent = 'Guardando…';
+      var paso = function(k){
+        if (k >= cola.length) { toast('Guardado (' + cola.length + ' trabajo' + (cola.length > 1 ? 's' : '') + ').'); call('ficha', { equipo_id: f.equipo.id }).then(function(x){ S.ficha = x.data; vistaPreviaHistorial(); }); return; }
+        var t = cola[k].t, req = { tabla: 'TRABAJOS', id: t.id, version: t.version, cambios: cola[k].c, op_id: opId() };
+        if (t.resumen_cliente || t.publicable === true) { req.motivo = 'Historial revisado en la vista previa'; req.fuente = 'App · Historial'; }
+        call('editar', req).then(function(){ paso(k + 1); }).catch(function(){ g.disabled = false; g.textContent = 'Guardar cambios'; });
+      };
+      paso(0);
+    });
   }).catch(function(){});
 }
 function abrirHistorialNuevo(){
