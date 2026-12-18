@@ -215,13 +215,14 @@ var CONTRACT = {
     estado_devolucion: ['No aplica', 'Por devolver', 'Devuelto', 'Cambiado', 'Reembolsado'],
     base_precio: ['Neto', 'Con IVA', 'Por confirmar'],
     tipo_precio: ['Compra', 'Cotización'],
+    origen_precio: ['Nacional', 'Internacional'],
     rol: ['Administrador', 'Administracion', 'Tecnico'],
     propietario_item: ['Taller', 'Cliente'],
     tipo_movimiento: ['Entrada', 'Salida', 'Ajuste positivo', 'Ajuste negativo'],
     estado_herramienta: ['Operativa', 'En reparación', 'Baja', 'Por confirmar'],
     estado_presupuesto: ['Borrador', 'Publicado', 'Autorizado', 'Rechazado', 'Retirado'],
     tipo_cobro: ['Transferencia', 'Efectivo', 'Tarjeta', 'Otro'],
-    tipo_captura: ['Nota', 'Audio', 'Foto', 'Video', 'Documento', 'Enlace', 'Otro'],
+    tipo_captura: ['Nota', 'Audio', 'Foto', 'Video', 'Documento', 'Enlace', 'Otro', 'Factura emitida', 'Factura recibida', 'Cotización recibida', 'Transferencia', 'Diagnóstico'],
     estado_captura: ['Nueva', 'Asignada', 'Procesada', 'Descartada'],
     tipo_recordatorio: ['Llamar', 'Cotizar', 'Agendar', 'Otro'],
     estado_recordatorio: ['Pendiente', 'Hecho', 'Descartado'],
@@ -762,7 +763,10 @@ var CONTRACT = {
         { k: 'cantidad', t: 'num' },
         { k: 'documento', t: 'text', d: 'Factura, boleta o cotización de donde sale el precio.' },
         { k: 'pedido_id', t: 'ref', ref: 'PEDIDOS' },
-        { k: 'notas', t: 'long' }
+        { k: 'notas', t: 'long' },
+        { k: 'equipo_id', t: 'ref', ref: 'EQUIPOS', d: '1.39: vehículo para el que se cotizó o compró (permite ver todas las cotizaciones de un vehículo).' },
+        { k: 'origen', t: 'enum', e: 'origen_precio', d: '1.39: Nacional (proveedor en Chile) o Internacional (importación).' },
+        { k: 'captura_id', t: 'ref', ref: 'CAPTURAS', d: '1.39: foto o PDF de la cotización o factura del proveedor (respaldo).' }
       ]
     },
 
@@ -874,7 +878,7 @@ var CONTRACT = {
     },
     CAPTURAS: {
       file: 'BASE', scope: 'central', prefix: 'CP', tecnico: 'ninguno',
-      d: 'EG Captura: lo que se guarda en terreno desde el celular (nota, audio, foto, documento, enlace) para ordenarlo después. El archivo queda en la carpeta Capturas EG de Drive hasta 90 días después de que la cuenta esté consolidada.',
+      d: 'EG Captura: lo que se guarda en terreno desde el celular (nota, audio, foto, documento, enlace) para ordenarlo después. También las imágenes que la IA guarda desde un chat (1.39). Con la cuenta consolidada, el archivo pasa a "Archivo EG" (por cliente y vehículo); las facturas nunca se borran.',
       columns: [
         { k: 'fecha', t: 'datetime', req: true, d: 'Cuándo se capturó en el celular.' },
         { k: 'tipo', t: 'enum', e: 'tipo_captura', req: true },
@@ -900,7 +904,10 @@ var CONTRACT = {
         { k: 'monto_mio', t: 'money', d: 'Personal: parte que es de Víctor.' },
         { k: 'monto_mama', t: 'money', d: 'Personal: parte que es de mamá.' },
         { k: 'familia_corte', t: 'text', calc: true, d: 'Personal: código del corte de cuentas que ya incluyó este movimiento.' },
-        { k: 'corte', t: 'bool', calc: true, d: 'Sí = esta fila es un corte de cuentas con mamá (no un movimiento).' }
+        { k: 'corte', t: 'bool', calc: true, d: 'Sí = esta fila es un corte de cuentas con mamá (no un movimiento).' },
+        { k: 'equipo_id', t: 'ref', ref: 'EQUIPOS', d: '1.39: vehículo o máquina de la captura (sale de la patente del nombre del archivo o del trabajo).' },
+        { k: 'archivado_en', t: 'datetime', calc: true, d: '1.39: cuándo se movió el archivo a "Archivo EG" (cuenta consolidada).' },
+        { k: 'archivo_carpeta', t: 'text', calc: true, d: '1.39: carpeta del Archivo EG donde quedó (cliente / vehículo, Facturas, Taller o Personal).' }
       ]
     },
 
@@ -968,6 +975,7 @@ var CONTRACT = {
     { clave: 'capturas_carpeta_id', valor: '', nota: 'Carpeta "Capturas EG" (EG Captura): archivos que se suben desde el celular. La crea crearCapturas().' },
     { clave: 'capturas_lectores', valor: '', nota: 'Cuentas extra que pueden VER la carpeta Capturas EG en Drive (separadas por coma). Los usuarios activos de administración se agregan solos.' },
     { clave: 'familia_planilla_id', valor: '', nota: 'Planilla aparte "Cuentas con mamá" (saldo y movimientos). La crea crearFamilia(); la app la mantiene al día.' },
+    { clave: 'archivo_carpeta_id', valor: '', nota: '1.39: carpeta "Archivo EG" (fotos y documentos de cuentas consolidadas, por cliente y vehículo). La crea crearArchivoEG().' },
     { clave: 'capturas_origen', valor: 'https://eisengarage-taller.github.io', nota: 'Dirección desde la que la app EG Captura sube archivos a Drive (no cambiar salvo que se mueva la app).' },
     { clave: 'solicitudes_borrar_meses', valor: '12', nota: 'Obsoleto desde 1.19 (se usa solicitudes_borrar_dias). Solo rige si solicitudes_borrar_dias está vacío.' },
     { clave: 'solicitudes_borrar_dias', valor: '30', nota: '1.19: días tras los cuales se borran de PUBLICO el nombre, teléfono, correo y mensaje de solicitudes y respuestas web (1 a 365). Las descartadas se borran al tiro.' },
@@ -1956,11 +1964,19 @@ var RULES_ = {
       ['monto', 'monto_mio', 'monto_mama'].forEach(function (k) { if (!isEmpty_(row[k]) && Number(row[k]) < 0) fail_('VALOR_INVALIDO', 'Los montos no pueden ser negativos.'); });
       if (isEmpty_(row.estado)) row.estado = 'Nueva';
       if (row.destino !== 'Personal' && (!isEmpty_(row.pago_por) || !isEmpty_(row.monto_mio) || !isEmpty_(row.monto_mama))) fail_('VALOR_INVALIDO', 'Pagó, monto mío y monto de mamá son solo para destino Personal.');
-      if (row.destino === 'Personal' && (!isEmpty_(row.cliente_id) || !isEmpty_(row.trabajo_id))) fail_('VALOR_INVALIDO', 'Lo personal no se asigna a un cliente ni a un trabajo.');
+      if (row.destino === 'Personal' && (!isEmpty_(row.cliente_id) || !isEmpty_(row.trabajo_id) || !isEmpty_(row.equipo_id))) fail_('VALOR_INVALIDO', 'Lo personal no se asigna a un cliente, vehículo ni trabajo.');
       if (!isEmpty_(row.trabajo_id)) {
         var trC = getRow_(ctx, 'TRABAJOS', row.trabajo_id);
         if (trC && isEmpty_(row.cliente_id)) row.cliente_id = trC.cliente_id;
         if (trC && trC.cliente_id !== row.cliente_id) fail_('CLIENTE_DISTINTO', 'El trabajo ' + trC.codigo + ' es de otro cliente.');
+        // 1.39: el vehículo sale del trabajo si no se indicó.
+        if (trC && isEmpty_(row.equipo_id) && !isEmpty_(trC.equipo_id)) row.equipo_id = trC.equipo_id;
+      }
+      // 1.39: vehículo de la captura (archivo por vehículo). Tiene que ser del mismo cliente.
+      if (!isEmpty_(row.equipo_id)) {
+        var eqC = getRow_(ctx, 'EQUIPOS', row.equipo_id);
+        if (eqC && isEmpty_(row.cliente_id)) row.cliente_id = eqC.cliente_id;
+        if (eqC && eqC.cliente_id !== row.cliente_id) fail_('CLIENTE_DISTINTO', 'El vehículo ' + (eqC.nombre_corto || eqC.codigo) + ' es de otro cliente.');
       }
       // 1.16 (R-8) / 1.17 (R2-1): se revisa con el cliente final (ya derivado del trabajo): si un gasto usa esta captura, no puede quedar en otro cliente.
       if (prev && (prev.cliente_id !== row.cliente_id || prev.trabajo_id !== row.trabajo_id) && !isEmpty_(row.cliente_id)) {
@@ -2053,6 +2069,8 @@ var RULES_ = {
       var cat = mustGet_(ctx, 'CATALOGO', row.catalogo_id, 'Artículo del catálogo');
       var prov = getRow_(ctx, 'PROVEEDORES', cat.proveedor_id) || {};
       if (!(Number(row.precio_lista) > 0)) fail_('VALOR_INVALIDO', 'El precio debe ser mayor que cero.');
+      // 1.39: el vehículo sale del pedido si no se indicó.
+      if (isEmpty_(row.equipo_id) && !isEmpty_(row.pedido_id)) { var pdP = getRow_(ctx, 'PEDIDOS', row.pedido_id); var eqP = pdP ? pedidoEquipo_(ctx, pdP) : ''; if (eqP) row.equipo_id = eqP; }
       if (isEmpty_(row.base)) {
         if (prov.precios_base === 'Neto' || prov.precios_base === 'Con IVA') { row.base = prov.precios_base; w.push({ code: 'BASE_HABITUAL', message: 'Precio tomado como ' + row.base + ', como suele facturar ' + prov.nombre + '.' }); }
         else fail_('REQUERIDO', 'Indica si el precio viene Neto o Con IVA (o anótalo en el proveedor ' + (prov.nombre || '') + ').');
@@ -2907,16 +2925,30 @@ function vistaCatalogo_(ctx, p) {
   var marca = function (catId, eqId) { if (!catId || !eqId || !eqs[eqId]) return; var l = calzo[catId] || (calzo[catId] = {}); l[eqId] = eqs[eqId].codigo + ' ' + (eqs[eqId].nombre_corto || '') + (eqs[eqId].patente ? ' ' + eqs[eqId].patente : ''); };
   activeRows_(ctx, 'REFERENCIAS').forEach(function (r) { marca(r.catalogo_id, r.equipo_id); });
   activeRows_(ctx, 'PEDIDOS').forEach(function (x) { if (x.resultado === 'Instalado') marca(x.catalogo_id, pedidoEquipo_(ctx, x)); });
+  var eqTxt = function (id) { var e = eqs[id]; return e ? (e.nombre_corto || e.codigo) + (e.patente ? ' ' + e.patente : '') : ''; };
+  // 1.39: a cuánto se le vendió al cliente cada artículo (presupuestos y pedidos con cobro), para compararlo con lo que cobra el proveedor.
+  var ventas = {}, pss = {}, cos = {};
+  activeRows_(ctx, 'PRESUPUESTOS').forEach(function (x) { pss[x.id] = x; });
+  activeRows_(ctx, 'CONCEPTOS').forEach(function (x) { cos[x.id] = x; });
+  var venta = function (catId, v) { if (catId) (ventas[catId] || (ventas[catId] = [])).push(v); };
+  activeRows_(ctx, 'PRESUPUESTO_ITEMS').forEach(function (it) {
+    var ps = pss[it.presupuesto_id]; if (!ps || !it.catalogo_id) return;
+    venta(it.catalogo_id, { donde: ps.codigo, estado: ps.estado, fecha: localDate_(ps.publicado_en || ps.creado_en) || '', equipo: eqTxt(ps.equipo_id), precio_neto: isEmpty_(it.precio_unitario) ? null : Number(it.precio_unitario), cantidad: isEmpty_(it.cantidad) ? 1 : Number(it.cantidad), costo_neto: isEmpty_(it.costo_unitario) ? null : Number(it.costo_unitario) });
+  });
+  activeRows_(ctx, 'PEDIDOS').forEach(function (x) {
+    var co = x.concepto_id ? cos[x.concepto_id] : null; if (!x.catalogo_id || !co || co.anulado === true || isEmpty_(co.monto_cliente)) return;
+    venta(x.catalogo_id, { donde: co.codigo + ' (cobro)', estado: co.etapa || '', fecha: localDate_(co.creado_en) || '', equipo: eqTxt(pedidoEquipo_(ctx, x)), cobrado: Number(co.monto_cliente), iva: co.iva || '', cantidad: isEmpty_(x.cantidad) ? null : Number(x.cantidad) });
+  });
   var items = activeRows_(ctx, 'CATALOGO').map(function (c) {
     var pv = provs[c.proveedor_id] || {};
     var hist = precios.filter(function (x) { return x.catalogo_id === c.id; }).sort(precioOrden_).map(function (x) {
-      return { codigo: x.codigo, fecha: x.fecha, tipo: x.tipo, precio_lista: x.precio_lista, base: x.base, descuento_pct: isEmpty_(x.descuento_pct) ? 0 : Number(x.descuento_pct), costo_neto: x.costo_neto, costo_con_iva: x.costo_con_iva, documento: x.documento || '' };
+      return { codigo: x.codigo, fecha: x.fecha, tipo: x.tipo, precio_lista: x.precio_lista, base: x.base, descuento_pct: isEmpty_(x.descuento_pct) ? 0 : Number(x.descuento_pct), costo_neto: x.costo_neto, costo_con_iva: x.costo_con_iva, documento: x.documento || '', equipo_id: x.equipo_id || '', equipo: eqTxt(x.equipo_id), origen: x.origen || '', captura_id: x.captura_id || '' };
     });
     var u = hist[0] || null, dias = u ? diasEntre_(u.fecha, hoy) : null;
     return {
       id: c.id, codigo: c.codigo, proveedor_id: c.proveedor_id, proveedor: pv.nombre || '', proveedor_sucursal: pv.sucursal || '', codigo_proveedor: c.codigo_proveedor, descripcion: c.descripcion, marca: c.marca || '', codigo_original: c.codigo_original || '',
       calidad: c.calidad || '', unidad: c.unidad || '', link: c.link || '', aplica_a: c.aplica_a || '', descontinuado: c.descontinuado === true,
-      ultimo: u, dias: dias, vigente: u ? dias <= vig : false, historial: hist,
+      ultimo: u, dias: dias, vigente: u ? dias <= vig : false, historial: hist, ventas: ventas[c.id] || [],
       calzo_en: Object.keys(calzo[c.id] || {}).map(function (k) { return calzo[c.id][k]; })
     };
   }).sort(function (a, b) { return String(a.descripcion).localeCompare(String(b.descripcion)); });
@@ -2975,16 +3007,34 @@ function catalogoTexto_(ctx) {
   v.items.forEach(function (c) {
     c.historial.slice(0, 5).forEach(function (h) {
       hay = true;
-      L.push('- ' + c.codigo + ' · ' + h.fecha + ' ' + h.tipo + ' · lista ' + pesos(h.precio_lista) + ' ' + h.base + (h.descuento_pct ? ' − ' + h.descuento_pct + ' %' : '') + ' → neto ' + pesos(h.costo_neto) + ' / con IVA ' + pesos(h.costo_con_iva) + (h.documento ? ' · ' + celda(h.documento, 60) : '') + ' (' + h.codigo + ')');
+      L.push('- ' + c.codigo + ' · ' + h.fecha + ' ' + h.tipo + (h.origen ? ' ' + h.origen : '') + (h.equipo ? ' · para ' + celda(h.equipo, 40) : '') + ' · lista ' + pesos(h.precio_lista) + ' ' + h.base + (h.descuento_pct ? ' − ' + h.descuento_pct + ' %' : '') + ' → neto ' + pesos(h.costo_neto) + ' / con IVA ' + pesos(h.costo_con_iva) + (h.documento ? ' · ' + celda(h.documento, 60) : '') + ' (' + h.codigo + ')');
     });
   });
   if (!hay) L.push('(sin precios)');
+  // 1.39: por vehículo — todas las cotizaciones y compras, y a cuánto se le vendió al cliente.
+  L.push('');
+  L.push('## Cotizaciones y compras por vehículo (1.39)');
+  L.push('Para responder "¿qué cotizaciones tengo de tal tienda para tal vehículo?": fecha, tienda, origen, costo y a cuánto se vendió. Uso interno.');
+  var porEq = {}, ordenEq = [];
+  v.items.forEach(function (c) {
+    c.historial.forEach(function (h) { if (!h.equipo) return; if (!porEq[h.equipo]) { porEq[h.equipo] = []; ordenEq.push(h.equipo); } porEq[h.equipo].push({ c: c, h: h }); });
+  });
+  if (!ordenEq.length) L.push('(ningún precio tiene vehículo todavía)');
+  ordenEq.sort().forEach(function (eq) {
+    L.push('');
+    L.push('### ' + celda(eq));
+    porEq[eq].sort(function (a, b) { return a.h.fecha < b.h.fecha ? 1 : -1; }).forEach(function (x) {
+      var vs = x.c.ventas.filter(function (s) { return s.equipo === eq; });
+      var vt = vs.map(function (s) { return s.donde + ' ' + (s.precio_neto !== null && s.precio_neto !== undefined ? 'neto ' + pesos(s.precio_neto) + ' c/u' : 'cobrado ' + pesos(s.cobrado) + (s.iva ? ' (' + s.iva + ')' : '')) + (s.estado ? ' · ' + s.estado : ''); }).join('; ');
+      L.push('- ' + x.h.fecha + ' · ' + celda(x.c.proveedor) + ' · ' + x.h.tipo + (x.h.origen ? ' ' + x.h.origen : '') + ' · ' + celda(x.c.descripcion, 60) + ' [' + x.c.codigo + (x.c.codigo_original ? ' · OEM ' + celda(x.c.codigo_original) : '') + '] · costo neto ' + pesos(x.h.costo_neto) + ' / con IVA ' + pesos(x.h.costo_con_iva) + (vt ? ' → vendido: ' + vt : ' → sin venta registrada') + (x.h.documento ? ' · ' + celda(x.h.documento, 50) : ''));
+    });
+  });
   return L.join('\n') + '\n';
 }
 function catalogoDeEscritos_(store, escritos) {
   return (escritos || []).some(function (w) {
     if (['PROVEEDORES', 'CATALOGO', 'PRECIOS'].indexOf(w.tabla) >= 0) return true;
-    if (w.tabla !== 'PEDIDOS' && w.tabla !== 'REFERENCIAS') return false;
+    if (w.tabla !== 'PEDIDOS' && w.tabla !== 'REFERENCIAS' && w.tabla !== 'PRESUPUESTO_ITEMS') return false;
     var r = store.get(w.tabla, w.id);
     return !!(r && !isEmpty_(r.catalogo_id));
   });
@@ -4667,6 +4717,8 @@ var PAQUETE_ACCIONES = ['crear', 'sesion_posterior', 'editar'];
 /** Tablas que un paquete no corrige (tienen su propio flujo en la app). */
 var PAQUETE_EDITAR_PROHIBIDAS = ['SESIONES', 'IMPUTACIONES', 'RECEPCIONES', 'MOV_INVENTARIO', 'LISTAS', 'CAPTURAS'];
 var PAQUETE_MAX_CAPTURAS = 50;
+var PAQUETE_MAX_IMAGENES = 20;
+var PAQUETE_IMAGEN_CLAVES = ['archivo_id', 'descripcion', 'tipo', 'trabajo', 'cliente', 'patente'];
 /** Columnas que una IA nunca carga, aunque la tabla se pueda cargar: la autorización del dueño para publicar su historial la registra una persona en la app. */
 function paqueteMotivoProhibida_(tabla) { return tabla === 'EQUIPOS' ? 'la autorización del historial se registra en la app' : tabla === 'CLIENTES' ? 'el portal del cliente se publica en la app' : 'el estado del presupuesto cambia con Publicar o Confirmar en la app'; }
 function paqueteColumnaProhibida_(tabla, k) { return (tabla === 'EQUIPOS' && /^historial_/.test(String(k))) || (tabla === 'CLIENTES' && /^portal_/.test(String(k))) || (tabla === 'PRESUPUESTOS' && k === 'estado'); }
@@ -4677,7 +4729,25 @@ function paqueteForma_(pq) {
   if (pq.formato !== PAQUETE_FORMATO) fail_('PAQUETE', 'Formato desconocido: se espera "' + PAQUETE_FORMATO + '".');
   if (isEmpty_(pq.fuente)) fail_('PAQUETE', 'Falta "fuente": de dónde viene la información.');
   var ops = pq.operaciones;
-  if (!Array.isArray(ops) || !ops.length) fail_('PAQUETE', 'El paquete no trae operaciones.');
+  // 1.39: un paquete de imágenes (diagnóstico) puede no traer operaciones.
+  if (pq.imagenes !== undefined) {
+    if (!Array.isArray(pq.imagenes) || !pq.imagenes.length) fail_('PAQUETE', '"imagenes" debe ser una lista de imágenes (ej. [{"archivo_id": "…", "descripcion": "…"}]).');
+    if (pq.imagenes.length > PAQUETE_MAX_IMAGENES) fail_('PAQUETE', 'Demasiadas imágenes en un paquete (máximo ' + PAQUETE_MAX_IMAGENES + ').');
+    var vistosIm = {};
+    pq.imagenes.forEach(function (im, i) {
+      var n = 'Imagen ' + (i + 1);
+      if (!im || typeof im !== 'object' || Array.isArray(im)) fail_('PAQUETE', n + ': no es un objeto.');
+      if (typeof im.archivo_id !== 'string' || !/^[\w-]{4,}$/.test(im.archivo_id)) fail_('PAQUETE', n + ': falta "archivo_id" (el id del archivo en Drive).');
+      if (vistosIm[im.archivo_id]) fail_('PAQUETE', n + ': el archivo está repetido.');
+      vistosIm[im.archivo_id] = true;
+      Object.keys(im).forEach(function (k) { if (PAQUETE_IMAGEN_CLAVES.indexOf(k) < 0) fail_('PAQUETE', n + ': campo desconocido "' + k + '" (se aceptan: ' + PAQUETE_IMAGEN_CLAVES.join(', ') + ').'); });
+      if (im.descripcion !== undefined && (typeof im.descripcion !== 'string' || im.descripcion.length > 300)) fail_('PAQUETE', n + ': "descripcion" debe ser texto (máximo 300).');
+      if (im.tipo !== undefined && TIPOS_CAPTURA_().indexOf(im.tipo) < 0) fail_('PAQUETE', n + ': tipo no válido (' + TIPOS_CAPTURA_().join(', ') + ').');
+      if (im.trabajo !== undefined && !/^TR-\d{4,}$/.test(String(im.trabajo))) fail_('PAQUETE', n + ': "trabajo" debe ser un código TR-….');
+      if (im.cliente !== undefined && !/^C-\d{4,}$/.test(String(im.cliente))) fail_('PAQUETE', n + ': "cliente" debe ser un código C-….');
+    });
+  }
+  if (!Array.isArray(ops) || (!ops.length && !(pq.imagenes && pq.imagenes.length))) fail_('PAQUETE', 'El paquete no trae operaciones.');
   if (pq.capturas !== undefined) {
     if (!Array.isArray(pq.capturas) || pq.capturas.some(function (c) { return typeof c !== 'string' || !/^CP-\d{4,}$/.test(c); })) fail_('PAQUETE', '"capturas" debe ser una lista de códigos (ej. ["CP-0003"]).');
     if (pq.capturas.length > PAQUETE_MAX_CAPTURAS) fail_('PAQUETE', 'Demasiadas capturas en un paquete (máximo ' + PAQUETE_MAX_CAPTURAS + ').');
@@ -5002,6 +5072,7 @@ function paqueteValidar_(ctx, p) {
   try {
     out.capturas = paqueteCapturas_(c, pq).map(function (x) { return { codigo: x.codigo, tipo: x.tipo, titulo: x.titulo || x.archivo_nombre || '', destino: x.destino || '' }; });
     paqueteEjecutar_(c, pq, '', out.resultados, D.dec);
+    out.imagenes = paqueteImagenes_(c, pq, null);
     out.faltan = paqueteFaltan_(out.resultados);
   } catch (e) {
     if (!(e && e.name === 'AppError')) throw e;
@@ -5024,6 +5095,7 @@ var AGENDA_CAMPOS = ['tipo', 'texto', 'cuando', 'duracion_min', 'responsable_id'
 function paqueteAgendaMotivo_(pq, ahora) {
   if (!pq || typeof pq !== 'object' || Array.isArray(pq)) return 'no es un paquete';
   if (pq.capturas && pq.capturas.length) return 'trae capturas';
+  if (pq.imagenes && pq.imagenes.length) return 'trae imágenes';
   var ops = pq.operaciones;
   if (!Array.isArray(ops) || !ops.length) return 'sin operaciones';
   if (ops.length > AGENDA_MAX_OPS) return 'más de ' + AGENDA_MAX_OPS + ' recordatorios';
@@ -5084,7 +5156,9 @@ function paqueteAplicar_(ctx, p) {
   r.resultados.forEach(function (x) { (x.avisos || []).forEach(function (w) { avisos.push({ code: w.code, message: 'Op. ' + x.n + ' ' + x.tabla + ': ' + w.message }); }); });
   // 1.13: las capturas de las que salió el paquete quedan Procesadas y ligadas a él.
   capturas.forEach(function (cp) { if (cp.estado !== 'Procesada' || cp.paquete_id !== reg.id) sysUpdate_(ctx, 'CAPTURAS', cp.id, { estado: 'Procesada', paquete_id: reg.id }, 'Procesada con el paquete ' + reg.codigo); });
-  return { data: { id: reg.id, codigo: reg.codigo, resultados: r.resultados, nuevos: nuevos, modificados: modificados, capturas: capturas.map(function (x) { return x.codigo; }) }, warnings: avisos };
+  // 1.39: imágenes de diagnóstico (u otras) guardadas por la IA: quedan como capturas Procesadas del trabajo.
+  var imgs = paqueteImagenes_(ctx, pq, reg);
+  return { data: { id: reg.id, codigo: reg.codigo, resultados: r.resultados, nuevos: nuevos, modificados: modificados, capturas: capturas.map(function (x) { return x.codigo; }).concat(imgs.map(function (x) { return x.codigo; })) }, warnings: avisos };
 }
 
 /**
@@ -5149,14 +5223,29 @@ var CAPTURA_DIAS_CONSERVAR = 90;
 function capturaCrear_(ctx, p, archivo) {
   requireAdmin_(ctx);
   var c = p.captura || {};
-  if (TIPOS_CAPTURA_().indexOf(c.tipo) < 0) fail_('VALOR_INVALIDO', 'Tipo de captura no válido.');
+  if (!(p.desde_nombre === true && archivo && isEmpty_(c.tipo)) && TIPOS_CAPTURA_().indexOf(c.tipo) < 0) fail_('VALOR_INVALIDO', 'Tipo de captura no válido.');
   if (!archivo && isEmpty_(c.texto) && isEmpty_(c.url)) fail_('REQUERIDO', 'La captura está vacía: escribe una nota, un enlace o adjunta un archivo.');
   var datos = { fecha: isEmpty_(c.fecha) ? now_(ctx) : c.fecha, tipo: c.tipo, titulo: c.titulo || '', texto: c.texto || '', url: c.url || '', origen: c.origen || '', estado: ctx._notaRapida ? 'Procesada' : 'Nueva', notas: c.notas || '' };
   // 1.13: para qué es (Taller, Cliente, Personal) y montos.
-  ['destino', 'monto', 'monto_tipo', 'pago_por', 'monto_mio', 'monto_mama', 'cliente_id', 'trabajo_id'].forEach(function (k) { if (!isEmpty_(c[k])) datos[k] = c[k]; });
+  ['destino', 'monto', 'monto_tipo', 'pago_por', 'monto_mio', 'monto_mama', 'cliente_id', 'trabajo_id', 'equipo_id'].forEach(function (k) { if (!isEmpty_(c[k])) datos[k] = c[k]; });
+  // 1.39: un archivo de Drive se registra una sola vez (lo puede encontrar la revisión de la carpeta y también la app).
+  if (archivo) {
+    var ya = activeRows_(ctx, 'CAPTURAS').filter(function (x) { return x.archivo_id === archivo.id; })[0];
+    if (ya && (!p.op_id || ya.op_id !== p.op_id)) return { data: { captura: project_(ctx, 'CAPTURAS', ya) }, warnings: [{ code: 'YA_REGISTRADA', message: 'Ese archivo ya está registrado como ' + ya.codigo + '.' }], duplicate: true };
+    // 1.39: archivo guardado por la IA desde un chat: tipo, fecha, cliente, vehículo y título salen del nombre.
+    if (p.desde_nombre === true) {
+      var dn = capturaDesdeNombre_(ctx, archivo.nombre, archivo.mime);
+      ['tipo', 'titulo', 'cliente_id', 'equipo_id', 'trabajo_id'].forEach(function (k) { if (!isEmpty_(dn[k]) && isEmpty_(c[k])) { if (k === 'tipo') datos.tipo = dn.tipo; else datos[k] = dn[k]; } });
+      if (dn.fecha && isEmpty_(c.fecha)) datos.fecha = dn.fecha;
+      if (dn.nota) datos.notas = (datos.notas ? datos.notas + ' ' : '') + dn.nota;
+    }
+  }
+  if (TIPOS_CAPTURA_().indexOf(datos.tipo) < 0) fail_('VALOR_INVALIDO', 'Tipo de captura no válido.');
   if (datos.cliente_id && !getRow_(ctx, 'CLIENTES', datos.cliente_id)) fail_('NO_EXISTE', 'El cliente elegido no existe.');
   if (datos.trabajo_id && !getRow_(ctx, 'TRABAJOS', datos.trabajo_id)) fail_('NO_EXISTE', 'El trabajo elegido no existe.');
+  if (datos.equipo_id && !getRow_(ctx, 'EQUIPOS', datos.equipo_id)) fail_('NO_EXISTE', 'El vehículo elegido no existe.');
   if (datos.trabajo_id && !datos.cliente_id) datos.cliente_id = getRow_(ctx, 'TRABAJOS', datos.trabajo_id).cliente_id;
+  if (datos.equipo_id && !datos.cliente_id) datos.cliente_id = getRow_(ctx, 'EQUIPOS', datos.equipo_id).cliente_id;
   if (datos.cliente_id && !datos.destino) datos.destino = 'Cliente';
   if (!isEmpty_(datos.cliente_id) && datos.estado === 'Nueva') datos.estado = 'Asignada';
   if (archivo) { datos.archivo_id = archivo.id; datos.archivo_nombre = archivo.nombre; datos.archivo_url = archivo.url; datos.mime = archivo.mime; datos.bytes = archivo.bytes; }
@@ -5166,41 +5255,179 @@ function capturaCrear_(ctx, p, archivo) {
 function TIPOS_CAPTURA_() { return CONTRACT.enums.tipo_captura; }
 
 /**
- * Opción C (Víctor, 28-10-2026): el archivo de una captura se puede borrar 90 días después de que su cuenta esté consolidada:
- * captura Procesada (o Descartada) y, si tiene trabajo, el trabajo Pagado y Revisado. Los 90 días corren desde el último cambio
- * de la captura o del trabajo (lo más reciente). Devuelve las capturas con archivo que ya cumplen.
+ * 1.39: lee el nombre que la IA le pone a una imagen guardada desde un chat (regla 35):
+ *   AAAA-MM-DD_tipo_C-000X_patente_descripción   (también acepta espacios, TR-000X, o partes que falten).
+ * Devuelve { tipo, fecha, cliente_id, equipo_id, trabajo_id, titulo, nota }. Lo que no reconoce queda vacío (Por definir en la app).
  */
-function capturasBorrables_(ctx, hoyIso) {
+var CAPTURA_TIPOS_NOMBRE = [
+  [/factura[\s-]*(emitida|venta|cliente)/, 'Factura emitida'], [/factura[\s-]*(recibida|compra|proveedor)/, 'Factura recibida'],
+  [/cotizacion/, 'Cotización recibida'], [/(transferencia|comprobante[\s-]*(de[\s-]*)?pago)/, 'Transferencia'],
+  [/(diagnostico|^dx\b|[\s_]dx\b)/, 'Diagnóstico']
+];
+function capturaDesdeNombre_(ctx, nombre, mime) {
+  var base = String(nombre || '').replace(/\.[A-Za-z0-9]{1,5}$/, '');
+  var bajo = sinTildes_(base).toLowerCase().replace(/_/g, ' ');
+  var out = { tipo: '', fecha: '', cliente_id: '', equipo_id: '', trabajo_id: '', titulo: base.replace(/_/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80), nota: '' };
+  for (var i = 0; i < CAPTURA_TIPOS_NOMBRE.length; i++) if (CAPTURA_TIPOS_NOMBRE[i][0].test(bajo)) { out.tipo = CAPTURA_TIPOS_NOMBRE[i][1]; break; }
+  if (!out.tipo) { var m = String(mime || ''); out.tipo = /^image\//.test(m) ? 'Foto' : /^video\//.test(m) ? 'Video' : /^audio\//.test(m) ? 'Audio' : 'Documento'; }
+  var f = base.match(/(20\d{2})-(\d{2})-(\d{2})/);
+  if (f && Number(f[2]) >= 1 && Number(f[2]) <= 12 && Number(f[3]) >= 1 && Number(f[3]) <= 31) out.fecha = f[1] + '-' + f[2] + '-' + f[3] + 'T12:00:00-03:00';
+  var faltan = [];
+  // Códigos separados por _ , espacio o guion (\b no sirve: "_" cuenta como letra).
+  var cc = base.match(/(?:^|[^A-Za-z0-9])(C-\d{4,})(?!\d)/i), ccod = cc ? cc[1].toUpperCase() : '';
+  if (ccod) { var cli = activeRows_(ctx, 'CLIENTES').filter(function (x) { return x.codigo === ccod; })[0]; if (cli) out.cliente_id = cli.id; else faltan.push('cliente ' + ccod); }
+  var tc = base.match(/(?:^|[^A-Za-z0-9])(TR-\d{4,})(?!\d)/i), tcod = tc ? tc[1].toUpperCase() : '';
+  if (tcod) { var tr = activeRows_(ctx, 'TRABAJOS').filter(function (x) { return x.codigo === tcod; })[0]; if (tr && (!out.cliente_id || tr.cliente_id === out.cliente_id)) { out.trabajo_id = tr.id; if (!out.cliente_id) out.cliente_id = tr.cliente_id; } else faltan.push('trabajo ' + tcod); }
+  // Patente: una parte del nombre igual a la patente de un vehículo (sin guiones ni espacios). Si hay cliente, solo sus vehículos.
+  var partes = base.split(/[_\s.]+/).map(function (x) { return x.replace(/[^A-Za-z0-9]/g, '').toUpperCase(); }).filter(function (x) { return x.length >= 5 && x.length <= 8 && /[A-Z]/.test(x) && /\d/.test(x); });
+  if (partes.length) {
+    var eqs = activeRows_(ctx, 'EQUIPOS').filter(function (e) {
+      var pb = String(e.patente_busqueda || e.patente || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      return pb && partes.indexOf(pb) >= 0 && (!out.cliente_id || e.cliente_id === out.cliente_id);
+    });
+    if (eqs.length === 1) { out.equipo_id = eqs[0].id; if (!out.cliente_id) out.cliente_id = eqs[0].cliente_id; }
+  }
+  if (out.trabajo_id && !out.equipo_id) { var tr2 = getRow_(ctx, 'TRABAJOS', out.trabajo_id); if (tr2 && tr2.equipo_id) out.equipo_id = tr2.equipo_id; }
+  out.nota = 'Registrada sola desde la carpeta Capturas (archivo guardado por la IA).' + (faltan.length ? ' No encontré: ' + faltan.join(', ') + '.' : '');
+  return out;
+}
+
+/**
+ * 1.39 (Víctor, 18-12-2026): las imágenes NO se borran: con la cuenta consolidada pasan a "Archivo EG" (por cliente y vehículo).
+ * Consolidada (igual que la opción C de 1.12): captura Procesada con paquete (o Personal ya en un corte) y, si tiene trabajo,
+ * el trabajo Pagado y Revisado. Se espera CAPTURA_DIAS_ARCHIVAR desde el último cambio (de la captura o del trabajo).
+ */
+var CAPTURA_DIAS_ARCHIVAR = 7;
+function capturaEsFactura_(ctx, c) {
+  if (c.tipo === 'Factura emitida' || c.tipo === 'Factura recibida') return true;
+  return activeRows_(ctx, 'GASTOS').some(function (g) { return g.captura_id === c.id && g.documento === 'Factura'; });
+}
+function capturaConsolidadaDesde_(ctx, c) {
+  if (c.estado !== 'Procesada') return null;
+  if (c.destino === 'Personal' && c.corte !== true && isEmpty_(c.familia_corte)) return null;
+  if (c.destino !== 'Personal' && isEmpty_(c.paquete_id)) return null;
+  var desde = toMs_(c.editado_en || c.creado_en);
+  if (!isEmpty_(c.trabajo_id)) {
+    var t = getRow_(ctx, 'TRABAJOS', c.trabajo_id);
+    if (!t || t.estado_pago !== 'Pagado' || t.estado_revision !== 'Revisado') return null;
+    desde = Math.max(desde || 0, toMs_(t.editado_en || t.creado_en) || 0);
+  }
+  return desde;
+}
+/** Carpeta del Archivo EG para una captura: [nivel1, nivel2]. */
+function capturaCarpetaArchivo_(ctx, c) {
+  var anio = String(localDate_(c.fecha) || localDate_(c.creado_en) || '').slice(0, 4) || 'sin fecha';
+  var limpio = function (s) { return String(s || '').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60); };
+  if (c.destino === 'Personal') return ['Personal', anio];
+  if (capturaEsFactura_(ctx, c)) return ['Facturas', String(localDate_(c.fecha) || localDate_(c.creado_en) || '').slice(0, 7) || anio];
+  var cli = c.cliente_id ? getRow_(ctx, 'CLIENTES', c.cliente_id) : null;
+  if (cli) {
+    var eq = c.equipo_id ? getRow_(ctx, 'EQUIPOS', c.equipo_id) : null;
+    if (!eq && c.trabajo_id) { var tr = getRow_(ctx, 'TRABAJOS', c.trabajo_id); if (tr && tr.equipo_id) eq = getRow_(ctx, 'EQUIPOS', tr.equipo_id); }
+    return [limpio(cli.codigo + ' ' + (cli.nombre || '')), eq ? limpio((eq.nombre_corto || eq.codigo) + (eq.patente ? ' ' + eq.patente : '')) : 'General'];
+  }
+  return ['Taller', anio];
+}
+function capturasArchivables_(ctx, hoyIso) {
+  requireAdmin_(ctx);
+  var hoy = toMs_(hoyIso || now_(ctx)), lim = CAPTURA_DIAS_ARCHIVAR * 86400000;
+  return activeRows_(ctx, 'CAPTURAS').filter(function (c) {
+    if (isEmpty_(c.archivo_id) || c.archivo_borrado === true || !isEmpty_(c.archivado_en)) return false;
+    var desde = capturaConsolidadaDesde_(ctx, c);
+    return desde !== null && desde !== undefined && hoy - desde >= lim;
+  }).map(function (c) { return { id: c.id, codigo: c.codigo, archivo_id: c.archivo_id, carpeta: capturaCarpetaArchivo_(ctx, c) }; });
+}
+/** 1.39: Api.gs ya movió los archivos; aquí se anota dónde quedaron (y el archivo nuevo si hubo que copiarlo). */
+function capturasMarcarArchivadas_(ctx, p) {
+  requireAdmin_(ctx);
+  var hechas = [];
+  (p.items || []).forEach(function (it) {
+    var c = getRow_(ctx, 'CAPTURAS', it.id);
+    if (!c || !isEmpty_(c.archivado_en)) return;
+    var cambios = { archivado_en: now_(ctx), archivo_carpeta: String(it.carpeta || '').slice(0, 200) };
+    if (it.archivo_id && it.archivo_id !== c.archivo_id) { cambios.archivo_id = it.archivo_id; cambios.archivo_url = it.archivo_url || ''; }
+    sysUpdate_(ctx, 'CAPTURAS', c.id, cambios, 'Archivada en Archivo EG / ' + cambios.archivo_carpeta);
+    hechas.push(c.codigo);
+  });
+  return { data: { archivadas: hechas }, warnings: [] };
+}
+/**
+ * 1.39: qué se puede mandar a la papelera: las Descartadas con más de CAPTURA_DIAS_CONSERVAR días, y las ya archivadas
+ * (si Víctor quiere sacar repetidas o malas). Las facturas nunca (se guardan 6 años). soloDescartadas = lo que va en el correo.
+ */
+function capturasBorrables_(ctx, hoyIso, soloDescartadas) {
   requireAdmin_(ctx);
   var hoy = toMs_(hoyIso || now_(ctx)), lim = CAPTURA_DIAS_CONSERVAR * 86400000;
   return activeRows_(ctx, 'CAPTURAS').filter(function (c) {
     if (isEmpty_(c.archivo_id) || c.archivo_borrado === true) return false;
-    if (c.estado !== 'Procesada' && c.estado !== 'Descartada') return false;
-    // Personal (cuentas con mamá): consolidada = incluida en un corte de cuentas.
-    if (c.destino === 'Personal' && c.corte !== true && c.estado === 'Procesada' && isEmpty_(c.familia_corte)) return false;
-    // 1.14 (Q-6): fuera de lo personal, "Procesada" solo cuenta si se cargó con un paquete aplicado.
-    if (c.destino !== 'Personal' && c.estado === 'Procesada' && isEmpty_(c.paquete_id)) return false;
-    var desde = toMs_(c.editado_en || c.creado_en);
-    if (!isEmpty_(c.trabajo_id) && c.estado === 'Procesada') {
-      var t = getRow_(ctx, 'TRABAJOS', c.trabajo_id);
-      if (!t || t.estado_pago !== 'Pagado' || t.estado_revision !== 'Revisado') return false;
-      desde = Math.max(desde || 0, toMs_(t.editado_en || t.creado_en) || 0);
-    }
-    return desde !== null && hoy - desde >= lim;
-  }).map(function (c) { return { id: c.id, codigo: c.codigo, tipo: c.tipo, titulo: c.titulo, archivo_id: c.archivo_id, archivo_nombre: c.archivo_nombre, bytes: c.bytes, estado: c.estado, trabajo_id: c.trabajo_id }; });
+    if (capturaEsFactura_(ctx, c)) return false;
+    if (c.estado === 'Descartada') { var d = toMs_(c.editado_en || c.creado_en); return d !== null && hoy - d >= lim; }
+    return !soloDescartadas && !isEmpty_(c.archivado_en);
+  }).map(function (c) { return { id: c.id, codigo: c.codigo, tipo: c.tipo, titulo: c.titulo, archivo_id: c.archivo_id, archivo_nombre: c.archivo_nombre, bytes: c.bytes, estado: c.estado, trabajo_id: c.trabajo_id, archivado: !isEmpty_(c.archivado_en) }; });
 }
 
-/** Texto del recordatorio de 45 días. */
-function avisoCapturasCorreo_(lista, total) {
+/** Texto del recordatorio de 45 días. lista = descartadas para borrar; arch = { n, bytes } archivadas. */
+function avisoCapturasCorreo_(lista, total, arch) {
   var mb = function (b) { return (Number(b) / 1048576).toFixed(1) + ' MB'; };
   var L = ['Recordatorio EG Captura (cada 45 días).', '', 'Capturas con archivo en Drive: ' + total + '.'];
-  if (!lista.length) L.push('Ninguna se puede borrar todavía (opción C: cuenta consolidada + ' + CAPTURA_DIAS_CONSERVAR + ' días).');
+  if (arch) L.push('En "Archivo EG" (cuentas consolidadas, por cliente y vehículo): ' + arch.n + ' archivo(s), ' + mb(arch.bytes) + '. Se guardan; si ves repetidas o malas, puedes mandarlas a la papelera desde la app. Las facturas no se borran.');
+  if (!lista.length) L.push('Ninguna descartada para borrar.');
   else {
-    L.push('Se pueden borrar (' + lista.length + '): cuenta consolidada hace más de ' + CAPTURA_DIAS_CONSERVAR + ' días.', '');
+    L.push('Descartadas que se pueden borrar (' + lista.length + '): más de ' + CAPTURA_DIAS_CONSERVAR + ' días.', '');
     lista.forEach(function (c) { L.push('• ' + c.codigo + ' · ' + c.tipo + ' · ' + (c.titulo || c.archivo_nombre || '') + (c.bytes ? ' · ' + mb(c.bytes) : '') + ' · ' + c.estado); });
     L.push('', 'Para borrarlas: app EG Registro → Datos → Capturas → abrir la captura → "Enviar archivo a la papelera" (Drive lo guarda 30 días más).');
   }
   return { asunto: 'EG Captura: ' + (lista.length ? lista.length + ' captura(s) para borrar' : 'nada para borrar'), cuerpo: L.join('\n') };
+}
+
+/**
+ * 1.39: "imagenes" de un paquete: [{ archivo_id, descripcion, tipo, trabajo: "TR-…", cliente: "C-…", patente }].
+ * Los archivos los revisa Api.gs (que estén en la carpeta Capturas o una subcarpeta suya) y los deja en ctx._paqueteArchivos.
+ * reg = null → solo vista previa (no escribe). Con reg: crea la captura (o completa la que ya creó la revisión de la carpeta),
+ * Procesada y ligada al paquete. Devuelve un resumen por imagen.
+ */
+function paqueteImagenes_(ctx, pq, reg) {
+  if (!pq.imagenes || !pq.imagenes.length) return [];
+  var arch = ctx._paqueteArchivos || {};
+  var porCodigo = function (tabla, cod) { return activeRows_(ctx, tabla).filter(function (x) { return x.codigo === cod; })[0]; };
+  return pq.imagenes.map(function (im, i) {
+    var n = 'Imagen ' + (i + 1), info = arch[im.archivo_id];
+    if (!info) fail_('PAQUETE', n + ': no encontré el archivo ' + im.archivo_id + ' en la carpeta Capturas de Drive.');
+    var tr = im.trabajo ? porCodigo('TRABAJOS', im.trabajo) : null, cli = im.cliente ? porCodigo('CLIENTES', im.cliente) : null;
+    if (im.trabajo && !tr) fail_('PAQUETE', n + ': el trabajo ' + im.trabajo + ' no existe.');
+    if (im.cliente && !cli) fail_('PAQUETE', n + ': el cliente ' + im.cliente + ' no existe.');
+    if (tr && cli && tr.cliente_id !== cli.id) fail_('PAQUETE', n + ': el trabajo ' + im.trabajo + ' es de otro cliente.');
+    var cliId = cli ? cli.id : tr ? tr.cliente_id : '', eqId = tr && tr.equipo_id ? tr.equipo_id : '';
+    if (im.patente) {
+      var pb = String(im.patente).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      var eq = activeRows_(ctx, 'EQUIPOS').filter(function (e) { return String(e.patente_busqueda || e.patente || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase() === pb && (!cliId || e.cliente_id === cliId); });
+      if (eq.length !== 1) fail_('PAQUETE', n + ': no encontré un solo vehículo con la patente ' + im.patente + '.');
+      if (eqId && eqId !== eq[0].id) fail_('PAQUETE', n + ': la patente ' + im.patente + ' no es la del trabajo ' + im.trabajo + '.');
+      eqId = eq[0].id; if (!cliId) cliId = eq[0].cliente_id;
+    }
+    var ya = activeRows_(ctx, 'CAPTURAS').filter(function (x) { return x.archivo_id === im.archivo_id; })[0];
+    if (ya && (ya.estado === 'Procesada' || ya.estado === 'Descartada') && (!reg || ya.paquete_id !== reg.id)) fail_('PAQUETE', n + ': esa imagen ya está ' + ya.estado.toLowerCase() + ' (' + ya.codigo + ').');
+    if (ya && ya.destino === 'Personal') fail_('PAQUETE', n + ': esa imagen es Personal (' + ya.codigo + ').');
+    var tipo = im.tipo || (ya && ya.tipo !== 'Foto' && ya.tipo !== 'Documento' ? ya.tipo : '') || (/^video\//.test(info.mime) ? 'Video' : /^image\//.test(info.mime) ? 'Foto' : 'Documento');
+    var res = { archivo_id: im.archivo_id, nombre: info.nombre, descripcion: im.descripcion || '', tipo: tipo, trabajo: tr ? tr.codigo : '', cliente: cliId ? (getRow_(ctx, 'CLIENTES', cliId) || {}).codigo || '' : '', captura: ya ? ya.codigo : '(nueva)' };
+    if (!reg) return res;
+    var datos = { estado: 'Procesada', paquete_id: reg.id, tipo: tipo };
+    if (im.descripcion) datos.titulo = String(im.descripcion).slice(0, 200);
+    if (cliId) datos.cliente_id = cliId;
+    if (tr) datos.trabajo_id = tr.id;
+    if (eqId) datos.equipo_id = eqId;
+    if (cliId && (!ya || isEmpty_(ya.destino) || ya.destino === 'Por definir')) datos.destino = 'Cliente';
+    var fila;
+    if (ya) { if (ya.paquete_id !== reg.id) sysUpdate_(ctx, 'CAPTURAS', ya.id, datos, 'Procesada con el paquete ' + reg.codigo); fila = getRow_(ctx, 'CAPTURAS', ya.id); }
+    else {
+      datos.fecha = now_(ctx); datos.origen = 'IA (paquete de imágenes)';
+      datos.archivo_id = info.id; datos.archivo_nombre = info.nombre; datos.archivo_url = info.url; datos.mime = info.mime; datos.bytes = info.bytes;
+      if (!datos.titulo) datos.titulo = String(info.nombre || '').slice(0, 80);
+      fila = insertSystem_(ctx, 'CAPTURAS', datos, { opId: reg.op_id + '#img' + i });
+    }
+    res.codigo = fila.codigo;
+    return res;
+  });
 }
 
 /** 1.13: capturas que nombra un paquete ("capturas": ["CP-…"]). Tienen que existir y estar pendientes (Nueva o Asignada). */
@@ -5344,14 +5571,14 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
   requireAdmin_(ctx);
   var c = mustGet_(ctx, 'CAPTURAS', p.captura_id, 'Captura');
   if (c.archivo_borrado === true) return { data: { captura: c, ya: true }, warnings: [] };
-  if (!capturasBorrables_(ctx, hoyIso).some(function (x) { return x.id === c.id; })) fail_('NO_BORRABLE', 'Esta captura todavía no se puede borrar: su cuenta no está consolidada o no han pasado ' + CAPTURA_DIAS_CONSERVAR + ' días.');
+  if (!capturasBorrables_(ctx, hoyIso).some(function (x) { return x.id === c.id; })) fail_('NO_BORRABLE', capturaEsFactura_(ctx, c) ? 'Las facturas no se borran (se guardan 6 años).' : 'Esta captura todavía no se puede borrar: solo las descartadas (después de ' + CAPTURA_DIAS_CONSERVAR + ' días) o las que ya están en el Archivo EG.');
   var u = updateRow_(ctx, 'CAPTURAS', c.id, c.version, { archivo_borrado: true }, { opId: p.op_id, allowCalc: true, motivo: 'Archivo a la papelera (opción C)', fuente: 'App · Capturas' });
   return { data: { captura: u.row, archivo_id: c.archivo_id }, warnings: [] };
 }
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -5695,6 +5922,8 @@ function handleInner_(ctx, action, p) {
     case 'concepto_anular_pagado': return conceptoAnularPagado_(ctx, p);
     case 'captura_crear': return capturaCrear_(ctx, p, ctx._capturaArchivo || null);
     case 'capturas_borrables': return { data: { capturas: capturasBorrables_(ctx) }, warnings: [] };
+    case 'capturas_archivables': return { data: { capturas: capturasArchivables_(ctx) }, warnings: [] };
+    case 'capturas_marcar_archivadas': return capturasMarcarArchivadas_(ctx, p);
     case 'captura_borrar_archivo': return capturaMarcarBorrado_(ctx, p);
     case 'familia_resumen': return { data: familiaResumen_(ctx), warnings: [] };
     case 'familia_corte': return familiaCorte_(ctx, p);
@@ -7678,7 +7907,9 @@ function abrirFormulario(fila){
       h += '<div class="inline" style="flex-wrap:wrap"><button class="btn" data-act="dt-guardar"' + (fila ? ' data-id="' + esc(fila.id) + '" data-v="' + fila.version + '"' : '') + '>' + (fila ? 'Guardar cambios' : 'Crear') + '</button>';
       if (fila && t !== 'RECTIFICACIONES') h += '<button class="btn danger" data-act="dt-anular" data-id="' + esc(fila.id) + '" data-v="' + fila.version + '">Anular</button>';
       if (fila && t === 'CAPTURAS' && fila.archivo_url) h += '<a class="btn ghost" href="' + esc(fila.archivo_url) + '" target="_blank" rel="noopener">Abrir archivo</a>';
-      if (fila && t === 'CAPTURAS' && fila.archivo_id && fila.archivo_borrado !== true) h += '<button class="btn danger" data-act="dt-captura-papelera" data-id="' + esc(fila.id) + '" title="Solo si la cuenta está consolidada hace más de 90 días (opción C)">Enviar archivo a la papelera</button>';
+      if (fila && t === 'CAPTURAS' && fila.archivado_en) h += '<p class="s" style="flex-basis:100%;margin:0;color:var(--acero)">📦 En Archivo EG / ' + esc(fila.archivo_carpeta || '') + '</p>';
+      if (fila && t === 'CAPTURAS' && fila.archivo_id && fila.archivo_borrado !== true && !/^Factura/.test(fila.tipo || '')) h += '<button class="btn danger" data-act="dt-captura-papelera" data-id="' + esc(fila.id) + '" title="Solo las descartadas (después de 90 días) o las que ya están en el Archivo EG. Las facturas no se borran.">Enviar archivo a la papelera</button>';
+      if (fila && t === 'CAPTURAS') h += '<button class="btn ghost" data-act="dt-capturas-archivar" title="Pasa al Archivo EG (por cliente y vehículo) todas las capturas con la cuenta consolidada. Se hace sola una vez al día.">📦 Archivar lo consolidado ahora</button>';
       if (fila && t === 'CONCEPTOS' && fila.etapa !== 'Anulado') h += '<button class="btn danger" data-act="dt-anular-favor" data-id="' + esc(fila.id) + '" title="Anula el cobro y sus imputaciones; lo pagado queda a favor del cliente">Anular y dejar a favor</button>';
       if (fila && t === 'RECEPCIONES' && fila.estado !== 'Confirmada') h += '<button class="btn go" data-act="dt-confirmar" data-id="' + esc(fila.id) + '" data-v="' + fila.version + '">Confirmar recepción</button>';
       if (fila && t === 'TRABAJOS') h += '<button class="btn ghost" data-act="dt-cobrar-mo" data-id="' + esc(fila.id) + '">Cobrar mano de obra desde sesiones</button>';
@@ -7816,7 +8047,8 @@ function abrirArticulo(id){
     h += '<div class="block"><h3>Precio al cliente</h3><p class="s" style="margin:0 0 8px">Último costo: ' + pesos(u.costo_neto) + ' neto (' + pesos(u.costo_con_iva) + ' con IVA) · ' + esc(fmtFecha(u.fecha)) + (x.vigente ? '' : ' · <b>tiene ' + x.dias + ' días: confírmalo con el proveedor</b>') + '</p>' +
       '<div class="row2"><label class="f"><span>Margen %</span><input class="i" id="catMargen" inputmode="decimal" value="' + esc(CAT.margen || '') + '" placeholder="Ej. 10"></label><label class="f"><span>Cantidad</span><input class="i" id="catCant" inputmode="decimal" value="1"></label></div><div id="catCalc" class="s"></div></div>';
   } else h += '<div class="block"><p class="s" style="margin:0">Sin precio registrado. Cárgalo desde la factura o cotización (IA o Datos → Precios).</p></div>';
-  if (x.historial.length) h += '<div class="block"><h3>Historial de precios</h3><ul style="margin:0;padding-left:18px">' + x.historial.map(function(p){ return '<li class="s">' + esc(fmtFecha(p.fecha)) + ' · ' + esc(p.tipo) + ' · lista ' + pesos(p.precio_lista) + ' ' + esc(p.base) + (p.descuento_pct ? ' − ' + esc(p.descuento_pct) + ' %' : '') + ' → ' + pesos(p.costo_neto) + ' neto / ' + pesos(p.costo_con_iva) + ' con IVA' + (p.documento ? ' · ' + esc(p.documento) : '') + '</li>'; }).join('') + '</ul></div>';
+  if (x.historial.length) h += '<div class="block"><h3>Historial de precios</h3><ul style="margin:0;padding-left:18px">' + x.historial.map(function(p){ return '<li class="s">' + esc(fmtFecha(p.fecha)) + ' · ' + esc(p.tipo) + (p.origen ? ' ' + esc(p.origen) : '') + (p.equipo ? ' · para ' + esc(p.equipo) : '') + ' · lista ' + pesos(p.precio_lista) + ' ' + esc(p.base) + (p.descuento_pct ? ' − ' + esc(p.descuento_pct) + ' %' : '') + ' → ' + pesos(p.costo_neto) + ' neto / ' + pesos(p.costo_con_iva) + ' con IVA' + (p.documento ? ' · ' + esc(p.documento) : '') + '</li>'; }).join('') + '</ul></div>';
+  if (x.ventas && x.ventas.length) h += '<div class="block"><h3>Vendido al cliente</h3><ul style="margin:0;padding-left:18px">' + x.ventas.map(function(s){ return '<li class="s">' + esc(s.donde) + (s.fecha ? ' · ' + esc(fmtFecha(s.fecha)) : '') + (s.equipo ? ' · ' + esc(s.equipo) : '') + ' · ' + (s.precio_neto !== null && s.precio_neto !== undefined ? pesos(s.precio_neto) + ' neto c/u' : pesos(s.cobrado) + ' cobrado' + (s.iva ? ' (' + esc(s.iva) + ')' : '')) + (s.estado ? ' · ' + esc(s.estado) : '') + '</li>'; }).join('') + '</ul></div>';
   h += '<button class="btn ghost" type="button" data-act="cat-volver">Volver al catálogo</button>';
   abrirHoja(x.descripcion, h);
   if (u) {
@@ -7893,9 +8125,10 @@ function validarPaquete(btn, archivo, revisarDecisiones){
     if (PQ.huella && PQ.huella !== d.huella) PQ.op = opId();
     PQ.huella = d.huella;
     PQ.vista = d; PQ.decRevisadas = JSON.stringify(d.decisiones || {});
-    var total = PQ.paquete ? PQ.paquete.operaciones.length : null;
+    var total = PQ.paquete && PQ.paquete.operaciones ? PQ.paquete.operaciones.length : null;
     var h = '<div class="block"><h3>' + esc(d.fuente) + '</h3><p class="s" style="margin:0;color:var(--acero)">' + (PQ.archivo ? 'Bandeja: ' + esc(PQ.archivo.nombre) + ' · ' : '') + (d.autor_ia ? 'Armado por ' + esc(d.autor_ia) + ' · ' : '') + d.resultados.length + (total ? ' de ' + total : '') + ' operaciones revisadas</p></div>';
     if (!d.valido) h += '<div class="block" style="border-color:var(--freno)"><h3 style="color:var(--freno)">No se puede aplicar</h3><p style="margin:0">' + esc(d.error.message) + '</p><p class="s" style="margin:8px 0 0;color:var(--acero)">Pídele a la IA que corrija esa operación y vuelve a pegar el paquete.</p></div>';
+    if (d.imagenes && d.imagenes.length) h += '<div class="block"><h3>🖼 Imágenes (' + d.imagenes.length + ')</h3><p class="s" style="margin:0 0 6px;color:var(--acero)">Quedan como capturas Procesadas' + (d.imagenes[0].trabajo ? ' del trabajo ' + esc(d.imagenes[0].trabajo) : '') + '. Al cerrar la cuenta pasan al Archivo EG del vehículo.</p><ul style="margin:0;padding-left:18px">' + d.imagenes.map(function(x){ return '<li>' + esc(x.tipo) + ' · ' + esc(x.descripcion || x.nombre) + ' <span class="s" style="color:var(--acero)">(' + esc(x.captura) + (x.trabajo ? ' · ' + esc(x.trabajo) : x.cliente ? ' · ' + esc(x.cliente) : '') + ')</span></li>'; }).join('') + '</ul></div>';
     if (d.dudas && d.dudas.length) h += '<div class="block" style="border-color:#E9C46A;background:#FFF6DD"><h3>Dudas que dejó la IA</h3><ul style="margin:0;padding-left:18px">' + d.dudas.map(function(x){ return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div>';
     var nuevos = d.resultados.filter(function(x){ return x.resultado === 'Nuevo'; }).length;
     var modif = d.resultados.filter(function(x){ return x.resultado === 'Modificado'; }).length;
@@ -8114,6 +8347,9 @@ document.addEventListener('click', function(ev){
     if (!FA_CORTE) { FA_CORTE = 1; mostrarFamilia(); return; }
     FA_CORTE = 0;
     call('familia_corte', { op_id: opId(), saldo: FA_DATOS ? FA_DATOS.saldo : null, ids: FA_DATOS ? FA_DATOS.ids : [] }).then(function(r){ toast('Corte ' + r.data.corte.codigo + ' hecho. ' + r.data.resumen.texto + '.'); mostrarFamilia(); }).catch(function(){ mostrarFamilia(); });
+  }
+  else if (a === 'dt-capturas-archivar'){
+    call('capturas_archivar', { op_id: opId() }).then(function(r){ var n = (r.data.archivadas || []).length; toast(n ? n + ' captura(s) pasaron al Archivo EG.' : 'Nada para archivar todavía (se archiva cuando el trabajo está Pagado y Revisado y la captura Procesada).'); cerrarHoja(); cargarDatos(); }).catch(function(){});
   }
   else if (a === 'dt-captura-papelera'){
     call('captura_borrar_archivo', { captura_id: id, op_id: opId() }).then(function(){ toast('Archivo enviado a la papelera de Drive (se recupera hasta 30 días).'); cerrarHoja(); cargarDatos(); }).catch(function(){});
