@@ -2472,7 +2472,7 @@ function vistaPorHacer_(ctx, p) {
     pedidos_atrasados: c.pedidos_atrasados.length, repuestos_por_devolver: c.repuestos_por_devolver.length, repuestos_sin_confirmar: c.repuestos_sin_confirmar.length,
     por_facturar: c.por_facturar.length, total_por_facturar: c.total_por_facturar, total_por_cobrar: c.total_por_cobrar,
     aportes: aportes, recordatorios_hoy: recordatorios, presupuestos_publicados: publicados, capturas_nuevas: capturas,
-    web: (function () { try { return webNovedades_(ctx); } catch (e) { return { respuestas: [], solicitudes: [], error: true }; } })()
+    web: (function () { try { return webNovedades_(ctx); } catch (e) { return { respuestas: [], solicitudes: [], accesos: [], error: true }; } })()
   }, warnings: [] };
 }
 
@@ -2482,7 +2482,7 @@ function vistaPorHacer_(ctx, p) {
  * transferir (lo elegido con IVA + saldo anterior incluido + fondo) y qué opciones descartó.
  */
 function webNovedades_(ctx) {
-  if (!ctx.publico) return { respuestas: [], solicitudes: [] };
+  if (!ctx.publico) return { respuestas: [], solicitudes: [], accesos: [] };
   var pss = {}; rows_(ctx, 'PRESUPUESTOS').forEach(function (x) { pss[x.id] = x; });
   var cls = {}; rows_(ctx, 'CLIENTES').forEach(function (c) { cls[c.id] = c; });
   var iva = ivaPct_(ctx);
@@ -2505,7 +2505,9 @@ function webNovedades_(ctx) {
     var c = cls[s.recurso_id];
     return { id: s.id, tipo: s.tipo, nombre: c ? c.nombre : String(s.nombre || 'Sin nombre'), origen: s.origen, mensaje: String(s.mensaje || '').slice(0, 200), recibido_en: s.recibido_en };
   }).sort(function (a, b) { return a.recibido_en < b.recibido_en ? 1 : -1; });
-  return { respuestas: resps, solicitudes: sols };
+  var accs = [];
+  try { accs = pedidosAccesoVista_(ctx, ctx.publico, true); } catch (e) { accs = []; } // 1.40 (PUBLICO sin las hojas nuevas: no falla)
+  return { respuestas: resps, solicitudes: sols, accesos: accs };
 }
 /** 1.37: una línea legible de una respuesta nueva (correo y calendario). */
 function webNovedadTexto_(r) {
@@ -4139,8 +4141,10 @@ function vistaWeb_(ctx, p) {
     o.vigente = !!ps && Number(r.revision) === Number(ps.revision) && ps.estado === 'Publicado';
     return o;
   }).sort(function (a, b) { return a.recibido_en < b.recibido_en ? 1 : -1; });
+  var pedidos = [];
+  try { pedidos = pedidosAccesoVista_(ctx, pub, false).filter(function (x) { return x.estado === 'Nueva' || localDate_(x.estado_en || x.recibido_en) >= desde; }); } catch (e) { pedidos = []; }
   return { data: {
-    configurado: true, solicitudes: sols, respuestas: resps, ajustes: ajustes,
+    configurado: true, solicitudes: sols, respuestas: resps, ajustes: ajustes, pedidos_acceso: pedidos,
     nuevas: sols.filter(function (s) { return s.estado === 'Nueva'; }).length + resps.filter(function (r) { return r.estado === 'Nueva'; }).length,
     solicitud_general: enlaceSitio_(ctx, 'solicitud')
   }, warnings: [] };
@@ -4167,6 +4171,114 @@ function respuestaEstado_(ctx, p) {
   if (!r) fail_('NO_EXISTE', 'No se encontró la respuesta.');
   pub.respuestaGuardar(r.id, { estado: p.estado, estado_en: now_(ctx), estado_por: ctx.user.correo });
   return { data: { id: r.id, estado: p.estado }, warnings: [] };
+}
+
+/* ── 1.40: acceso con Google al portal (personas, invitaciones de 10 días y pedidos revisados a mano) ── */
+var INVITACION_TIPO = 'I', INVITACION_DIAS = 10, ACCESO_ROLES = ['Titular', 'Autorizado'];
+/** Personas con acceso a un cliente (o invitadas), con su último ingreso y si pidió correos. */
+function accesosLista_(ctx, pub, clienteId) {
+  var ahora = now_(ctx), enls = {}, pers = {};
+  pub.enlaces().forEach(function (x) { enls[x.huella] = x; });
+  pub.personas().forEach(function (x) { pers[x.huella_correo] = x; });
+  return pub.accesos().filter(function (a) { return a.recurso_id === clienteId; }).map(function (a) {
+    var inv = a.enlace_huella ? enls[a.enlace_huella] : null, usada = !!(inv && inv.usado_por);
+    var huella = a.huella_correo || (usada ? inv.usado_por : ''), pe = huella ? pers[huella] : null;
+    var label = a.estado;
+    if (a.estado === 'Invitado') label = usada ? (inv.revocado_en ? 'Revocado' : 'Activo') : (inv && !inv.revocado_en && (!inv.vence_en || String(inv.vence_en) > ahora) ? 'Invitación sin usar' : 'Invitación vencida');
+    return { id: a.id, nombre: a.nombre, rol: a.rol, estado: a.estado, label: label, vigente: label === 'Activo' || label === 'Invitación sin usar',
+      autorizado_en: a.autorizado_en, autorizado_por: a.autorizado_por, revocado_en: a.revocado_en, motivo: a.motivo, origen: a.origen,
+      invitacion_vence: inv && !usada ? inv.vence_en : '', ultimo_ingreso: pe ? pe.ultimo_ingreso : '', avisos: !!(pe && pe.avisos === 'Sí'), correo: pe && pe.avisos === 'Sí' ? pe.correo : '' };
+  }).sort(function (a, b) { return (b.vigente ? 1 : 0) - (a.vigente ? 1 : 0) || (a.rol === 'Titular' ? -1 : 1); });
+}
+/** Pedidos de acceso con el nombre del cliente y una sugerencia (para la franja, el correo diario y la pestaña Web). */
+function pedidosAccesoVista_(ctx, pub, soloNuevos) {
+  var cls = {}; rows_(ctx, 'CLIENTES').forEach(function (c) { cls[c.id] = c; });
+  var conAcceso = {};
+  pub.accesos().forEach(function (a) { if (a.estado === 'Activo' || a.estado === 'Invitado') conAcceso[a.recurso_id] = (conAcceso[a.recurso_id] || 0) + 1; });
+  return pub.pedidosAcceso().filter(function (x) { return !soloNuevos || x.estado === 'Nueva'; }).map(function (x) {
+    var c = cls[x.recurso_id], nombreC = c ? c.nombre : '', sug, rol = 'Autorizado';
+    if (x.tipo === 'Agregar persona') sug = 'lo pide ' + (x.nombre || 'el titular') + ', titular de la cuenta. Aprobar si conoces a ' + (x.para_nombre || 'esa persona') + ' y corresponde que vea la cuenta de ' + (nombreC || 'este cliente') + '.';
+    else if (x.tipo === 'Reactivación') sug = 'tenía acceso y quedó inactivo por 2 años sin movimiento. Aprobar si sigue siendo cliente.';
+    else if (!conAcceso[x.recurso_id]) { rol = 'Titular'; sug = 'entró con un enlace de ' + (nombreC || 'este cliente') + ', que aún no tiene a nadie con acceso. Si es la persona a la que le mandaste el enlace, apruébala como Titular.'; }
+    else sug = 'entró con un enlace de ' + (nombreC || 'este cliente') + ' que no era una invitación. Aprobar solo si es alguien de ese cliente; si no lo conoces, rechaza.';
+    return { id: x.id, tipo: x.tipo, cliente_id: x.recurso_id, cliente: nombreC, cliente_codigo: c ? c.codigo : '', nombre: x.nombre, para_nombre: x.para_nombre,
+      mensaje: String(x.mensaje || '').slice(0, 300), recibido_en: x.recibido_en, estado: x.estado, estado_en: x.estado_en, motivo: x.motivo, sugerencia: sug, rol_sugerido: rol };
+  }).sort(function (a, b) { return a.recibido_en < b.recibido_en ? 1 : -1; });
+}
+function portalAccesos_(ctx, p) {
+  var c = portalCliente_(ctx, p), pub = webPublico_(ctx);
+  return { data: { accesos: accesosLista_(ctx, pub, c.id), pedidos: pedidosAccesoVista_(ctx, pub, true).filter(function (x) { return x.cliente_id === c.id; }), portal_activo: !isEmpty_(c.portal_codigo), invitacion_dias: INVITACION_DIAS }, warnings: [] };
+}
+/** Invitación de un solo uso (10 días para usarla): quien la abra y entre con Google queda con acceso a este cliente. */
+function portalInvitar_(ctx, p) {
+  var c = portalCliente_(ctx, p), pub = webPublico_(ctx);
+  var nombre = String(p.nombre || '').trim().slice(0, 80), rol = p.rol || 'Autorizado';
+  if (nombre.length < 2) fail_('REQUERIDO', 'Escribe el nombre de la persona invitada.');
+  if (ACCESO_ROLES.indexOf(rol) < 0) fail_('VALOR_INVALIDO', 'Rol: ' + ACCESO_ROLES.join(' o ') + '.');
+  if (isEmpty_(c.portal_codigo)) fail_('VALOR_INVALIDO', 'Primero publica el portal de ' + c.nombre + ' (Portal del cliente → Publicar).');
+  var ahora = now_(ctx), vence = new Date(toMs_(ahora) + INVITACION_DIAS * 86400000).toISOString();
+  var codigo = historialCodigoNuevo_(), huella = historialHuella_(codigo);
+  pub.enlaceCrear({ huella: huella, tipo: INVITACION_TIPO, recurso_id: c.id, creado_en: ahora, vence_en: vence });
+  pub.accesoCrear({ id: newId_(), recurso_id: c.id, huella_correo: '', nombre: nombre, rol: rol, estado: 'Invitado', creado_en: ahora, autorizado_en: ahora, autorizado_por: ctx.user.correo, origen: 'Invitación', enlace_huella: huella });
+  return { data: { url: enlaceUrl_(ctx, 'portal', codigo), vence_en: vence, nombre: nombre, rol: rol }, warnings: [] };
+}
+function accesoDeCliente_(pub, id) {
+  var a = pub.accesos().filter(function (x) { return x.id === id; })[0];
+  if (!a) fail_('NO_EXISTE', 'No se encontró ese acceso.');
+  return a;
+}
+/** Quita el acceso (y anula su invitación si no se usó). Los datos del cliente no se tocan. */
+function portalAccesoRevocar_(ctx, p) {
+  var pub = webPublico_(ctx), a = accesoDeCliente_(pub, p.acceso_id), ahora = now_(ctx);
+  var motivo = String(p.motivo || '').trim().slice(0, 200);
+  if (!motivo) fail_('REQUERIDO', 'Indica por qué se quita el acceso.');
+  if (a.estado === 'Revocado') return { data: { id: a.id, estado: 'Revocado' }, warnings: [] };
+  pub.accesoGuardar(a.id, { estado: 'Revocado', revocado_en: ahora, motivo: motivo });
+  if (a.enlace_huella) pub.enlaceRevocar(a.enlace_huella, ahora);
+  return { data: { id: a.id, estado: 'Revocado' }, warnings: [] };
+}
+function portalAccesoRol_(ctx, p) {
+  var pub = webPublico_(ctx), a = accesoDeCliente_(pub, p.acceso_id);
+  if (ACCESO_ROLES.indexOf(p.rol) < 0) fail_('VALOR_INVALIDO', 'Rol: ' + ACCESO_ROLES.join(' o ') + '.');
+  if (a.estado === 'Revocado') fail_('VALOR_INVALIDO', 'Ese acceso está revocado.');
+  pub.accesoGuardar(a.id, { rol: p.rol });
+  return { data: { id: a.id, rol: p.rol }, warnings: [] };
+}
+/**
+ * Aprobar o rechazar un pedido de acceso. Aprobar crea el acceso (o renueva la fecha si es reactivación).
+ * Rechazar borra al tiro el nombre, el mensaje y las huellas del pedido (queda solo la constancia).
+ */
+function accesoPedidoResolver_(ctx, p) {
+  var pub = webPublico_(ctx), ahora = now_(ctx);
+  var x = pub.pedidosAcceso().filter(function (r) { return r.id === p.id; })[0];
+  if (!x) fail_('NO_EXISTE', 'No se encontró el pedido.');
+  if (x.estado !== 'Nueva') fail_('VALOR_INVALIDO', 'Este pedido ya fue revisado (' + x.estado + ').');
+  if (['aprobar', 'rechazar'].indexOf(p.decision) < 0) fail_('VALOR_INVALIDO', 'Decisión: aprobar o rechazar.');
+  if (p.decision === 'rechazar') {
+    pub.pedidoAccesoGuardar(x.id, { estado: 'Rechazado', estado_en: ahora, estado_por: ctx.user.correo, motivo: String(p.motivo || 'Rechazado').slice(0, 200), nombre: '', mensaje: '', para_nombre: '', para_huella: '', huella_correo: '' });
+    return { data: { id: x.id, estado: 'Rechazado' }, warnings: [] };
+  }
+  var c = getRow_(ctx, 'CLIENTES', x.recurso_id);
+  if (!c) fail_('NO_EXISTE', 'El cliente de este pedido ya no existe.');
+  var rol = p.rol || (x.tipo === 'Agregar persona' ? 'Autorizado' : 'Autorizado');
+  if (ACCESO_ROLES.indexOf(rol) < 0) fail_('VALOR_INVALIDO', 'Rol: ' + ACCESO_ROLES.join(' o ') + '.');
+  var huella = x.tipo === 'Agregar persona' ? x.para_huella : x.huella_correo, accesoId = '';
+  var nombre = String(p.nombre || (x.tipo === 'Agregar persona' ? x.para_nombre : x.nombre) || '').trim().slice(0, 80);
+  var previo = pub.accesos().filter(function (a) { return a.recurso_id === x.recurso_id && a.huella_correo === huella && a.estado === 'Activo'; })[0];
+  if (x.tipo === 'Reactivación' && x.acceso_id) {
+    var a = pub.accesos().filter(function (r) { return r.id === x.acceso_id; })[0];
+    if (a && a.estado !== 'Revocado') { pub.accesoGuardar(a.id, { autorizado_en: ahora, autorizado_por: ctx.user.correo }); accesoId = a.id; }
+  }
+  if (!accesoId && previo) { pub.accesoGuardar(previo.id, { autorizado_en: ahora, autorizado_por: ctx.user.correo }); accesoId = previo.id; }
+  if (!accesoId) {
+    if (!huella) fail_('VALOR_INVALIDO', 'El pedido no trae la cuenta de la persona.');
+    if (nombre.length < 2) fail_('REQUERIDO', 'Escribe el nombre de la persona.');
+    accesoId = newId_();
+    pub.accesoCrear({ id: accesoId, recurso_id: x.recurso_id, huella_correo: huella, nombre: nombre, rol: rol, estado: 'Activo', creado_en: ahora, autorizado_en: ahora, autorizado_por: ctx.user.correo,
+      origen: x.tipo === 'Agregar persona' ? 'Pedido del titular' + (x.nombre ? ' (' + x.nombre + ')' : '') : x.tipo === 'Reactivación' ? 'Reactivación' : 'Pedido con enlace', pedido_id: x.id });
+  }
+  pub.pedidoAccesoGuardar(x.id, { estado: 'Aprobado', estado_en: ahora, estado_por: ctx.user.correo, acceso_id: accesoId });
+  return { data: { id: x.id, estado: 'Aprobado', acceso_id: accesoId }, warnings: [] };
 }
 
 /* ── Ajustes elegibles (avisos, plazos y vigencias) ── */
@@ -4244,8 +4356,9 @@ function avisoToca_(cfg, ultimoIso, ahoraIso) {
  * Correo con lo nuevo (o null si no hay nada). Horas en hora de Chile.
  * 1.37: info (opcional) = webNovedades_: agrega cliente, presupuesto, lo que debería transferir y qué descartó, y los pasos a seguir.
  */
-function avisoCorreo_(solicitudes, respuestas, sitio, info) {
-  if (!solicitudes.length && !respuestas.length) return null;
+function avisoCorreo_(solicitudes, respuestas, sitio, info, accesos) {
+  accesos = accesos || [];
+  if (!solicitudes.length && !respuestas.length && !accesos.length) return null;
   var hora = function (iso) { return localDate_(iso).split('-').reverse().join('-') + ' ' + localHM_(iso); };
   var miles = function (n) { return '$' + String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, '.'); };
   var det = {}; ((info && info.respuestas) || []).forEach(function (r) { det[r.id] = r; });
@@ -4276,12 +4389,23 @@ function avisoCorreo_(solicitudes, respuestas, sitio, info) {
       L.push('  ' + String(s.mensaje || '').slice(0, 300), '');
     });
   }
+  // 1.40: pedidos de acceso al portal (se revisan a mano), con una sugerencia.
+  if (accesos.length) {
+    L.push('ACCESOS AL PORTAL POR AUTORIZAR (' + accesos.length + ')', '');
+    accesos.forEach(function (x) {
+      L.push('• ' + x.tipo + ' · ' + (x.cliente || 'cliente sin nombre') + ' · ' + hora(x.recibido_en));
+      L.push('  ' + (x.tipo === 'Agregar persona' ? 'Para: ' + x.para_nombre + ' (lo pide ' + (x.nombre || 'el titular') + ')' : 'Quién: ' + (x.nombre || 'sin nombre')));
+      if (x.mensaje) L.push('  "' + String(x.mensaje).slice(0, 300) + '"');
+      L.push('  Sugerencia: ' + x.sugerencia, '');
+    });
+  }
   L.push('QUÉ HACER');
   if (respuestas.length) L.push('1. Abre EG Registro: arriba aparece la franja 🔔 con la respuesta.', '2. Toca "Revisar y confirmar", revisa lo elegido y que calce con la transferencia, y confirma.', '   Hasta que confirmes, el presupuesto sigue "Publicado" y no se crean los cobros.');
   if (solicitudes.length) L.push((respuestas.length ? '3' : '1') + '. Las solicitudes están en la pestaña Web: conviértelas en trabajo, márcalas Contactado o descártalas.');
-  var n = solicitudes.length + respuestas.length;
+  if (accesos.length) L.push('• Accesos: en EG Registro, franja 🔔 o pestaña Web → Aprobar o Rechazar. Nadie entra hasta que apruebes.');
+  var n = solicitudes.length + respuestas.length + accesos.length;
   var primero = respuestas.length && det[respuestas[0].id] ? ': ' + webNovedadTexto_(det[respuestas[0].id]).slice(0, 80) : '';
-  return { asunto: 'Eisen Garage · ' + n + ' novedad' + (n === 1 ? '' : 'es') + ' web (' + [solicitudes.length ? solicitudes.length + ' solicitud' + (solicitudes.length === 1 ? '' : 'es') : '', respuestas.length ? respuestas.length + ' respuesta' + (respuestas.length === 1 ? '' : 's') : ''].filter(Boolean).join(', ') + ')' + primero, cuerpo: L.join('\n') };
+  return { asunto: 'Eisen Garage · ' + n + ' novedad' + (n === 1 ? '' : 'es') + ' web (' + [solicitudes.length ? solicitudes.length + ' solicitud' + (solicitudes.length === 1 ? '' : 'es') : '', respuestas.length ? respuestas.length + ' respuesta' + (respuestas.length === 1 ? '' : 's') : '', accesos.length ? accesos.length + ' acceso' + (accesos.length === 1 ? '' : 's') + ' por autorizar' : ''].filter(Boolean).join(', ') + ')' + primero, cuerpo: L.join('\n') };
 }
 /** Solicitudes y respuestas cuyos datos personales ya cumplieron el plazo (se borran, la fila queda como constancia). */
 function webVencidas_(filas, meses, ahoraIso, dias) {
@@ -5578,7 +5702,7 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'portal_invitar', 'portal_acceso_revocar', 'portal_acceso_rol', 'acceso_pedido_resolver', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -5710,6 +5834,29 @@ function PublicoDiferido(real) { this.real = real; this.ops = []; }
 PublicoDiferido.prototype.anotar_ = function (m, args) { this.ops.push({ m: m, a: clone_(args) }); };
 PublicoDiferido.prototype.solicitudes = function () { return this.real.solicitudes(); };
 PublicoDiferido.prototype.respuestas = function () { return this.real.respuestas(); };
+/* 1.40: lecturas de accesos que ven lo anotado en esta misma operación. */
+PublicoDiferido.prototype.personas = function () { return this.real.personas(); };
+PublicoDiferido.prototype.enlaces = function () {
+  var l = this.real.enlaces();
+  this.ops.forEach(function (o) {
+    if (o.m === 'enlaceCrear') l.push(Object.assign({ revocado_en: '', usado_por: '' }, clone_(o.a[0])));
+    if (o.m === 'enlaceRevocar') l.forEach(function (x) { if (x.huella === o.a[0] && !x.revocado_en) x.revocado_en = o.a[1]; });
+  });
+  return l;
+};
+PublicoDiferido.prototype.accesos = function () {
+  var l = this.real.accesos();
+  this.ops.forEach(function (o) {
+    if (o.m === 'accesoCrear') l.push(clone_(o.a[0]));
+    if (o.m === 'accesoGuardar') l.forEach(function (x) { if (x.id === o.a[0]) Object.assign(x, clone_(o.a[1])); });
+  });
+  return l;
+};
+PublicoDiferido.prototype.pedidosAcceso = function () {
+  var l = this.real.pedidosAcceso();
+  this.ops.forEach(function (o) { if (o.m === 'pedidoAccesoGuardar') l.forEach(function (x) { if (x.id === o.a[0]) Object.assign(x, clone_(o.a[1])); }); });
+  return l;
+};
 PublicoDiferido.prototype.enlacesActivos = function (recursoId, tipo) {
   var l = this.real.enlacesActivos(recursoId, tipo);
   this.ops.forEach(function (o) {
@@ -5734,7 +5881,7 @@ PublicoDiferido.prototype.publicacionUltima = function (recursoId, tipo) {
   });
   return x;
 };
-['enlaceCrear', 'enlaceRevocar', 'publicacionAgregar', 'publicacionesRetirar', 'solicitudGuardar', 'respuestaGuardar'].forEach(function (m) {
+['enlaceCrear', 'enlaceRevocar', 'publicacionAgregar', 'publicacionesRetirar', 'solicitudGuardar', 'respuestaGuardar', 'accesoCrear', 'accesoGuardar', 'pedidoAccesoGuardar'].forEach(function (m) {
   PublicoDiferido.prototype[m] = function () { this.anotar_(m, Array.prototype.slice.call(arguments)); };
 });
 
@@ -5743,6 +5890,7 @@ function publicoAplicar_(pub, ops) {
   (ops || []).forEach(function (o) {
     var a = o.a;
     if (o.m === 'enlaceCrear') { if (!pub.enlaceActivo(a[0].huella)) pub.enlaceCrear(a[0]); }
+    else if (o.m === 'accesoCrear') { if (!pub.accesos().some(function (x) { return x.id === a[0].id; })) pub.accesoCrear(a[0]); }
     else if (o.m === 'publicacionAgregar') {
       var u = pub.publicacionUltima(a[0].recurso_id, a[0].tipo);
       if (!(u && Number(u.revision) >= Number(a[0].revision))) pub.publicacionAgregar(a[0]);
@@ -5915,6 +6063,11 @@ function handleInner_(ctx, action, p) {
     case 'portal_vista_previa': return portalVistaPrevia_(ctx, p);
     case 'portal_publicar': return portalPublicar_(ctx, p);
     case 'portal_revocar': return portalRevocar_(ctx, p);
+    case 'portal_accesos': return portalAccesos_(ctx, p);
+    case 'portal_invitar': return portalInvitar_(ctx, p);
+    case 'portal_acceso_revocar': return portalAccesoRevocar_(ctx, p);
+    case 'portal_acceso_rol': return portalAccesoRol_(ctx, p);
+    case 'acceso_pedido_resolver': return accesoPedidoResolver_(ctx, p);
     case 'web': return vistaWeb_(ctx, p);
     case 'solicitud_estado': return solicitudEstado_(ctx, p);
     case 'respuesta_estado': return respuestaEstado_(ctx, p);
@@ -6023,7 +6176,14 @@ MemoryStore.prototype.journalFind = function (opId) {
 };
 
 // Planilla PUBLICO en memoria (pruebas y modo demo). Misma interfaz que PublicoSheet (Store.gs).
-function PublicoMemory() { this.ENLACES = []; this.PUBLICACIONES = []; this.SOLICITUDES = []; this.RESPUESTAS = []; }
+function PublicoMemory() { this.ENLACES = []; this.PUBLICACIONES = []; this.SOLICITUDES = []; this.RESPUESTAS = []; this.ACCESOS = []; this.PEDIDOS_ACCESO = []; this.PERSONAS = []; }
+PublicoMemory.prototype.enlaces = function () { return JSON.parse(JSON.stringify(this.ENLACES)); };
+PublicoMemory.prototype.accesos = function () { return JSON.parse(JSON.stringify(this.ACCESOS)); };
+PublicoMemory.prototype.pedidosAcceso = function () { return JSON.parse(JSON.stringify(this.PEDIDOS_ACCESO)); };
+PublicoMemory.prototype.personas = function () { return JSON.parse(JSON.stringify(this.PERSONAS)); };
+PublicoMemory.prototype.accesoCrear = function (r) { var o = {}; ['id', 'recurso_id', 'huella_correo', 'nombre', 'rol', 'estado', 'creado_en', 'autorizado_en', 'autorizado_por', 'revocado_en', 'motivo', 'origen', 'enlace_huella', 'pedido_id'].forEach(function (c) { o[c] = r[c] === undefined ? '' : r[c]; }); this.ACCESOS.push(o); };
+PublicoMemory.prototype.accesoGuardar = function (id, cambios) { var x = this.ACCESOS.filter(function (r) { return r.id === id; })[0]; if (!x) fail_('NO_EXISTE', 'No existe ' + id); Object.assign(x, cambios); };
+PublicoMemory.prototype.pedidoAccesoGuardar = function (id, cambios) { var x = this.PEDIDOS_ACCESO.filter(function (r) { return r.id === id; })[0]; if (!x) fail_('NO_EXISTE', 'No existe ' + id); Object.assign(x, cambios); };
 PublicoMemory.prototype.solicitudes = function () { return JSON.parse(JSON.stringify(this.SOLICITUDES)); };
 PublicoMemory.prototype.respuestas = function () { return JSON.parse(JSON.stringify(this.RESPUESTAS)); };
 PublicoMemory.prototype.solicitudGuardar = function (id, cambios) { var x = this.SOLICITUDES.filter(function (r) { return r.id === id; })[0]; if (!x) fail_('NO_EXISTE', 'No existe ' + id); Object.assign(x, cambios); };
@@ -6036,7 +6196,7 @@ PublicoMemory.prototype.enlaceActivo = function (huella) {
   return x ? JSON.parse(JSON.stringify(x)) : null;
 };
 PublicoMemory.prototype.enlacesVencidos = function (tipo, ahoraIso) { return this.ENLACES.filter(function (x) { return x.tipo === tipo && !x.revocado_en && x.vence_en && String(x.vence_en) < ahoraIso; }); };
-PublicoMemory.prototype.enlaceCrear = function (r) { this.ENLACES.push({ huella: r.huella, tipo: r.tipo, recurso_id: r.recurso_id, creado_en: r.creado_en, vence_en: r.vence_en || '', revocado_en: '', ultimo_uso: '', usos: 0 }); };
+PublicoMemory.prototype.enlaceCrear = function (r) { this.ENLACES.push({ huella: r.huella, tipo: r.tipo, recurso_id: r.recurso_id, creado_en: r.creado_en, vence_en: r.vence_en || '', revocado_en: '', ultimo_uso: '', usos: 0, usado_por: '' }); };
 PublicoMemory.prototype.enlaceRevocar = function (huella, ahora) { this.ENLACES.forEach(function (x) { if (x.huella === huella && !x.revocado_en) x.revocado_en = ahora; }); };
 PublicoMemory.prototype.publicacionUltima = function (recursoId, tipo) {
   var l = this.PUBLICACIONES.filter(function (x) { return x.recurso_id === recursoId && x.tipo === tipo; });
@@ -6460,9 +6620,72 @@ function novedadesHtml(){
       '<div class="inline" style="flex-wrap:wrap;margin-top:8px">' + (r.presupuesto_id ? '<button class="btn go" type="button" data-act="nov-ps" data-id="' + esc(r.presupuesto_id) + '" data-r="' + esc(r.id) + '">Revisar y confirmar</button>' : '') +
       '<button class="btn ghost" type="button" data-act="nov-visto" data-id="' + esc(r.id) + '">Ya lo vi</button></div></div>';
   }).join('');
+  // 1.40: pedidos de acceso al portal (se aprueban a mano)
+  (w.accesos || []).forEach(function(x){ h += accesoPedidoHtml(x, true); });
   var ss = w.solicitudes || [];
   if (ss.length) h += '<button type="button" class="item" data-act="tab" data-tab="web" style="width:100%;margin-bottom:10px;border-left:5px solid var(--ambar,#e8a317)"><div class="body"><div class="t">📨 ' + ss.length + ' solicitud' + (ss.length > 1 ? 'es' : '') + ' nueva' + (ss.length > 1 ? 's' : '') + '</div><div class="s">' + ss.slice(0, 4).map(function(x){ return esc(x.tipo + ' · ' + x.nombre); }).join(' · ') + '</div></div></button>';
   return h;
+}
+/* ───── 1.40: acceso con Google al portal: pedidos, invitaciones y personas con acceso ───── */
+var ACC = { pedidos: {} };
+function accesoPedidoHtml(x, franja){
+  ACC.pedidos[x.id] = x;
+  var titulo = x.tipo === 'Agregar persona' ? esc(x.nombre || 'El titular') + ' pide acceso para ' + esc(x.para_nombre) : x.tipo === 'Reactivación' ? esc(x.nombre || 'Alguien') + ' pide reactivar su acceso' : esc(x.nombre || 'Alguien') + ' pide acceso';
+  return '<div class="block" style="margin:0 0 10px;border-left:5px solid var(--ambar,#e8a317);background:rgba(232,163,23,.08)">' +
+    '<div class="t" style="font-weight:700">🔐 ' + titulo + ' · ' + esc(x.cliente || 'cliente') + (x.cliente_codigo ? ' <span style="font-weight:400;color:var(--acero)">' + esc(x.cliente_codigo) + '</span>' : '') + '</div>' +
+    '<div class="s">' + esc(x.tipo) + ' · ' + esc(fechaHora(x.recibido_en)) + '</div>' +
+    (x.mensaje ? '<p style="margin:6px 0;white-space:pre-wrap">"' + esc(x.mensaje) + '"</p>' : '') +
+    '<div class="s" style="margin-top:4px">Sugerencia: ' + esc(x.sugerencia) + '</div>' +
+    (x.estado === 'Nueva' ? '<div class="inline" style="flex-wrap:wrap;margin-top:8px"><button class="btn go" type="button" data-act="acc-aprobar" data-id="' + esc(x.id) + '">Aprobar</button><button class="btn ghost" type="button" data-act="acc-rechazar" data-id="' + esc(x.id) + '">Rechazar</button></div>'
+      : '<div class="chips"><span class="chip' + (x.estado === 'Aprobado' ? ' live' : '') + '">' + esc(x.estado) + '</span>' + (x.motivo ? '<span class="chip">' + esc(x.motivo) + '</span>' : '') + '</div>') + '</div>';
+}
+function abrirAprobarAcceso(id){
+  var x = ACC.pedidos[id]; if (!x) return;
+  var nombre = x.tipo === 'Agregar persona' ? x.para_nombre : x.nombre;
+  abrirHoja('Aprobar acceso', '<p style="margin:0 0 8px">' + esc(x.sugerencia) + '</p>' +
+    (x.tipo === 'Reactivación' ? '' : '<label class="f"><span>Nombre</span><input class="i" id="aaNombre" maxlength="80" value="' + esc(nombre || '') + '"></label>' +
+    '<label class="f"><span>Rol</span><select class="i" id="aaRol">' + options(['Titular', 'Autorizado'], x.rol_sugerido || 'Autorizado') + '</select></label>' +
+    '<p class="s" style="color:var(--acero);margin:0 0 8px">Titular: ve todo y puede pedir acceso para otras personas o quitárselo. Autorizado: solo ve.</p>') +
+    '<button class="btn big go" type="button" data-act="acc-aprobar-ok" data-id="' + esc(id) + '">Aprobar</button>');
+}
+function resolverAcceso(id, decision, extra, el){
+  if (el) el.disabled = true;
+  return call('acceso_pedido_resolver', Object.assign({ id: id, decision: decision, op_id: opId() }, extra || {})).then(function(){
+    cerrarHoja(); toast(decision === 'aprobar' ? 'Acceso aprobado. La persona ya puede entrar con su cuenta de Google.' : 'Pedido rechazado y sus datos borrados.');
+    porHacer(true); if (S.tab === 'web') renderWeb();
+  }).catch(function(){ if (el) el.disabled = false; });
+}
+function cargarAccesosPortal(clienteId){
+  var el = $('poAcc'); if (!el) return;
+  call('portal_accesos', { cliente_id: clienteId }).then(function(r){
+    var d = r.data; el = $('poAcc'); if (!el) return;
+    var h = '<h3>Personas con acceso (entran con Google)</h3>';
+    h += d.accesos.length ? '<div class="list">' + d.accesos.map(function(a){
+      return '<div class="item" style="display:block;cursor:default"><div class="t">' + esc(a.nombre || 'Sin nombre') + ' · ' + esc(a.rol) + '</div>' +
+        '<div class="s">' + esc(a.label) + (a.invitacion_vence ? ' · vence ' + esc(fechaHora(a.invitacion_vence)) : '') + (a.ultimo_ingreso ? ' · último ingreso ' + esc(fechaHora(a.ultimo_ingreso)) : '') + (a.avisos ? ' · recibe correos (' + esc(a.correo) + ')' : '') + '</div>' +
+        '<div class="s" style="color:var(--acero)">' + esc(a.origen || '') + (a.autorizado_en ? ' · ' + esc(fmtFecha(a.autorizado_en)) : '') + (a.motivo ? ' · ' + esc(a.motivo) : '') + '</div>' +
+        (a.vigente ? '<div class="inline" style="flex-wrap:wrap;margin-top:6px"><button class="btn ghost" type="button" data-act="acc-rol" data-id="' + esc(a.id) + '" data-rol="' + (a.rol === 'Titular' ? 'Autorizado' : 'Titular') + '">Cambiar a ' + (a.rol === 'Titular' ? 'Autorizado' : 'Titular') + '</button><button class="btn ghost" type="button" data-act="acc-revocar" data-id="' + esc(a.id) + '" data-n="' + esc(a.nombre) + '">Quitar acceso</button></div>' : '') + '</div>';
+    }).join('') + '</div>' : '<p class="s" style="margin:0 0 8px">Nadie tiene acceso todavía.</p>';
+    h += d.pedidos.map(function(x){ return accesoPedidoHtml(x); }).join('');
+    h += d.portal_activo ? '<button class="btn go" type="button" data-act="acc-invitar" style="margin-top:8px">Invitar a una persona (enlace de ' + d.invitacion_dias + ' días, un solo uso)</button>' : '<p class="s" style="color:var(--acero)">Publica el portal para poder invitar.</p>';
+    el.innerHTML = h;
+  }).catch(function(){ var e2 = $('poAcc'); if (e2) e2.innerHTML = '<p class="s">No se pudieron cargar los accesos (¿PUBLICO actualizado con actualizarPublico?).</p>'; });
+}
+function abrirInvitar(){
+  var P = S.portal; if (!P) return;
+  abrirHoja('Invitar al portal', '<p style="margin:0 0 8px">Se crea un enlace que sirve <b>una sola vez</b> y vence en 10 días. Quien lo abra y entre con su cuenta de Google queda con acceso a este portal.</p>' +
+    '<label class="f"><span>Nombre de la persona *</span><input class="i" id="invNombre" maxlength="80"></label>' +
+    '<label class="f"><span>Rol</span><select class="i" id="invRol">' + options(['Titular', 'Autorizado'], 'Titular') + '</select></label>' +
+    '<button class="btn big go" type="button" data-act="acc-invitar-ok">Crear invitación</button>');
+}
+function crearInvitacion(el){
+  var P = S.portal, nombre = $('invNombre').value.trim(); if (!P) return;
+  if (nombre.length < 2) { toast('Escribe el nombre.', 'err'); return; }
+  el.disabled = true;
+  call('portal_invitar', { cliente_id: P.cliente_id, nombre: nombre, rol: $('invRol').value, op_id: opId() }).then(function(r){
+    var txt = 'Hola ' + (primerNombre(nombre) || '') + ', te invito a tu portal de Eisen Garage: ahí ves tus vehículos, presupuestos y estado de cuenta. Ábrelo y entra con tu cuenta de Google. El enlace sirve una sola vez y vence en 10 días:\n' + r.data.url + '\n\n' + FIRMA_EG;
+    hojaEnlace('Invitación creada', 'Envíala por WhatsApp. Vence el ' + esc(fechaHora(r.data.vence_en)) + '.', txt.replace('Hola , ', 'Hola, '), r.data.url, P.cliente_id);
+  }).catch(function(){ el.disabled = false; });
 }
 function pintarNovedades(){ var el = $('novedades'); if (el) { el.innerHTML = novedadesHtml(); el.style.padding = el.innerHTML ? '10px 12px 0' : ''; } }
 function revisarYConfirmar(psId, respId){
@@ -7377,6 +7600,10 @@ function pintarWeb(){
           '<button class="btn ghost" type="button" data-act="sol-ia" data-id="' + esc(s.id) + '">Llevar a IA</button>' +
           '<button class="btn ghost" type="button" data-act="sol-descartar" data-id="' + esc(s.id) + '">Descartar</button></div>' : '') + '</div>';
     }).join('') + '</div>' : '<div class="empty">No hay solicitudes.</div>';
+    // 1.40: pedidos de acceso al portal
+    var peds = d.pedidos_acceso || [];
+    h += '</div><div class="block"><h3>Accesos al portal (' + peds.filter(function(x){ return x.estado === 'Nueva'; }).length + ' por revisar)</h3>' +
+      (peds.length ? peds.map(function(x){ return accesoPedidoHtml(x); }).join('') : '<div class="empty">No hay pedidos de acceso.</div>');
     h += '</div><div class="block"><h3>Respuestas a presupuestos</h3>';
     h += d.respuestas.length ? '<div class="list">' + d.respuestas.map(function(r){
       return '<div class="item" style="display:block;cursor:default"><div class="t">' + esc(r.respuesta) + ' · ' + esc(r.nombre || 'Sin nombre') + '</div>' +
@@ -7451,8 +7678,10 @@ function abrirPortal(clienteId){
       '<div class="f"><span>Medios de pago a mostrar</span>' + (d.cobros_disponibles.length ? d.cobros_disponibles.map(function(x){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="poCobro" value="' + esc(x.codigo) + '"' + (cobro.indexOf(x.codigo) >= 0 ? ' checked' : '') + '> ' + esc(x.nombre) + '</label>'; }).join('') : '<p class="s" style="margin:0">No hay medios de cobro. Agrégalos en Web → Medios de cobro.</p>') + '</div></div></div>' +
       '<div style="display:grid;gap:8px"><button class="btn big go" type="button" data-act="po-publicar">' + (d.enlace_activo ? 'Actualizar y enviar' : 'Publicar y enviar') + '</button>' +
       '<button class="btn big ghost" type="button" data-act="ps-lista-cli" data-id="' + esc(clienteId) + '">Presupuestos del cliente</button>' +
-      (d.enlace_activo ? '<button class="btn big danger" type="button" data-act="po-revocar">Revocar enlace</button>' : '') + '</div>';
+      (d.enlace_activo ? '<button class="btn big danger" type="button" data-act="po-revocar">Revocar enlace</button>' : '') + '</div>' +
+      '<div class="block" id="poAcc" style="margin-top:12px">Cargando personas con acceso…</div>';
     abrirHoja('Portal · ' + S.portal.nombre, h);
+    cargarAccesosPortal(clienteId);
     var t = function(){ $('poCtaOp').style.display = $('poCta').checked ? '' : 'none'; }; $('poCta').addEventListener('change', t); t();
   }).catch(function(){});
 }
@@ -8240,6 +8469,15 @@ document.addEventListener('click', function(ev){
   else if (a === 'po-abrir') asegurarClientes().then(function(){ abrirPortal(id); }).catch(function(){});
   else if (a === 'po-copiar') { var u = el.getAttribute('data-url'); (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(u) : Promise.reject()).then(function(){ toast('Enlace copiado.'); }).catch(function(){ prompt('Copia el enlace:', u); }); }
   else if (a === 'po-publicar') publicarPortal(el);
+  else if (a === 'acc-aprobar') abrirAprobarAcceso(id);
+  else if (a === 'acc-aprobar-ok') { var aaN = $('aaNombre'), aaR = $('aaRol'); resolverAcceso(id, 'aprobar', aaN ? { nombre: aaN.value.trim(), rol: aaR.value } : {}, el); }
+  else if (a === 'acc-rechazar') abrirHoja('Rechazar pedido de acceso', '<p style="margin:0 0 8px">La persona no podrá entrar. Su nombre y mensaje se borran al tiro.</p><label class="f"><span>Motivo</span><input class="i" id="arMotivo" placeholder="Ej. no la conozco"></label><button class="btn big danger" type="button" data-act="acc-rechazar-ok" data-id="' + esc(id) + '">Rechazar</button>');
+  else if (a === 'acc-rechazar-ok') resolverAcceso(id, 'rechazar', { motivo: $('arMotivo').value.trim() || 'Rechazado' }, el);
+  else if (a === 'acc-invitar') abrirInvitar();
+  else if (a === 'acc-invitar-ok') crearInvitacion(el);
+  else if (a === 'acc-revocar') abrirHoja('Quitar acceso', '<p style="margin:0 0 8px">' + esc(el.getAttribute('data-n') || 'Esta persona') + ' deja de ver el portal al tiro. Sus datos y el historial del cliente no se borran.</p><label class="f"><span>Motivo *</span><input class="i" id="aqMotivo" placeholder="Ej. ya no trabaja con el cliente"></label><button class="btn big danger" type="button" data-act="acc-revocar-ok" data-id="' + esc(id) + '">Quitar acceso</button>');
+  else if (a === 'acc-revocar-ok') { var aq = $('aqMotivo').value.trim(); if (!aq) { toast('Indica el motivo.', 'err'); return; } el.disabled = true; call('portal_acceso_revocar', { acceso_id: id, motivo: aq, op_id: opId() }).then(function(){ toast('Acceso quitado.'); if (S.portal) abrirPortal(S.portal.cliente_id); else cerrarHoja(); }).catch(function(){ el.disabled = false; }); }
+  else if (a === 'acc-rol') { el.disabled = true; call('portal_acceso_rol', { acceso_id: id, rol: el.getAttribute('data-rol'), op_id: opId() }).then(function(){ toast('Rol cambiado.'); if (S.portal) cargarAccesosPortal(S.portal.cliente_id); }).catch(function(){ el.disabled = false; }); }
   else if (a === 'po-revocar') abrirRevocarPortal();
   else if (a === 'po-revocar-ok') { var pm = $('prMotivo').value.trim(); if (!pm) { toast('Indica el motivo.', 'err'); return; } el.disabled = true; call('portal_revocar', { cliente_id: S.portal.cliente_id, motivo: pm, op_id: opId() }).then(function(){ toast('Portal revocado.'); abrirPortal(S.portal.cliente_id); }).catch(function(){ el.disabled = false; }); }
   else if (a === 'ps-lista-tr') asegurarClientes().then(function(){ abrirPresupuestos({ trabajo_id: id }); }).catch(function(){ abrirPresupuestos({ trabajo_id: id }); });
