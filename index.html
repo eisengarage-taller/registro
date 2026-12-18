@@ -679,7 +679,8 @@ var CONTRACT = {
         { k: 'trabajo_id', t: 'ref', ref: 'TRABAJOS' },
         { k: 'cliente_id', t: 'ref', ref: 'CLIENTES' },
         { k: 'responsable_id', t: 'ref', ref: 'USUARIOS' },
-        { k: 'notas', t: 'long' }
+        { k: 'notas', t: 'long' },
+        { k: 'pedido_id', t: 'ref', ref: 'PEDIDOS' } // 1.41: salida ligada al pedido (no descontar dos veces)
       ]
     },
     HERRAMIENTAS: {
@@ -2432,11 +2433,19 @@ function pedidosLote_(ctx, p) {
     }
     if (accion === 'instalado') {
       ped = getRow_(ctx, 'PEDIDOS', ped.id);
+      // 1.41 (C3): se descuenta solo lo que falta sacar de este pedido; las salidas quedan ligadas al pedido.
+      // Si no alcanza el stock, no se descuenta ni se marca Instalado (queda recibido en inventario, con aviso).
       var itemId = ped.item_id, it2 = itemId ? getRow_(ctx, 'INVENTARIO', itemId) : null;
       if (it2) {
-        var stock = stockItem_(ctx, it2);
-        var sale = Math.min(stock, pedida !== null ? pedida : Math.max(falta, recibido, 1));
-        if (sale > 0) insertRow_(ctx, 'MOV_INVENTARIO', { item_id: itemId, fecha: fecha + 'T12:00:00', tipo: 'Salida', cantidad: sale, unidad: it2.unidad, cliente_id: ped.cliente_id, responsable_id: ctx.user.id, notas: 'Instalado o entregado (' + ped.codigo + ', lote desde Cierre)' }, { opId: op + ':s:' + ped.id });
+        var recibidoAhora = sumBy_(activeRows_(ctx, 'RECEPCIONES').filter(function (r) { return r.pedido_id === ped.id && r.estado === 'Confirmada'; }), 'cantidad');
+        var objetivo = pedida !== null ? pedida : Math.max(recibidoAhora, 1);
+        var yaSalio = salidasDePedido_(ctx, ped);
+        var pendiente = objetivo - yaSalio;
+        if (pendiente > 0) {
+          var stock = stockItem_(ctx, it2);
+          if (stock < pendiente) { saltados.push({ codigo: ped.codigo, motivo: 'stock insuficiente (hay ' + stock + ', faltan ' + pendiente + '); quedó recibido, sin marcar instalado' }); return; }
+          insertRow_(ctx, 'MOV_INVENTARIO', { item_id: itemId, fecha: fecha + 'T12:00:00', tipo: 'Salida', cantidad: pendiente, unidad: it2.unidad, cliente_id: ped.cliente_id, responsable_id: ctx.user.id, pedido_id: ped.id, notas: 'Instalado o entregado (' + ped.codigo + ', lote desde Cierre)' }, { opId: op + ':s:' + ped.id });
+        }
       }
       if (ped.resultado !== 'Instalado') updateRow_(ctx, 'PEDIDOS', ped.id, ped.version, { resultado: 'Instalado' }, { opId: op, motivo: 'Instalado en lote', noRect: true });
     }
@@ -2444,6 +2453,14 @@ function pedidosLote_(ctx, p) {
   });
   if (saltados.length) warnings.push({ code: 'SALTADOS', message: saltados.length + ' pedido(s) no se cambiaron: ' + saltados.map(function (x) { return x.codigo + ' ' + x.motivo; }).join('; ') + '.' });
   return { data: { hechos: hechos, saltados: saltados }, warnings: warnings };
+}
+
+/** 1.41: unidades que ya salieron del inventario por este pedido (ligadas por pedido_id o, las antiguas, por su código en la nota). */
+function salidasDePedido_(ctx, ped) {
+  var marca = '(' + ped.codigo + ',';
+  return activeRows_(ctx, 'MOV_INVENTARIO').filter(function (m) {
+    return m.tipo === 'Salida' && m.item_id === ped.item_id && (m.pedido_id === ped.id || (isEmpty_(m.pedido_id) && String(m.notas || '').indexOf(marca) >= 0));
+  }).reduce(function (s, m) { return s + (Number(m.cantidad) || 0); }, 0);
 }
 
 /** 1.36: stock actual de un artículo (conteo inicial confirmado + movimientos). */
@@ -2627,7 +2644,9 @@ function limpiezaLote_(ctx, p) {
     if (r.ultima_op === p.op_id) { hechos.push(r.codigo); return; } // reintento de la misma solicitud
     if (Number(it.version) !== Number(r.version)) { salta(r.codigo, 'cambió mientras lo revisabas'); return; }
     if (tabla === 'PEDIDOS') {
-      if (accion !== 'hecho' && accion !== 'descartar') { salta(r.codigo, 'no admite ' + accion); return; }
+      // 1.41 (C3): "Hecho" no decide si un pedido quedó en inventario o se instaló: eso se elige en Cierre.
+      if (accion === 'hecho') { salta(r.codigo, 'elígelo en Cierre: Recibido (queda en inventario) o Recibido e instalado'); return; }
+      if (accion !== 'descartar') { salta(r.codigo, 'no admite ' + accion); return; }
       pedidos.push({ id: r.id, version: r.version }); return;
     }
     if (tabla === 'PENDIENTES') {
