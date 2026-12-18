@@ -276,7 +276,9 @@ var CONTRACT = {
         { k: 'portal_cuenta_vence', t: 'date', d: 'Portal: hasta qué día se ve el estado de cuenta.' },
         { k: 'portal_cobro', t: 'text', d: 'Portal: medios de cobro (códigos CC-… separados por coma) que se muestran con el estado de cuenta.' },
         { k: 'portal_codigo', t: 'text', calc: true, d: 'Código del enlace del portal. Lo genera el sistema; se borra al revocar. No compartir fuera del enlace.' },
-        { k: 'portal_publicado_en', t: 'datetime', calc: true, d: 'Última publicación del portal.' }
+        { k: 'portal_publicado_en', t: 'datetime', calc: true, d: 'Última publicación del portal.' },
+        { k: 'historial_autoriza', t: 'text', d: '1.44: autorización general del historial (todos sus vehículos y equipos, también los que se agreguen). Quién y cómo (ej. "Claudio Núñez · portal con Google · términos TH-2026-12-v1"). La llena la app al aprobar lo que el titular aceptó en el portal; se borra si la retira.' },
+        { k: 'historial_autoriza_fecha', t: 'date', d: '1.44: fecha de la autorización general del historial.' }
       ]
     },
     CONTACTOS: {
@@ -2808,6 +2810,7 @@ function vistaClientes_(ctx, p) {
     var top = vs[0] || null;
     return {
       cliente_id: c.id, codigo: c.codigo, nombre: c.nombre, tipo: c.tipo, estado: c.estado,
+      historial_autoriza: c.historial_autoriza || '', historial_autoriza_fecha: c.historial_autoriza_fecha || '', // 1.44
       portal_url: isEmpty_(c.portal_codigo) || isEmpty_(ctx.config && ctx.config.publico_url_base) ? '' : enlaceUrl_(ctx, 'portal', c.portal_codigo), // 1.36.5
       ultima_fecha: top ? top.ultima_fecha : '', en_curso: vs.reduce(function (s, v) { return s + v.en_curso; }, 0),
       pendientes_vigentes: vs.reduce(function (s, v) { return s + v.pendientes_vigentes; }, 0),
@@ -2861,6 +2864,7 @@ function vistaFicha_(ctx, p) {
   if (isAdmin_(ctx)) {
     var cli = getRow_(ctx, 'CLIENTES', e.cliente_id);
     data.cliente = cli ? { id: cli.id, codigo: cli.codigo, nombre: cli.nombre } : null;
+    data.historial_aut = historialAutorizado_(ctx, e); // 1.44: del equipo o general del cliente
     data.contactos = activeRows_(ctx, 'CONTACTOS').filter(function (k) { return k.cliente_id === e.cliente_id; }).map(function (k) {
       return { id: k.id, nombre: k.nombre, telefono: k.telefono, correo: k.correo, rol_solicitante: k.rol_solicitante === true, rol_propietario: k.rol_propietario === true, rol_pagador: k.rol_pagador === true };
     });
@@ -3226,6 +3230,16 @@ function historialContenido_(ctx, e) {
     vence: e.historial_vence || ''
   };
 }
+/**
+ * 1.44: ¿se puede publicar el historial (y el resumen de mantención) de este equipo? Sí si el dueño lo autorizó para este
+ * equipo (EQUIPOS.historial_*) o si el cliente dio la autorización general (CLIENTES.historial_autoriza*, desde el portal).
+ */
+function historialAutorizado_(ctx, e) {
+  if (e.historial_publicable === true && !isEmpty_(e.historial_autoriza) && !isEmpty_(e.historial_autoriza_fecha)) return { ok: true, por: 'equipo', texto: e.historial_autoriza, fecha: e.historial_autoriza_fecha };
+  var c = e.cliente_id ? getRow_(ctx, 'CLIENTES', e.cliente_id) : null;
+  if (c && !isEmpty_(c.historial_autoriza) && !isEmpty_(c.historial_autoriza_fecha)) return { ok: true, por: 'cliente', texto: c.historial_autoriza, fecha: c.historial_autoriza_fecha };
+  return { ok: false, por: '', texto: '', fecha: '' };
+}
 /** 1.19: el detalle del historial vence (enlace y contenido). */
 function historialVencido_(ctx, e) { return !isEmpty_(e.historial_codigo) && !isEmpty_(e.historial_vence) && String(e.historial_vence) < today_(ctx); }
 
@@ -3237,9 +3251,9 @@ function historialEquipo_(ctx, p) {
 /** Vista previa: exactamente lo que verá el cliente, y el estado del enlace. No escribe nada. */
 function historialVistaPrevia_(ctx, p) {
   var e = historialEquipo_(ctx, p);
-  var c = historialContenido_(ctx, e);
+  var c = historialContenido_(ctx, e), au = historialAutorizado_(ctx, e);
   return { data: {
-    autorizado: e.historial_publicable === true, autoriza: e.historial_autoriza || '', autoriza_fecha: e.historial_autoriza_fecha || '',
+    autorizado: au.ok, autoriza: au.texto || '', autoriza_fecha: au.fecha || '', autoriza_por: au.por,
     contenido: c, enlace_activo: !isEmpty_(e.historial_codigo) && !historialVencido_(ctx, e), url: historialVencido_(ctx, e) ? '' : historialUrl_(ctx, e.historial_codigo), publicado_en: e.historial_publicado_en || '',
     vence: e.historial_vence || '', vencido: historialVencido_(ctx, e), dias_defecto: cfgEntero_(ctx, 'historial_vence_dias', 30, 1, 365),
     avisos: datosSensibles_(ctx, e.cliente_id, c.trabajos.map(function (t) { return t.resumen; }))
@@ -3249,8 +3263,8 @@ function historialVistaPrevia_(ctx, p) {
 /** Publica (o actualiza) el historial y devuelve el enlace. Repetirlo con el mismo contenido no crea otra revisión. */
 function historialPublicar_(ctx, p) {
   var e = historialEquipo_(ctx, p);
-  if (e.historial_publicable !== true || isEmpty_(e.historial_autoriza) || isEmpty_(e.historial_autoriza_fecha)) {
-    fail_('SIN_AUTORIZACION', 'Falta registrar la autorización del dueño (quién, cómo y cuándo) antes de publicar el historial.');
+  if (!historialAutorizado_(ctx, e).ok) {
+    fail_('SIN_AUTORIZACION', 'Falta la autorización del dueño: regístrala en este vehículo (quién, cómo y cuándo) o que el titular active el historial desde su portal.');
   }
   if (isEmpty_(ctx.config && ctx.config.publico_url_base)) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
   var pub = historialPublico_(ctx);
@@ -3472,13 +3486,13 @@ function mantencionVistaPrevia_(ctx, p) {
   var e = historialEquipo_(ctx, p), c = mantencionContenido_(ctx, e);
   var sinKm = activeRows_(ctx, 'TRABAJOS').filter(function (t) { return t.equipo_id === e.id && t.estado_comercial !== 'Anulado' && t.estado_ejecucion === 'Ejecutado' && esMantencion_(t.tipo_trabajo) && isEmpty_(t.km) && isEmpty_(t.horas_equipo); }).map(function (t) { return t.codigo; });
   return { data: {
-    contenido: c, autorizado: e.historial_publicable === true, enlace_activo: !isEmpty_(e.mantencion_codigo),
+    contenido: c, autorizado: historialAutorizado_(ctx, e).ok, enlace_activo: !isEmpty_(e.mantencion_codigo),
     url: enlaceUrl_(ctx, 'mantencion', e.mantencion_codigo), publicado_en: e.mantencion_publicado_en || '', sin_km: sinKm
   }, warnings: [] };
 }
 function mantencionPublicar_(ctx, p) {
   var e = historialEquipo_(ctx, p);
-  if (e.historial_publicable !== true || isEmpty_(e.historial_autoriza) || isEmpty_(e.historial_autoriza_fecha)) fail_('SIN_AUTORIZACION', 'Falta registrar la autorización del dueño (quién, cómo y cuándo) antes de publicar el resumen de mantención.');
+  if (!historialAutorizado_(ctx, e).ok) fail_('SIN_AUTORIZACION', 'Falta la autorización del dueño: regístrala en este vehículo o que el titular active el historial desde su portal.');
   if (isEmpty_(ctx.config && ctx.config.publico_url_base)) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
   var pub = historialPublico_(ctx), c = mantencionContenido_(ctx, e);
   if (!c.items.length && !c.proximas.length) fail_('SIN_CONTENIDO', 'No hay datos de mantención: marca el ítem (aceite, filtros…) en el detalle de los trabajos ejecutados o agrega una próxima mantención.');
@@ -3508,7 +3522,7 @@ function mantencionRefrescar_(ctx, equipoId) {
   if (!e || isEmpty_(e.mantencion_codigo) || !ctx.publico) return [];
   try {
     var pub = ctx.publico, ahora = now_(ctx);
-    if (e.historial_publicable !== true) {
+    if (!historialAutorizado_(ctx, e).ok) {
       pub.enlacesActivos(e.id, MANTENCION_TIPO).forEach(function (x) { pub.enlaceRevocar(x.huella, ahora); });
       if (pub.publicacionUltima(e.id, MANTENCION_TIPO)) pub.publicacionesRetirar(e.id, MANTENCION_TIPO);
       sysUpdate_(ctx, 'EQUIPOS', e.id, { mantencion_codigo: '' }, 'Resumen de mantención retirado: sin autorización del dueño');
@@ -4108,8 +4122,10 @@ function portalContenido_(ctx, c) {
   return {
     formato: PORTAL_FORMATO, cliente: { nombre: String(c.nombre_publico || '').trim() },
     equipos: eqs.map(function (e) { return { id: e.id, nombre: sinPatente_(e.nombre_corto || '', e.patente, true), patente: patenteMascara_(e.patente), tipo: e.tipo_vehiculo || '', marca: e.marca || '', modelo: e.modelo || '', anio: isEmpty_(e.anio) ? null : Number(e.anio) }; }),
-    historial_ids: eqs.filter(function (e) { return e.historial_publicable === true && !isEmpty_(e.historial_codigo); }).map(function (e) { return e.id; }),
-    mantencion_ids: eqs.filter(function (e) { return e.historial_publicable === true && !isEmpty_(e.mantencion_codigo); }).map(function (e) { return e.id; }),
+    historial_ids: eqs.filter(function (e) { return historialAutorizado_(ctx, e).ok && !isEmpty_(e.historial_codigo); }).map(function (e) { return e.id; }),
+    mantencion_ids: eqs.filter(function (e) { return historialAutorizado_(ctx, e).ok && !isEmpty_(e.mantencion_codigo); }).map(function (e) { return e.id; }),
+    // 1.44: autorización general del historial (el portal muestra "activo" y deja desactivarlo).
+    historial_cliente: { autorizado: !isEmpty_(c.historial_autoriza) && !isEmpty_(c.historial_autoriza_fecha), fecha: c.historial_autoriza_fecha || '' },
     presupuesto_ids: pss.map(function (x) { return x.id; }),
     solicitar: c.portal_solicitudes === true,
     cuenta: cuentaOk ? cuentaContenido_(ctx, c, c.portal_cuenta_vence) : null,
@@ -4260,12 +4276,14 @@ function pedidosAccesoVista_(ctx, pub, soloNuevos) {
   pub.accesos().forEach(function (a) { if (a.estado === 'Activo' || a.estado === 'Invitado') conAcceso[a.recurso_id] = (conAcceso[a.recurso_id] || 0) + 1; });
   return pub.pedidosAcceso().filter(function (x) { return !soloNuevos || x.estado === 'Nueva'; }).map(function (x) {
     var c = cls[x.recurso_id], nombreC = c ? c.nombre : '', sug, rol = 'Autorizado';
-    if (x.tipo === 'Agregar persona') sug = 'lo pide ' + (x.nombre || 'el titular') + ', titular de la cuenta. Aprobar si conoces a ' + (x.para_nombre || 'esa persona') + ' y corresponde que vea la cuenta de ' + (nombreC || 'este cliente') + '.';
+    if (x.tipo === HIST_AUTORIZA) sug = (x.nombre || 'El titular') + ' activó desde el portal el historial de sus vehículos y equipos (aceptó los términos ' + (x.mensaje || '') + '). Al aprobar queda autorizado para todos, también los que se agreguen. Después revisa cada vehículo con 👁 Vista previa y editar, y publica.';
+    else if (x.tipo === HIST_RETIRO) sug = (x.nombre || 'El titular') + ' desactivó el historial desde el portal: ya no se ve allí. Toca "Aplicar retiro" para revocar los enlaces de historial y mantención de todos sus vehículos y quitar la autorización.';
+    else if (x.tipo === 'Agregar persona') sug = 'lo pide ' + (x.nombre || 'el titular') + ', titular de la cuenta. Aprobar si conoces a ' + (x.para_nombre || 'esa persona') + ' y corresponde que vea la cuenta de ' + (nombreC || 'este cliente') + '.';
     else if (x.tipo === 'Reactivación') sug = 'tenía acceso y quedó inactivo por 2 años sin movimiento. Aprobar si sigue siendo cliente.';
     else if (!conAcceso[x.recurso_id]) { rol = 'Titular'; sug = 'entró con un enlace de ' + (nombreC || 'este cliente') + ', que aún no tiene a nadie con acceso. Si es la persona a la que le mandaste el enlace, apruébala como Titular.'; }
     else sug = 'entró con un enlace de ' + (nombreC || 'este cliente') + ' que no era una invitación. Aprobar solo si es alguien de ese cliente; si no lo conoces, rechaza.';
     return { id: x.id, tipo: x.tipo, cliente_id: x.recurso_id, cliente: nombreC, cliente_codigo: c ? c.codigo : '', nombre: x.nombre, para_nombre: x.para_nombre,
-      mensaje: String(x.mensaje || '').slice(0, 300), recibido_en: x.recibido_en, estado: x.estado, estado_en: x.estado_en, motivo: x.motivo, sugerencia: sug, rol_sugerido: rol };
+      mensaje: x.tipo === HIST_AUTORIZA || x.tipo === HIST_RETIRO ? '' : String(x.mensaje || '').slice(0, 300), terminos: x.tipo === HIST_AUTORIZA ? String(x.mensaje || '') : '', recibido_en: x.recibido_en, estado: x.estado, estado_en: x.estado_en, motivo: x.motivo, sugerencia: sug, rol_sugerido: rol };
   }).sort(function (a, b) { return a.recibido_en < b.recibido_en ? 1 : -1; });
 }
 function portalAccesos_(ctx, p) {
@@ -4333,6 +4351,8 @@ function accesoPedidoResolver_(ctx, p) {
   if (!x) fail_('NO_EXISTE', 'No se encontró el pedido.');
   if (x.estado !== 'Nueva') fail_('VALOR_INVALIDO', 'Este pedido ya fue revisado (' + x.estado + ').');
   if (['aprobar', 'rechazar'].indexOf(p.decision) < 0) fail_('VALOR_INVALIDO', 'Decisión: aprobar o rechazar.');
+  if (x.tipo === HIST_RETIRO) return historialRetiroAplicar_(ctx, pub, x, p);
+  if (x.tipo === HIST_AUTORIZA && p.decision === 'aprobar') return historialAutorizaAprobar_(ctx, pub, x, p);
   if (p.decision === 'rechazar') {
     pub.pedidoAccesoGuardar(x.id, { estado: 'Rechazado', estado_en: ahora, estado_por: ctx.user.correo, motivo: String(p.motivo || 'Rechazado').slice(0, 200), nombre: '', mensaje: '', para_nombre: '', para_huella: '', huella_correo: '' });
     return { data: { id: x.id, estado: 'Rechazado' }, warnings: [] };
@@ -4358,6 +4378,56 @@ function accesoPedidoResolver_(ctx, p) {
   }
   pub.pedidoAccesoGuardar(x.id, { estado: 'Aprobado', estado_en: ahora, estado_por: ctx.user.correo, acceso_id: accesoId });
   return { data: { id: x.id, estado: 'Aprobado', acceso_id: accesoId }, warnings: [] };
+}
+
+/**
+ * 1.44: el titular activa o desactiva desde el portal el historial de TODOS sus vehículos y equipos (una sola autorización
+ * por cliente, vale también para los que se agreguen). Llega como pedido (PEDIDOS_ACCESO) con tipo "Autorizo historial"
+ * (mensaje = versión de los términos que aceptó) o "Retiro historial". El script público deja de mostrar historiales y
+ * mantención al tiro cuando hay un retiro sin revisar; aquí se aplica (enlaces revocados y autorización borrada).
+ */
+var HIST_AUTORIZA = 'Autorizo historial', HIST_RETIRO = 'Retiro historial';
+function historialAutorizaAprobar_(ctx, pub, x, p) {
+  var ahora = now_(ctx), c = getRow_(ctx, 'CLIENTES', x.recurso_id);
+  if (!c) fail_('NO_EXISTE', 'El cliente de este pedido ya no existe.');
+  var peds = pub.pedidosAcceso().filter(function (r) { return r.recurso_id === x.recurso_id; });
+  if (peds.some(function (r) { return r.tipo === HIST_RETIRO && r.estado === 'Nueva' && String(r.recibido_en) > String(x.recibido_en); })) fail_('RETIRO_POSTERIOR', 'Después de activarlo, el cliente desactivó el historial: aplica primero ese retiro.');
+  var a = x.acceso_id ? pub.accesos().filter(function (r) { return r.id === x.acceso_id; })[0] : null;
+  if (!a || a.rol !== 'Titular' || ['Activo', 'Invitado'].indexOf(a.estado) < 0) fail_('NO_TITULAR', 'Quien lo activó ya no es titular de este portal: recházalo.');
+  var version = String(x.mensaje || '').trim();
+  var texto = (String(x.nombre || a.nombre || 'Titular').trim() || 'Titular') + ' · portal con Google · términos ' + (version || 'sin versión') + ' · ' + String(x.recibido_en).slice(0, 16).replace('T', ' ');
+  updateRow_(ctx, 'CLIENTES', c.id, null, { historial_autoriza: texto.slice(0, 200), historial_autoriza_fecha: localDate_(x.recibido_en) }, { system: true, allowCalc: true, skipVersion: true, noRect: true, opId: p.op_id, motivo: 'Historial autorizado por el titular desde el portal', fuente: 'Portal · Historial' });
+  // Un retiro anterior que aún no se aplicaba queda sin efecto: el cliente volvió a activarlo.
+  peds.filter(function (r) { return r.tipo === HIST_RETIRO && r.estado === 'Nueva' && String(r.recibido_en) < String(x.recibido_en); }).forEach(function (r) {
+    pub.pedidoAccesoGuardar(r.id, { estado: 'Aprobado', estado_en: ahora, estado_por: ctx.user.correo, motivo: 'Sin efecto: el cliente volvió a activar el historial' });
+  });
+  pub.pedidoAccesoGuardar(x.id, { estado: 'Aprobado', estado_en: ahora, estado_por: ctx.user.correo });
+  var n = activeRows_(ctx, 'EQUIPOS').filter(function (e) { return e.cliente_id === c.id; }).length;
+  return { data: { id: x.id, estado: 'Aprobado', cliente_id: c.id, equipos: n }, warnings: portalRefrescar_(ctx, c.id) };
+}
+/** Retira el historial de todo el cliente: enlaces A1/A5 revocados, publicaciones retiradas y autorizaciones borradas. */
+function historialRetiroCliente_(ctx, pub, clienteId, motivo, opId) {
+  var ahora = now_(ctx), n = 0, eqs = 0;
+  activeRows_(ctx, 'EQUIPOS').filter(function (e) { return e.cliente_id === clienteId; }).forEach(function (e) {
+    [HISTORIAL_TIPO, MANTENCION_TIPO].forEach(function (tipo) {
+      pub.enlacesActivos(e.id, tipo).forEach(function (l) { pub.enlaceRevocar(l.huella, ahora); n++; });
+      var u = pub.publicacionUltima(e.id, tipo); if (u && u.retirada !== true) pub.publicacionesRetirar(e.id, tipo);
+    });
+    if (e.historial_publicable === true || !isEmpty_(e.historial_codigo) || !isEmpty_(e.mantencion_codigo) || !isEmpty_(e.historial_autoriza)) {
+      updateRow_(ctx, 'EQUIPOS', e.id, null, { historial_publicable: false, historial_autoriza: '', historial_autoriza_fecha: '', historial_codigo: '', historial_vence: '', mantencion_codigo: '' }, { system: true, allowCalc: true, skipVersion: true, noRect: true, opId: opId, motivo: motivo, fuente: 'Portal · Historial' });
+      eqs++;
+    }
+  });
+  var c = getRow_(ctx, 'CLIENTES', clienteId);
+  if (c && (!isEmpty_(c.historial_autoriza) || !isEmpty_(c.historial_autoriza_fecha))) updateRow_(ctx, 'CLIENTES', c.id, null, { historial_autoriza: '', historial_autoriza_fecha: '' }, { system: true, allowCalc: true, skipVersion: true, noRect: true, opId: opId, motivo: motivo, fuente: 'Portal · Historial' });
+  return { enlaces: n, equipos: eqs };
+}
+function historialRetiroAplicar_(ctx, pub, x, p) {
+  if (p.decision !== 'aprobar') fail_('VALOR_INVALIDO', 'Un retiro del cliente no se rechaza: aplícalo (el portal ya dejó de mostrar el historial).');
+  var c = getRow_(ctx, 'CLIENTES', x.recurso_id), ahora = now_(ctx);
+  var r = c ? historialRetiroCliente_(ctx, pub, c.id, 'Historial retirado por el titular desde el portal', p.op_id) : { enlaces: 0, equipos: 0 };
+  pub.pedidoAccesoGuardar(x.id, { estado: 'Aprobado', estado_en: ahora, estado_por: ctx.user.correo, motivo: 'Retiro aplicado (' + r.enlaces + ' enlace' + (r.enlaces === 1 ? '' : 's') + ' revocado' + (r.enlaces === 1 ? '' : 's') + ')' });
+  return { data: { id: x.id, estado: 'Aprobado', retiro: true, enlaces: r.enlaces, equipos: r.equipos }, warnings: c ? portalRefrescar_(ctx, c.id) : [] };
 }
 
 /* ── Ajustes elegibles (avisos, plazos y vigencias) ── */
@@ -4923,8 +4993,8 @@ var PAQUETE_MAX_CAPTURAS = 50;
 var PAQUETE_MAX_IMAGENES = 20;
 var PAQUETE_IMAGEN_CLAVES = ['archivo_id', 'descripcion', 'tipo', 'trabajo', 'cliente', 'patente'];
 /** Columnas que una IA nunca carga, aunque la tabla se pueda cargar: la autorización del dueño para publicar su historial la registra una persona en la app. */
-function paqueteMotivoProhibida_(tabla) { return tabla === 'EQUIPOS' ? 'la autorización del historial se registra en la app' : tabla === 'CLIENTES' ? 'el portal del cliente se publica en la app' : 'el estado del presupuesto cambia con Publicar o Confirmar en la app'; }
-function paqueteColumnaProhibida_(tabla, k) { return (tabla === 'EQUIPOS' && /^historial_/.test(String(k))) || (tabla === 'CLIENTES' && /^portal_/.test(String(k))) || (tabla === 'PRESUPUESTOS' && k === 'estado'); }
+function paqueteMotivoProhibida_(tabla) { return tabla === 'EQUIPOS' ? 'la autorización del historial se registra en la app' : tabla === 'CLIENTES' ? 'el portal y la autorización del historial del cliente se manejan en la app' : 'el estado del presupuesto cambia con Publicar o Confirmar en la app'; }
+function paqueteColumnaProhibida_(tabla, k) { return (tabla === 'EQUIPOS' && /^historial_/.test(String(k))) || (tabla === 'CLIENTES' && /^(portal_|historial_)/.test(String(k))) || (tabla === 'PRESUPUESTOS' && k === 'estado'); }
 
 /** Revisa la forma del paquete antes de tocar datos. */
 function paqueteForma_(pq) {
@@ -6775,6 +6845,18 @@ function novedadesHtml(){
 var ACC = { pedidos: {} };
 function accesoPedidoHtml(x, franja){
   ACC.pedidos[x.id] = x;
+  var hist = x.tipo === 'Autorizo historial' || x.tipo === 'Retiro historial'; // 1.44
+  if (hist) {
+    var tit = esc(x.nombre || 'El titular') + (x.tipo === 'Autorizo historial' ? ' activó el historial de sus vehículos' : ' desactivó el historial de sus vehículos');
+    return '<div class="block" style="margin:0 0 10px;border-left:5px solid var(--ambar,#e8a317);background:rgba(232,163,23,.08)">' +
+      '<div class="t" style="font-weight:700">📜 ' + tit + ' · ' + esc(x.cliente || 'cliente') + (x.cliente_codigo ? ' <span style="font-weight:400;color:var(--acero)">' + esc(x.cliente_codigo) + '</span>' : '') + '</div>' +
+      '<div class="s">Desde el portal · ' + esc(fechaHora(x.recibido_en)) + (x.terminos ? ' · términos ' + esc(x.terminos) : '') + '</div>' +
+      '<div class="s" style="margin-top:4px">' + esc(x.sugerencia) + '</div>' +
+      (x.estado === 'Nueva' ? '<div class="inline" style="flex-wrap:wrap;margin-top:8px">' + (x.tipo === 'Autorizo historial'
+        ? '<button class="btn go" type="button" data-act="acc-aprobar" data-id="' + esc(x.id) + '">Aprobar</button><button class="btn ghost" type="button" data-act="acc-rechazar" data-id="' + esc(x.id) + '">Rechazar</button>'
+        : '<button class="btn go" type="button" data-act="acc-aprobar" data-id="' + esc(x.id) + '">Aplicar retiro</button>') + '</div>'
+        : '<div class="chips"><span class="chip' + (x.estado === 'Aprobado' ? ' live' : '') + '">' + esc(x.estado) + '</span>' + (x.motivo ? '<span class="chip">' + esc(x.motivo) + '</span>' : '') + '</div>') + '</div>';
+  }
   var titulo = x.tipo === 'Agregar persona' ? esc(x.nombre || 'El titular') + ' pide acceso para ' + esc(x.para_nombre) : x.tipo === 'Reactivación' ? esc(x.nombre || 'Alguien') + ' pide reactivar su acceso' : esc(x.nombre || 'Alguien') + ' pide acceso';
   return '<div class="block" style="margin:0 0 10px;border-left:5px solid var(--ambar,#e8a317);background:rgba(232,163,23,.08)">' +
     '<div class="t" style="font-weight:700">🔐 ' + titulo + ' · ' + esc(x.cliente || 'cliente') + (x.cliente_codigo ? ' <span style="font-weight:400;color:var(--acero)">' + esc(x.cliente_codigo) + '</span>' : '') + '</div>' +
@@ -6786,6 +6868,12 @@ function accesoPedidoHtml(x, franja){
 }
 function abrirAprobarAcceso(id){
   var x = ACC.pedidos[id]; if (!x) return;
+  if (x.tipo === 'Autorizo historial') return abrirHoja('Aprobar historial del cliente', '<p style="margin:0 0 8px">' + esc(x.sugerencia) + '</p>' +
+    '<p class="s" style="color:var(--acero);margin:0 0 10px">Queda anotado en el cliente: quién, cuándo y la versión de los términos. Aprobar no publica nada: cada vehículo se publica desde su ficha (Historial para el cliente).</p>' +
+    '<button class="btn big go" type="button" data-act="acc-aprobar-ok" data-id="' + esc(id) + '">Aprobar</button>');
+  if (x.tipo === 'Retiro historial') return abrirHoja('Aplicar retiro del historial', '<p style="margin:0 0 8px">' + esc(x.sugerencia) + '</p>' +
+    '<p class="s" style="color:var(--acero);margin:0 0 10px">Se revocan los enlaces del historial y del resumen de mantención de todos sus vehículos, y se borra la autorización (general y por vehículo). Los trabajos no se tocan.</p>' +
+    '<button class="btn big danger" type="button" data-act="acc-aprobar-ok" data-id="' + esc(id) + '">Aplicar retiro</button>');
   var nombre = x.tipo === 'Agregar persona' ? x.para_nombre : x.nombre;
   abrirHoja('Aprobar acceso', '<p style="margin:0 0 8px">' + esc(x.sugerencia) + '</p>' +
     (x.tipo === 'Reactivación' ? '' : '<label class="f"><span>Nombre</span><input class="i" id="aaNombre" maxlength="80" value="' + esc(nombre || '') + '"></label>' +
@@ -6795,8 +6883,13 @@ function abrirAprobarAcceso(id){
 }
 function resolverAcceso(id, decision, extra, el){
   if (el) el.disabled = true;
-  return call('acceso_pedido_resolver', Object.assign({ id: id, decision: decision, op_id: opId() }, extra || {})).then(function(){
-    cerrarHoja(); toast(decision === 'aprobar' ? 'Acceso aprobado. La persona ya puede entrar con su cuenta de Google.' : 'Pedido rechazado y sus datos borrados.');
+  var x = ACC.pedidos[id] || {};
+  return call('acceso_pedido_resolver', Object.assign({ id: id, decision: decision, op_id: opId() }, extra || {})).then(function(r){
+    var d = (r && r.data) || {};
+    cerrarHoja(); toast(decision !== 'aprobar' ? (x.tipo === 'Autorizo historial' ? 'Activación del historial rechazada.' : 'Pedido rechazado y sus datos borrados.')
+      : d.retiro ? 'Retiro aplicado: ' + d.enlaces + ' enlace' + (d.enlaces === 1 ? '' : 's') + ' revocado' + (d.enlaces === 1 ? '' : 's') + '.'
+      : x.tipo === 'Autorizo historial' ? 'Historial autorizado para ' + (d.equipos || 0) + ' vehículo' + (d.equipos === 1 ? '' : 's') + '. Revisa cada uno con 👁 Vista previa y publica.'
+      : 'Acceso aprobado. La persona ya puede entrar con su cuenta de Google.');
     porHacer(true); if (S.tab === 'web') renderWeb();
   }).catch(function(){ if (el) el.disabled = false; });
 }
@@ -7301,7 +7394,8 @@ function pintarClientes(){
 }
 function abrirCliente(id){
   var c = (S.clientes || []).filter(function(x){ return x.cliente_id === id; })[0]; if (!c) return;
-  var h = '<div class="block"><dl class="kv"><dt>Código</dt><dd>' + esc(c.codigo) + '</dd><dt>Tipo</dt><dd>' + esc(c.tipo || '') + '</dd><dt>Estado</dt><dd>' + esc(c.estado || '') + '</dd><dt>Actividad</dt><dd>' + esc(ultimaTxt(c)) + '</dd></dl></div>';
+  var h = '<div class="block"><dl class="kv"><dt>Código</dt><dd>' + esc(c.codigo) + '</dd><dt>Tipo</dt><dd>' + esc(c.tipo || '') + '</dd><dt>Estado</dt><dd>' + esc(c.estado || '') + '</dd><dt>Actividad</dt><dd>' + esc(ultimaTxt(c)) + '</dd>' +
+    '<dt>Historial</dt><dd>' + (c.historial_autoriza ? 'Autorizado para todos sus vehículos · ' + esc(c.historial_autoriza) : 'Sin autorización general (el titular puede activarlo en su portal)') + '</dd></dl></div>';
   if (c.contactos.length) h += '<div class="block"><h3>Contactos</h3><ul style="margin:0;padding-left:18px">' + c.contactos.map(function(k){
     return '<li>' + esc(k.nombre) + (k.tipo ? ' · ' + esc(k.tipo) : '') + (k.telefono ? '<br><span style="user-select:all">' + esc(k.telefono) + '</span>' : '') + (k.correo ? '<br><span style="user-select:all">' + esc(k.correo) + '</span>' : '') + '</li>';
   }).join('') + '</ul></div>';
@@ -7564,11 +7658,12 @@ function bloqueHistorial(f){
   var hoyTxt = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   var venc = !!(e.historial_codigo && e.historial_vence && e.historial_vence < hoyTxt), vig = !!(e.historial_codigo && e.historial_vence && !venc);
   var h = '<div class="block"><h3>Historial para el cliente</h3>';
-  if (e.historial_publicable !== true) {
+  var au = f.historial_aut || { ok: e.historial_publicable === true, por: 'equipo', texto: e.historial_autoriza, fecha: e.historial_autoriza_fecha }; // 1.44
+  if (!au.ok) {
     h += '<p style="margin:0 0 10px;color:var(--acero)">Se comparte por enlace (WhatsApp), sin nombre, teléfono ni montos. Primero hay que registrar que el dueño lo autorizó.</p>' +
       '<div class="inline" style="flex-wrap:wrap"><button class="btn ghost" type="button" data-act="hi-previa">👁 Vista previa y editar</button><button class="btn" type="button" data-act="hi-autorizar">Registrar autorización del dueño</button></div>';
   } else {
-    h += '<p style="margin:0 0 6px">Autorizó: <b>' + esc(e.historial_autoriza) + '</b>' + (e.historial_autoriza_fecha ? ' · ' + esc(fmtFecha(e.historial_autoriza_fecha)) : '') + '</p>' +
+    h += '<p style="margin:0 0 6px">' + (au.por === 'cliente' ? 'Autorización general del cliente: ' : 'Autorizó: ') + '<b>' + esc(au.texto) + '</b>' + (au.fecha ? ' · ' + esc(fmtFecha(au.fecha)) : '') + '</p>' +
       '<p class="s" style="margin:0 0 10px;color:var(--acero)">' + n + ' trabajo' + (n === 1 ? '' : 's') + ' marcado' + (n === 1 ? '' : 's') + ' para el historial' + (vig ? ' · enlace activo hasta el ' + esc(fmtFecha(e.historial_vence)) : venc ? ' · <span class="chip">enlace vencido el ' + esc(fmtFecha(e.historial_vence)) + '</span>' : ' · sin enlace todavía') + (e.historial_publicado_en ? ' · publicado ' + esc(fmtFecha(e.historial_publicado_en)) : '') + '</p>' +
       (n ? '' : '<p class="s" style="margin:0 0 10px">Para incluir un trabajo: ábrelo en "Mensaje al cliente", revisa el resumen y marca "Incluir en el historial".</p>') +
       '<div class="inline" style="flex-wrap:wrap"><button class="btn ghost" type="button" data-act="hi-previa">👁 Vista previa y editar</button>' +
@@ -7581,7 +7676,7 @@ function bloqueHistorial(f){
 /* ── 1.20: resumen permanente de mantención (enlace que no vence; también en el portal) ── */
 function bloqueMantencion(f){
   var e = f.equipo, h = '<div class="block"><h3>Resumen de mantención para el cliente</h3>';
-  if (e.historial_publicable !== true) return h + '<p class="s" style="margin:0;color:var(--acero)">Usa la misma autorización del dueño que el historial (arriba).</p></div>';
+  if (!(f.historial_aut ? f.historial_aut.ok : e.historial_publicable === true)) return h + '<p class="s" style="margin:0;color:var(--acero)">Usa la misma autorización del dueño que el historial (arriba).</p></div>';
   h += '<p class="s" style="margin:0 0 10px;color:var(--acero)">Última fecha y km de aceite, filtros y fluidos, y la próxima mantención. Se actualiza solo y el enlace no vence. ' + (e.mantencion_codigo ? 'Enlace activo' + (e.mantencion_publicado_en ? ' · actualizado ' + esc(fmtFecha(e.mantencion_publicado_en)) : '') + '.' : 'Sin enlace todavía.') + '</p>' +
     '<div class="inline" style="flex-wrap:wrap"><button class="btn ghost" type="button" data-act="mt-previa">Vista previa</button>' +
     '<button class="btn go" type="button" data-act="mt-publicar">' + (e.mantencion_codigo ? 'Enviar enlace' : 'Publicar y enviar') + '</button>' +
@@ -7666,7 +7761,7 @@ function vistaPreviaHistorial(){
   call('historial_vista_previa', { equipo_id: f.equipo.id }).then(function(r){
     var d = r.data;
     var ej = f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion === 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; });
-    var h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">Así lo verá el cliente: sin nombre, teléfono ni montos, y la patente en parte. Nada se publica desde aquí.' + (f.equipo.historial_publicable === true ? '' : ' <b>Falta la autorización del dueño para publicar.</b>') + '</p>';
+    var h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">Así lo verá el cliente: sin nombre, teléfono ni montos, y la patente en parte. Nada se publica desde aquí.' + (d.autorizado ? '' : ' <b>Falta la autorización del dueño para publicar (en este vehículo o el titular desde su portal).</b>') + '</p>';
     if (d.avisos && d.avisos.length) h += '<div class="block" style="border-color:var(--amarillo,#c90)"><b>Revisa antes de publicar:</b><ul style="margin:6px 0 0;padding-left:18px">' + d.avisos.map(function(a){ return '<li>' + esc(a) + '</li>'; }).join('') + '</ul></div>';
     h += d.contenido.trabajos.length ? htmlHistorial(d.contenido) : '<div class="empty">Todavía no hay trabajos marcados para el historial.</div>';
     h += '<h3 style="margin:16px 0 6px">Editar qué va y el texto</h3>';
