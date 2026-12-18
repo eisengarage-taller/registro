@@ -2411,7 +2411,7 @@ function pedidosLote_(ctx, p) {
   if (['instalado', 'recibido', 'cancelar'].indexOf(accion) < 0) fail_('VALOR_INVALIDO', 'Acción desconocida: ' + accion);
   var items = Array.isArray(p.items) ? p.items : [];
   if (!items.length) fail_('REQUERIDO', 'Selecciona al menos un pedido.');
-  if (items.length > 100) fail_('VALOR_INVALIDO', 'Máximo 100 pedidos por vez.');
+  if (items.length > PEDIDOS_LOTE_MAX) fail_('VALOR_INVALIDO', 'Máximo ' + PEDIDOS_LOTE_MAX + ' pedidos por vez.');
   var hoy = today_(ctx), fecha = isEmpty_(p.fecha) ? hoy : String(p.fecha).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) fail_('VALOR_INVALIDO', 'Fecha inválida.');
   var evidencia = String(p.evidencia || '').trim() || 'Marcado en lote desde Cierre (' + ctx.user.correo + ')';
@@ -2549,7 +2549,7 @@ function webNovedadTexto_(r) {
 }
 
 /* ───── 1.38: limpieza rápida — todo lo atrasado en una sola lista ───── */
-var LIMPIEZA_MAX = 200;
+var LIMPIEZA_MAX = 200, PEDIDOS_LOTE_MAX = 100;
 function vistaLimpieza_(ctx, p) {
   requireAdmin_(ctx);
   var hoy = today_(ctx), ahora = now_(ctx), out = [];
@@ -2573,11 +2573,11 @@ function vistaLimpieza_(ctx, p) {
   activeRows_(ctx, 'CAPTURAS').forEach(function (x) {
     if (x.estado !== 'Nueva' || x.corte === true) return;
     out.push({ tabla: 'CAPTURAS', id: x.id, version: x.version, codigo: x.codigo, tipo: 'Captura', texto: x.tipo + ': ' + String(x.titulo || x.texto || x.archivo_nombre || x.url || '').slice(0, 160),
-      sub: cls[x.cliente_id] || '', fecha: dia(x.fecha || x.creado_en), acciones: ['hecho', 'descartar'] });
+      sub: cls[x.cliente_id] || '', fecha: dia(x.fecha || x.creado_en), acciones: isEmpty_(x.paquete_id) ? ['descartar'] : ['hecho', 'descartar'] }); // 1.43 (I3)
   });
   vistaCierre_(ctx, { dias: p.dias }).data.pedidos_atrasados.forEach(function (x) {
     out.push({ tabla: 'PEDIDOS', id: x.pedido_id, version: x.version, codigo: x.codigo, tipo: 'Pedido', texto: x.articulo + ' · ' + x.estado + (x.proveedor ? ' · ' + x.proveedor : ''),
-      sub: x.cliente || '', fecha: String(x.desde || '').slice(0, 10), acciones: ['hecho', 'descartar'] });
+      sub: x.cliente || '', fecha: String(x.desde || '').slice(0, 10), acciones: ['descartar'] }); // 1.43: recibido/instalado se elige en Cierre
   });
   activeRows_(ctx, 'TRABAJOS').forEach(function (x) {
     if (x.estado_ejecucion !== 'Ejecutado' || x.estado_comercial === 'Anulado' || ['Sin revisar', 'Observado'].indexOf(x.estado_revision) < 0) return;
@@ -2598,12 +2598,12 @@ function vistaLimpieza_(ctx, p) {
   }
   out.sort(function (a, b) { return a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : 0; });
   var adm = activeRows_(ctx, 'USUARIOS').filter(function (u) { return u.activo === true && u.rol !== 'Tecnico'; }).map(function (u) { return { id: u.id, nombre: u.nombre || u.correo }; });
-  return { data: { hoy: hoy, items: out, usuarios: adm, yo: ctx.user.id }, warnings: [] };
+  return { data: { hoy: hoy, items: out, usuarios: adm, yo: ctx.user.id, max: LIMPIEZA_MAX, max_pedidos: PEDIDOS_LOTE_MAX }, warnings: [] };
 }
 
 /**
  * 1.38: cierra en lote lo elegido en "Limpieza".
- *  hecho: pendiente Resuelto · recordatorio Hecho · captura Procesada · pedido recibido e instalado · trabajo Revisado · solicitud Contactado.
+ *  hecho: pendiente Resuelto · recordatorio Hecho · captura Procesada (solo con paquete, 1.43) · trabajo Revisado · solicitud Contactado (pedidos: en Cierre).
  *  descartar (motivo obligatorio): pendiente/recordatorio/captura Descartado(a) · pedido Cancelado · respuesta web Revisada (no cambia el registro) · solicitud Descartada.
  *  posponer (dias 1–365): pendiente (fecha objetivo) y recordatorio (cuándo avisar).
  *  asignar (responsable_id, vacío = nadie): pendiente y recordatorio.
@@ -2617,6 +2617,9 @@ function limpiezaLote_(ctx, p) {
   if (!items.length) fail_('REQUERIDO', 'Selecciona al menos una línea.');
   if (items.length > LIMPIEZA_MAX) fail_('VALOR_INVALIDO', 'Máximo ' + LIMPIEZA_MAX + ' líneas por vez.');
   if (accion === 'descartar' && !motivo) fail_('REQUERIDO', 'Indica por qué se descartan.');
+  // 1.43 (I3): el tope de pedidos se revisa antes de cambiar nada (antes fallaba al final, con lo demás ya hecho).
+  var nPed = items.filter(function (it) { return it && it.tabla === 'PEDIDOS'; }).length;
+  if (nPed > PEDIDOS_LOTE_MAX) fail_('VALOR_INVALIDO', 'Máximo ' + PEDIDOS_LOTE_MAX + ' pedidos por vez (marcaste ' + nPed + ').');
   if (accion === 'posponer' && !(Math.floor(dias) === dias && dias >= 1 && dias <= 365)) fail_('VALOR_INVALIDO', 'Posponer: entre 1 y 365 días.');
   var resp = '';
   if (accion === 'asignar' && !isEmpty_(p.responsable_id)) {
@@ -2681,7 +2684,8 @@ function limpiezaLote_(ctx, p) {
       } else aplicar(tabla, r, it.version, { responsable_id: resp });
     } else if (tabla === 'CAPTURAS') {
       if (r.estado !== 'Nueva') { salta(r.codigo, 'ya ' + String(r.estado).toLowerCase()); return; }
-      if (accion === 'hecho') aplicar(tabla, r, it.version, { estado: 'Procesada' });
+      // 1.43 (I3): una captura se procesa con su paquete de IA. "Hecho" solo la cierra si ya tiene paquete.
+      if (accion === 'hecho') { if (isEmpty_(r.paquete_id)) { salta(r.codigo, 'se procesa con un paquete de IA (o descártala si no sirve)'); return; } aplicar(tabla, r, it.version, { estado: 'Procesada' }); }
       else if (accion === 'descartar') aplicar(tabla, r, it.version, { estado: 'Descartada', notas: (r.notas ? r.notas + '\n' : '') + 'Descartada: ' + motivo });
       else salta(r.codigo, 'no admite ' + accion);
     } else if (tabla === 'TRABAJOS') {
@@ -4281,6 +4285,22 @@ function portalInvitar_(ctx, p) {
   pub.accesoCrear({ id: newId_(), recurso_id: c.id, huella_correo: '', nombre: nombre, rol: rol, estado: 'Invitado', creado_en: ahora, autorizado_en: ahora, autorizado_por: ctx.user.correo, origen: 'Invitación', enlace_huella: huella });
   return { data: { url: enlaceUrl_(ctx, 'portal', codigo), vence_en: vence, nombre: nombre, rol: rol }, warnings: [] };
 }
+/**
+ * 1.43: "Ver como cliente". Pase de 10 minutos (enlace tipo V) para que administración abra el portal publicado tal como
+ * lo ve el cliente, sin entrar con Google. Solo lectura: la página no deja responder ni pedir nada. Queda en ENLACES
+ * (quién no se guarda: la operación queda en el DIARIO con el usuario). Se puede recargar mientras dure.
+ */
+var VISTA_TIPO = 'V', VISTA_MIN = 10;
+function portalVerComo_(ctx, p) {
+  var c = portalCliente_(ctx, p), pub = webPublico_(ctx);
+  if (isEmpty_(c.portal_codigo)) fail_('VALOR_INVALIDO', 'Primero publica el portal de ' + c.nombre + ' (Portal del cliente → Publicar).');
+  var base = enlaceSitio_(ctx, 'portal');
+  if (!base) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
+  var ahora = now_(ctx), vence = new Date(toMs_(ahora) + VISTA_MIN * 60000).toISOString();
+  var codigo = historialCodigoNuevo_();
+  pub.enlaceCrear({ huella: historialHuella_(codigo), tipo: VISTA_TIPO, recurso_id: c.id, creado_en: ahora, vence_en: vence });
+  return { data: { url: base + '#v=' + codigo, vence_en: vence, minutos: VISTA_MIN }, warnings: [] };
+}
 function accesoDeCliente_(pub, id) {
   var a = pub.accesos().filter(function (x) { return x.id === id; })[0];
   if (!a) fail_('NO_EXISTE', 'No se encontró ese acceso.');
@@ -5813,7 +5833,7 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'portal_invitar', 'portal_acceso_revocar', 'portal_acceso_rol', 'acceso_pedido_resolver', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'acceso_pedido_resolver', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -6181,6 +6201,7 @@ function handleInner_(ctx, action, p) {
     case 'portal_revocar': return portalRevocar_(ctx, p);
     case 'portal_accesos': return portalAccesos_(ctx, p);
     case 'portal_invitar': return portalInvitar_(ctx, p);
+    case 'portal_ver_como': return portalVerComo_(ctx, p);
     case 'portal_acceso_revocar': return portalAccesoRevocar_(ctx, p);
     case 'portal_acceso_rol': return portalAccesoRol_(ctx, p);
     case 'acceso_pedido_resolver': return accesoPedidoResolver_(ctx, p);
@@ -6339,7 +6360,7 @@ var S = { token:null, acceso:null, inicio:null, tab:'trabajos', tickTimer:null, 
 var ACCESO_KEY = 'eg_registro_acceso';
 function leerAcceso(){ try { var v = localStorage.getItem(ACCESO_KEY); return /^[0-9a-f]{64}$/.test(v || '') ? v : null; } catch (e) { return null; } }
 function guardarAcceso(v){ GEN.s++; memoBorrar(); S.acceso = v; try { localStorage.setItem(ACCESO_KEY, v); } catch (e) {} }
-function borrarAcceso(){ GEN.s++; memoBorrar(); copiasBorrar(); S.acceso = null; try { localStorage.removeItem(ACCESO_KEY); localStorage.removeItem('eg_captura_clientes'); localStorage.removeItem('eg_captura_usuario'); } catch (e) {} }
+function borrarAcceso(){ GEN.s++; memoBorrar(); copiasBorrar(); S.acceso = null; if (typeof franjaLimpiar === 'function') franjaLimpiar(); try { localStorage.removeItem(ACCESO_KEY); localStorage.removeItem('eg_captura_clientes'); localStorage.removeItem('eg_captura_usuario'); } catch (e) {} }
 function nombreEquipo(){ var u = navigator.userAgent || ''; return /iPhone|iPad/.test(u) ? 'iPhone/iPad' : /Android/.test(u) ? 'Android' : /Windows/.test(u) ? 'Windows' : /Mac/.test(u) ? 'Mac' : 'Navegador'; }
 if (!DEMO) S.acceso = leerAcceso();
 
@@ -6718,8 +6739,9 @@ function porHacer(forzar){
   if (DEMO || !isAdmin()) return;
   if (!forzar && Date.now() - PORHACER.f < 120000) return;
   PORHACER.f = Date.now();
+  var gs = GEN.s; // 1.43 (I2): respuesta de una sesión anterior: no se pinta
   api('por_hacer', { dias: cierreDias() }).then(function(r){
-    if (!r.ok) return;
+    if (!r.ok || gs !== GEN.s || !S.inicio) return;
     PORHACER.d = r.data;
     var el = $('porHacer'); if (el) el.innerHTML = porHacerHtml();
     pintarNovedades();
@@ -6810,6 +6832,12 @@ function crearInvitacion(el){
     hojaEnlace('Invitación creada', 'Envíala por WhatsApp. Vence el ' + esc(fechaHora(r.data.vence_en)) + '.', txt.replace('Hola , ', 'Hola, '), r.data.url, P.cliente_id);
   }).catch(function(){ el.disabled = false; });
 }
+/* 1.43 (I2): al cerrar sesión (o perderla) la franja 🔔, el panel Por hacer y el aviso de paquetes se borran,
+ * y una respuesta que llegue tarde de la sesión anterior ya no se pinta. */
+function franjaLimpiar(){
+  PORHACER = { f: 0, d: null }; BANDEJA = { f: 0, l: null }; ACC.pedidos = {};
+  ['novedades', 'porHacer', 'bandejaAviso'].forEach(function(k){ var el = $(k); if (el) { el.innerHTML = ''; el.style.padding = ''; } });
+}
 function pintarNovedades(){ var el = $('novedades'); if (el) { el.innerHTML = novedadesHtml(); el.style.padding = el.innerHTML ? '10px 12px 0' : ''; } }
 function revisarYConfirmar(psId, respId){
   cargarApoyoPs().then(function(){ return asegurarClientes().catch(function(){}); }).then(function(){ return call('presupuestos', { presupuesto_id: psId }); }).then(function(r){
@@ -6834,8 +6862,9 @@ function avisoBandeja(forzar){
   if (DEMO || !isAdmin()) return;
   if (!forzar && Date.now() - BANDEJA.f < 120000) return;
   BANDEJA.f = Date.now();
+  var gs = GEN.s; // 1.43 (I2)
   api('bandeja_listar', {}).then(function(r){
-    if (!r.ok) return;
+    if (!r.ok || gs !== GEN.s || !S.inicio) return;
     BANDEJA.l = r.data;
     var el = $('bandejaAviso'); if (el) el.innerHTML = avisoBandejaHtml();
   });
@@ -6964,7 +6993,7 @@ function pintarLimpieza(){
     '<label class="f"><span>Asignar a</span><select class="i" id="lzResp">' + d.usuarios.map(function(u){ return '<option value="' + esc(u.id) + '">' + esc(u.nombre) + '</option>'; }).join('') + '<option value="">Nadie</option></select></label></div>' +
     '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><button class="btn go" type="button" data-act="lz-accion" data-x="hecho" disabled>✓ Hecho</button><button class="btn danger" type="button" data-act="lz-accion" data-x="descartar" disabled>Descartar</button>' +
     '<button class="btn" type="button" data-act="lz-accion" data-x="posponer" disabled>Posponer</button><button class="btn ghost" type="button" data-act="lz-accion" data-x="asignar" disabled>Asignar</button></div>' +
-    '<p class="s" style="color:var(--acero);margin:8px 0 0">Hecho: pendiente resuelto · recordatorio hecho · captura procesada · pedido recibido e instalado · trabajo revisado · solicitud contactada. Las respuestas a presupuestos se confirman con "Revisar y confirmar"; "Descartar" solo las marca como vistas. Posponer y asignar: pendientes y recordatorios.</p></div>';
+    '<p class="s" style="color:var(--acero);margin:8px 0 0">Hecho: pendiente resuelto · recordatorio hecho · trabajo revisado · solicitud contactada · captura procesada solo si ya tiene paquete (las demás se procesan con un paquete de IA). Los pedidos recibidos se marcan en Cierre; aquí solo se cancelan. Las respuestas a presupuestos se confirman con "Revisar y confirmar"; "Descartar" solo las marca como vistas. Posponer y asignar: pendientes y recordatorios.</p></div>';
   b.className = ''; b.innerHTML = h;
   var marcar = function(){
     var n = Object.keys(LZ.sel).length;
@@ -6988,7 +7017,16 @@ function limpiezaAccion(accion, btn){
   if (accion === 'posponer') body.dias = Number($('lzDias').value);
   if (accion === 'asignar') body.responsable_id = $('lzResp').value;
   var txt = { hecho: 'Marcar como hecho', descartar: 'Descartar', posponer: 'Posponer ' + body.dias + ' día(s)', asignar: 'Asignar' }[accion];
-  if (!confirm(txt + ' ' + sel.length + ' línea' + (sel.length > 1 ? 's' : '') + '?')) return;
+  // 1.43 (I3): topes y lo que se va a saltar, ANTES de confirmar.
+  var maxL = LZ.d.max || 200, maxP = LZ.d.max_pedidos || 100, nPed = sel.filter(function(x){ return x.tabla === 'PEDIDOS'; }).length;
+  if (sel.length > maxL) { toast('Máximo ' + maxL + ' líneas por vez: marcaste ' + sel.length + '. Desmarca algunas o filtra.', 'err'); return; }
+  if (nPed > maxP) { toast('Máximo ' + maxP + ' pedidos por vez: marcaste ' + nPed + '. Desmarca algunos.', 'err'); return; }
+  var noVan = sel.filter(function(x){ return (x.acciones || []).indexOf(accion) < 0; });
+  var porTipo = {}; noVan.forEach(function(x){ porTipo[x.tipo] = (porTipo[x.tipo] || 0) + 1; });
+  var nota = noVan.length ? '\n\n' + noVan.length + ' no admite' + (noVan.length > 1 ? 'n' : '') + ' esta acción y quedará' + (noVan.length > 1 ? 'n' : '') + ' igual (' + Object.keys(porTipo).map(function(t){ return porTipo[t] + ' ' + t; }).join(', ') + ').' +
+    (accion === 'hecho' && porTipo['Captura'] ? '\nLas capturas se procesan con un paquete de IA; si no sirven, descártalas.' : '') + (accion === 'hecho' && porTipo['Pedido'] ? '\nLos pedidos se marcan en Cierre.' : '') : '';
+  if (noVan.length === sel.length) { alert((sel.length === 1 ? 'La línea marcada no admite esta acción' : 'Ninguna de las ' + sel.length + ' marcadas admite esta acción') + nota.replace(/^\n\n[^(]*/, ' ')); return; }
+  if (!confirm(txt + ' ' + (sel.length - noVan.length) + ' línea' + (sel.length - noVan.length > 1 ? 's' : '') + '?' + nota)) return;
   btn.disabled = true;
   call('limpieza_lote', body).then(function(r){
     var n = r.data.hechos.length, k = r.data.saltados.length;
@@ -7272,7 +7310,8 @@ function abrirCliente(id){
     '<button class="btn big ghost" type="button" data-act="cli-control" data-id="' + esc(c.cliente_id) + '">Control económico</button>' +
     '<button class="btn big ghost" type="button" data-act="cli-contexto" data-id="' + esc(c.cliente_id) + '">Contexto para IA</button>' +
     // 1.36.5: enlace del portal a mano, sin volver a publicar.
-    (c.portal_url ? '<div class="inline" style="gap:8px"><button class="btn ghost" type="button" data-act="po-copiar" data-url="' + esc(c.portal_url) + '" style="flex:1">📋 Copiar enlace del portal</button><a class="btn ghost" href="' + esc(c.portal_url) + '" target="_blank" rel="noopener" style="flex:1;text-align:center;text-decoration:none">↗ Abrir portal</a></div>' : '<p class="s" style="margin:0;color:var(--acero)">Portal aún no publicado.</p>') + '</div>';
+    (c.portal_url ? '<div class="inline" style="gap:8px"><button class="btn ghost" type="button" data-act="po-copiar" data-url="' + esc(c.portal_url) + '" style="flex:1">📋 Copiar enlace del portal</button><a class="btn ghost" href="' + esc(c.portal_url) + '" target="_blank" rel="noopener" style="flex:1;text-align:center;text-decoration:none">↗ Abrir portal</a></div>' +
+      '<button class="btn ghost" type="button" data-act="po-ver" data-id="' + esc(c.cliente_id) + '">👁 Ver como cliente (sin Google)</button>' : '<p class="s" style="margin:0;color:var(--acero)">Portal aún no publicado.</p>') + '</div>';
   h += '<div class="block"><h3>Vehículos</h3>' + (c.equipos.length ? '<div class="list">' + c.equipos.map(function(v){
     return '<button class="item" type="button" data-act="ficha" data-id="' + esc(v.equipo_id) + '">' + plate(v.patente) + '<div class="body"><div class="t">' + esc(v.nombre_corto) + '</div>' +
       '<div class="s">' + esc(ultimaTxt(v)) + (v.ultima_descripcion ? ' · ' + esc(v.ultima_descripcion.slice(0, 70)) : '') + '</div>' +
@@ -7801,12 +7840,25 @@ function abrirPortal(clienteId){
       '<div class="f"><span>Medios de pago a mostrar</span>' + (d.cobros_disponibles.length ? d.cobros_disponibles.map(function(x){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="poCobro" value="' + esc(x.codigo) + '"' + (cobro.indexOf(x.codigo) >= 0 ? ' checked' : '') + '> ' + esc(x.nombre) + '</label>'; }).join('') : '<p class="s" style="margin:0">No hay medios de cobro. Agrégalos en Web → Medios de cobro.</p>') + '</div></div></div>' +
       '<div style="display:grid;gap:8px"><button class="btn big go" type="button" data-act="po-publicar">' + (d.enlace_activo ? 'Actualizar y enviar' : 'Publicar y enviar') + '</button>' +
       '<button class="btn big ghost" type="button" data-act="ps-lista-cli" data-id="' + esc(clienteId) + '">Presupuestos del cliente</button>' +
-      (d.enlace_activo ? '<button class="btn big danger" type="button" data-act="po-revocar">Revocar enlace</button>' : '') + '</div>' +
+      (d.enlace_activo ? '<button class="btn big ghost" type="button" data-act="po-ver" data-id="' + esc(clienteId) + '">👁 Ver como cliente (sin Google)</button><button class="btn big danger" type="button" data-act="po-revocar">Revocar enlace</button>' : '') + '</div>' +
       '<div class="block" id="poAcc" style="margin-top:12px">Cargando personas con acceso…</div>';
     abrirHoja('Portal · ' + S.portal.nombre, h);
     cargarAccesosPortal(clienteId);
     var t = function(){ $('poCtaOp').style.display = $('poCta').checked ? '' : 'none'; }; $('poCta').addEventListener('change', t); t();
   }).catch(function(){});
+}
+/* 1.43: "Ver como cliente": pase de 10 minutos para abrir el portal publicado tal como lo ve el cliente, sin Google. */
+function verComoCliente(clienteId, btn){
+  if (DEMO) { toast('En la demo no hay portal publicado.', 'err'); return; }
+  // La pestaña se abre al tocar (si se abre después de la respuesta, el celular la bloquea).
+  var w = null; try { w = window.open('', '_blank'); if (w) w.document.write('<p style="font:16px system-ui;padding:20px">Abriendo el portal…</p>'); } catch (e) { w = null; }
+  if (btn) btn.disabled = true;
+  call('portal_ver_como', { cliente_id: clienteId, op_id: opId() }).then(function(r){
+    if (btn) btn.disabled = false;
+    var url = r.data.url;
+    if (w && !w.closed) { try { w.opener = null; w.location.replace(url); return; } catch (e) {} }
+    abrirHoja('Ver como cliente', '<p style="margin-top:0">Pase listo (sirve ' + r.data.minutos + ' minutos, solo para mirar).</p><a class="btn big go" href="' + esc(url) + '" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none">👁 Abrir el portal</a>');
+  }).catch(function(){ if (btn) btn.disabled = false; if (w && !w.closed) w.close(); });
 }
 function publicarPortal(btn){
   var P = S.portal; if (!P) return;
@@ -8133,6 +8185,7 @@ function cierrePedidosLote(peds){
   btns.forEach(function(b){ b.addEventListener('click', function(){
     var lista = sel(), accion = b.getAttribute('data-pl'); if (!lista.length) return;
     var txt = { instalado: 'marcar como recibidos e instalados / entregados', recibido: 'marcar como recibidos (quedan en inventario)', cancelar: 'cancelar' }[accion];
+    if (lista.length > 100) { toast('Máximo 100 pedidos por vez: marcaste ' + lista.length + '. Desmarca algunos.', 'err'); return; } // 1.43 (I3)
     if (!confirm('¿' + txt.charAt(0).toUpperCase() + txt.slice(1) + ' ' + lista.length + ' pedido(s)?\n' + lista.map(function(x){ return x.codigo + ' · ' + x.articulo; }).slice(0, 12).join('\n'))) return;
     btns.forEach(function(x){ x.disabled = true; }); b.textContent = 'Guardando…';
     call('pedidos_lote', { accion: accion, items: lista.map(function(x){ return { id: x.pedido_id, version: x.version }; }), op_id: opId() }).then(function(r){
@@ -8590,6 +8643,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'sol-descartar-ok') { var mot = $('sdMotivo').value.trim(); if (!mot) { toast('Indica el motivo.', 'err'); return; } el.disabled = true; cambiarSolicitud(id, 'Descartada', { motivo: mot }).then(function(){ cerrarHoja(); toast('Solicitud descartada.'); }).catch(function(){ el.disabled = false; }); }
   else if (a === 'res-revisada') call('respuesta_estado', { id: id, estado: 'Revisada', op_id: opId() }).then(function(){ renderWeb(); }).catch(function(){});
   else if (a === 'po-abrir') asegurarClientes().then(function(){ abrirPortal(id); }).catch(function(){});
+  else if (a === 'po-ver') verComoCliente(id, el);
   else if (a === 'po-copiar') { var u = el.getAttribute('data-url'); (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(u) : Promise.reject()).then(function(){ toast('Enlace copiado.'); }).catch(function(){ prompt('Copia el enlace:', u); }); }
   else if (a === 'po-publicar') publicarPortal(el);
   else if (a === 'acc-aprobar') abrirAprobarAcceso(id);
