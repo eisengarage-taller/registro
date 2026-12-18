@@ -1972,6 +1972,18 @@ var RULES_ = {
         if (trC && trC.cliente_id !== row.cliente_id) fail_('CLIENTE_DISTINTO', 'El trabajo ' + trC.codigo + ' es de otro cliente.');
         // 1.39: el vehículo sale del trabajo si no se indicó.
         if (trC && isEmpty_(row.equipo_id) && !isEmpty_(trC.equipo_id)) row.equipo_id = trC.equipo_id;
+        // 1.42 (C4): el trabajo y el vehículo tienen que calzar.
+        if (trC && !isEmpty_(trC.equipo_id) && !isEmpty_(row.equipo_id) && row.equipo_id !== trC.equipo_id) fail_('EQUIPO_DISTINTO', 'El trabajo ' + trC.codigo + ' es de otro vehículo: elige el vehículo del trabajo o quita el trabajo.');
+      }
+      // 1.42 (C4): una factura no cambia de tipo, cliente ni vehículo por un proceso automático (paquete, escáner);
+      // a mano se puede, pero queda el aviso con el antes y el después.
+      if (prev && (prev.tipo === 'Factura emitida' || prev.tipo === 'Factura recibida')) {
+        var camb = [];
+        if (row.tipo !== prev.tipo) camb.push('tipo ' + prev.tipo + ' → ' + row.tipo);
+        if (!isEmpty_(prev.cliente_id) && row.cliente_id !== prev.cliente_id) camb.push('cliente');
+        if (!isEmpty_(prev.equipo_id) && row.equipo_id !== prev.equipo_id) camb.push('vehículo');
+        if (camb.length && isSystem_(ctx)) fail_('FACTURA_PROTEGIDA', (prev.codigo || 'La captura') + ' es una factura: no se cambia ' + camb.join(', ') + ' automáticamente. Corrígela a mano en la app (Datos → Capturas) si corresponde.');
+        if (camb.length && w) w.push({ code: 'FACTURA_CAMBIADA', message: 'Cambiaste una factura (' + camb.join(', ') + '). Quedó anotado en el diario.' });
       }
       // 1.39: vehículo de la captura (archivo por vehículo). Tiene que ser del mismo cliente.
       if (!isEmpty_(row.equipo_id)) {
@@ -2509,12 +2521,16 @@ function webNovedades_(ctx) {
     var o = { id: r.id, respuesta: r.respuesta, nombre: String(r.nombre || ''), mensaje: String(r.mensaje || '').slice(0, 300), recibido_en: r.recibido_en,
       presupuesto_id: ps ? ps.id : '', presupuesto: ps ? ps.codigo : '', titulo: ps ? String(ps.titulo || '') : '', cliente: c ? c.nombre : '',
       vigente: !!ps && Number(r.revision) === Number(ps.revision) && ps.estado === 'Publicado' };
+    // 1.42 (C2): si después de publicar se editó sin volver a publicar, la respuesta ya no es vigente.
+    if (o.vigente) { try { if (presupuestoSinPublicar_(ctx, ps)) { o.vigente = false; o.cambio_sin_publicar = true; } } catch (e) {} }
     if (ps && r.respuesta === 'Autorizo') {
-      var items = presupuestoItems_(ctx, ps);
-      var t = presupuestoTotales_(items, iva, ops).aceptado.total, rs = presupuestoResumen_(ps) || {};
-      o.monto_presupuesto = t; o.saldo = Number(rs.saldo) || 0; o.fondo = Number(rs.fondo) || 0;
-      o.monto = t + o.saldo + o.fondo;
-      o.descartados = items.filter(function (x) { return x.opcional === true && isEmpty_(x.alternativa) && ops.indexOf(x.id) < 0; }).map(function (x) { return String(x.descripcion); }).slice(0, 10);
+      // 1.42 (C2): el monto sale de la publicación que vio el cliente (líneas, IVA, saldo y fondo de ESA versión), no de la BASE de hoy.
+      var m = presupuestoRespuestaMonto_(ctx, ps, r);
+      if (!m) o.monto_desconocido = true;
+      else {
+        o.monto_presupuesto = m.total; o.saldo = m.saldo; o.fondo = m.fondo; o.monto = m.monto; if (m.credito) o.credito = m.credito;
+        o.descartados = m.descartados;
+      }
     }
     return o;
   }).sort(function (a, b) { return a.recibido_en < b.recibido_en ? 1 : -1; });
@@ -3726,10 +3742,28 @@ function presupuestoResumen_(ps) {
   if (conSaldo) { r.saldo = Number(ps.resumen_saldo) || 0; r.saldo_al = String(ps.resumen_saldo_al); if (!isEmpty_(ps.saldo_texto)) r.saldo_texto = String(ps.saldo_texto).slice(0, 80); }
   return r;
 }
+/**
+ * 1.42 (C2): lo que el cliente vio en la versión que respondió: total elegido (con el IVA de esa publicación), saldo y fondo.
+ * monto = mínimo $0; si queda negativo, ese crédito se informa aparte. null si no se encuentra esa publicación.
+ */
+function presupuestoRespuestaMonto_(ctx, ps, resp) {
+  if (!ctx.publico || !ps || !resp) return null;
+  var u = null;
+  try { u = ctx.publico.publicacionRevision(ps.id, PRESUPUESTO_TIPO, Number(resp.revision)); } catch (e) { return null; }
+  if (!u || u.retirada === true || !u.contenido) return null;
+  var c; try { c = JSON.parse(u.contenido); } catch (e) { return null; }
+  var ops = []; try { ops = (resp.opcionales ? JSON.parse(resp.opcionales) : []).map(String); } catch (e) { ops = []; }
+  var items = c.items || [], iva = Number(c.iva_pct);
+  if (!(iva >= 0)) return null;
+  var t = presupuestoTotales_(items, iva, ops).aceptado.total, rs = c.resumen || {};
+  var saldo = rs.saldo_al ? Number(rs.saldo) || 0 : 0, fondo = Number(rs.fondo) || 0, bruto = t + saldo + fondo;
+  return { total: t, saldo: saldo, fondo: fondo, monto: Math.max(0, bruto), credito: bruto < 0 ? -bruto : 0, iva: iva,
+    descartados: items.filter(function (x) { return x.opcional === true && isEmpty_(x.alternativa) && ops.indexOf(String(x.id)) < 0; }).map(function (x) { return String(x.descripcion); }).slice(0, 10) };
+}
 /** Lo que el cliente aceptaría (sin fechas ni estado): sirve para saber si la BASE cambió después de publicar. */
 function presupuestoHuellaCliente_(c) {
   return historialSha_(stableJson_({ titulo: c.titulo, diagnostico: c.diagnostico, condiciones: c.condiciones, vehiculo: c.vehiculo, cobro: c.cobro, resumen: c.resumen ? (function (r) { var o = { f: r.fondo, t: r.fondo_texto, s: r.saldo_al ? true : false }; if (r.saldo_texto) o.st = r.saldo_texto; return o; })(c.resumen) : null,
-    items: (c.items || []).map(function (x) { var a = [x.id, x.tipo, x.descripcion, x.cantidad, x.unidad, x.precio_unitario, x.total, x.opcional === true]; if (x.alternativa) a.push(String(x.alternativa)); if (x.etapa) a.push('E:' + String(x.etapa)); return a; }) }));
+    items: (c.items || []).map(function (x) { var a = [x.id, x.tipo, x.descripcion, x.cantidad, x.unidad, x.precio_unitario, x.total, x.opcional === true]; a.push(x.alternativa ? String(x.alternativa) : null, x.etapa ? String(x.etapa) : null); return a; }) })); // 1.42 (C2): alternativa y etapa en posiciones fijas
 }
 /** Último contenido publicado del presupuesto (o null). */
 function presupuestoPublicado_(ctx, ps) {
@@ -3892,6 +3926,12 @@ function presupuestoCerrar_(ctx, p) {
       // P-8: el IVA se calcula sobre el total (igual que lo publicado) y se reparte entre los cobros;
       // la diferencia de redondeo va al último, así los cobros suman exactamente el total autorizado.
       var totalCon = presupuestoTotales_(items, iva, ops).aceptado.total;
+      // 1.42 (C2): con respuesta web, los cobros deben sumar exactamente lo que el cliente vio (mismas líneas e IVA de esa publicación).
+      if (resp) {
+        var visto = presupuestoRespuestaMonto_(ctx, ps, resp);
+        if (!visto) fail_('RESPUESTA_SIN_PUBLICACION', 'No se encontró la versión que vio el cliente; no se puede confirmar por la web. Confírmalo "por otro medio" con el detalle.');
+        if (visto.total !== totalCon) fail_('CAMBIO_SIN_PUBLICAR', 'Lo que se cobraría (' + totalCon + ') no coincide con lo que el cliente vio y aceptó (' + visto.total + '), por ejemplo por un cambio de precio o de IVA. Publica de nuevo y pide una nueva respuesta, o confírmalo "por otro medio".');
+      }
       var montos = ok.map(function (x) { return Math.round((Number(x.total) || 0) * (1 + iva / 100)); });
       if (montos.length) montos[montos.length - 1] += totalCon - montos.reduce(function (s, m) { return s + m; }, 0);
       ok.forEach(function (x, i) {
@@ -5374,7 +5414,7 @@ function capturaCrear_(ctx, p, archivo) {
   // 1.39: un archivo de Drive se registra una sola vez (lo puede encontrar la revisión de la carpeta y también la app).
   if (archivo) {
     var ya = activeRows_(ctx, 'CAPTURAS').filter(function (x) { return x.archivo_id === archivo.id; })[0];
-    if (ya && (!p.op_id || ya.op_id !== p.op_id)) return { data: { captura: project_(ctx, 'CAPTURAS', ya) }, warnings: [{ code: 'YA_REGISTRADA', message: 'Ese archivo ya está registrado como ' + ya.codigo + '.' }], duplicate: true };
+    if (ya && (!p.op_id || ya.op_id !== p.op_id)) return capturaYaRegistrada_(ctx, ya, c);
     // 1.39: archivo guardado por la IA desde un chat: tipo, fecha, cliente, vehículo y título salen del nombre.
     if (p.desde_nombre === true) {
       var dn = capturaDesdeNombre_(ctx, archivo.nombre, archivo.mime);
@@ -5396,6 +5436,41 @@ function capturaCrear_(ctx, p, archivo) {
   return { data: { captura: project_(ctx, 'CAPTURAS', r.row) }, warnings: r.warnings || [], duplicate: r.duplicate };
 }
 function TIPOS_CAPTURA_() { return CONTRACT.enums.tipo_captura; }
+
+/**
+ * 1.42 (C5.2): el archivo ya estaba registrado (lo tomó antes el escáner o un paquete). Lo que trae EG Captura completa
+ * solo los campos vacíos y compatibles; si algo choca (otro cliente, otro tipo concreto, otro monto) NO se cambia nada:
+ * se devuelve "conflicto" y EG Captura deja la captura en su cola para revisarla.
+ */
+function capturaYaRegistrada_(ctx, ya, c) {
+  var generico = function (t) { return isEmpty_(t) || t === 'Foto' || t === 'Documento' || t === 'Video' || t === 'Audio'; };
+  var cambios = {}, choques = [];
+  if (!isEmpty_(c.tipo) && TIPOS_CAPTURA_().indexOf(c.tipo) >= 0 && c.tipo !== ya.tipo) {
+    if (generico(ya.tipo) && !generico(c.tipo)) cambios.tipo = c.tipo;
+    else if (!generico(c.tipo)) choques.push('tipo (' + ya.tipo + ' / ' + c.tipo + ')');
+  }
+  ['destino', 'cliente_id', 'equipo_id', 'trabajo_id', 'monto', 'monto_tipo', 'pago_por', 'monto_mio', 'monto_mama', 'titulo', 'texto', 'url'].forEach(function (k) {
+    if (isEmpty_(c[k])) return;
+    var vacio = isEmpty_(ya[k]) || (k === 'destino' && ya[k] === 'Por definir') || (k === 'titulo' && String(ya[k]) === String(ya.archivo_nombre || ''));
+    if (vacio) cambios[k] = c[k];
+    else if (String(ya[k]) !== String(c[k]) && ['titulo', 'texto', 'url'].indexOf(k) < 0) choques.push(k.replace('_id', '').replace('_', ' '));
+  });
+  var cap = ya, w = [];
+  if (choques.length) {
+    w.push({ code: 'YA_REGISTRADA_CONFLICTO', message: 'Ese archivo ya está registrado como ' + ya.codigo + ' con otros datos (' + choques.join(', ') + '). No cambié nada: revísalo en la app.' });
+    return { data: { captura: project_(ctx, 'CAPTURAS', ya), conflicto: choques }, warnings: w, duplicate: true };
+  }
+  var nk = Object.keys(cambios);
+  if (nk.length) {
+    if (!isEmpty_(cambios.cliente_id) && ya.estado === 'Nueva') cambios.estado = 'Asignada';
+    if (!isEmpty_(cambios.cliente_id) && (isEmpty_(ya.destino) || ya.destino === 'Por definir') && isEmpty_(cambios.destino)) cambios.destino = 'Cliente';
+    var u = updateRow_(ctx, 'CAPTURAS', ya.id, ya.version, cambios, { allowCalc: true, motivo: 'Completada desde EG Captura (ya registrada)', fuente: 'EG Captura' });
+    cap = u.row || getRow_(ctx, 'CAPTURAS', ya.id);
+    w = w.concat(u.warnings || []);
+  }
+  w.push({ code: 'YA_REGISTRADA', message: 'Ese archivo ya está registrado como ' + ya.codigo + (nk.length ? ': completé ' + nk.length + ' dato(s) que faltaban.' : '.') });
+  return { data: { captura: project_(ctx, 'CAPTURAS', cap), completados: nk }, warnings: w, duplicate: true };
+}
 
 /**
  * 1.39: lee el nombre que la IA le pone a una imagen guardada desde un chat (regla 35):
@@ -5430,7 +5505,12 @@ function capturaDesdeNombre_(ctx, nombre, mime) {
     });
     if (eqs.length === 1) { out.equipo_id = eqs[0].id; if (!out.cliente_id) out.cliente_id = eqs[0].cliente_id; }
   }
-  if (out.trabajo_id && !out.equipo_id) { var tr2 = getRow_(ctx, 'TRABAJOS', out.trabajo_id); if (tr2 && tr2.equipo_id) out.equipo_id = tr2.equipo_id; }
+  if (out.trabajo_id) {
+    var tr2 = getRow_(ctx, 'TRABAJOS', out.trabajo_id);
+    // 1.42 (C4): patente y trabajo que no calzan → no se adivina: ambos quedan por asignar.
+    if (tr2 && tr2.equipo_id && out.equipo_id && out.equipo_id !== tr2.equipo_id) { faltan.push('conflicto: la patente no es la del trabajo ' + tr2.codigo + ' (queda por asignar)'); out.trabajo_id = ''; out.equipo_id = ''; }
+    else if (tr2 && tr2.equipo_id && !out.equipo_id) out.equipo_id = tr2.equipo_id;
+  }
   out.nota = 'Registrada sola desde la carpeta Capturas (archivo guardado por la IA).' + (faltan.length ? ' No encontré: ' + faltan.join(', ') + '.' : '');
   return out;
 }
@@ -5551,7 +5631,19 @@ function paqueteImagenes_(ctx, pq, reg) {
     var ya = activeRows_(ctx, 'CAPTURAS').filter(function (x) { return x.archivo_id === im.archivo_id; })[0];
     if (ya && (ya.estado === 'Procesada' || ya.estado === 'Descartada') && (!reg || ya.paquete_id !== reg.id)) fail_('PAQUETE', n + ': esa imagen ya está ' + ya.estado.toLowerCase() + ' (' + ya.codigo + ').');
     if (ya && ya.destino === 'Personal') fail_('PAQUETE', n + ': esa imagen es Personal (' + ya.codigo + ').');
-    var tipo = im.tipo || (ya && ya.tipo !== 'Foto' && ya.tipo !== 'Documento' ? ya.tipo : '') || (/^video\//.test(info.mime) ? 'Video' : /^image\//.test(info.mime) ? 'Foto' : 'Documento');
+    // 1.42 (C4): misma regla para escáner, app y paquete: lo que dice el nombre del archivo y lo ya registrado se contrastan con el paquete.
+    var nom = function (t, id) { var x = id ? getRow_(ctx, t, id) : null; return x ? (x.codigo + (x.nombre ? ' ' + x.nombre : x.patente ? ' ' + x.patente : '')) : '—'; };
+    var dn = capturaDesdeNombre_(ctx, info.nombre, info.mime);
+    var previo = ya ? { cliente_id: ya.cliente_id, equipo_id: ya.equipo_id, trabajo_id: ya.trabajo_id, tipo: ya.tipo, fuente: ya.codigo } : { cliente_id: dn.cliente_id, equipo_id: dn.equipo_id, trabajo_id: dn.trabajo_id, tipo: dn.tipo, fuente: 'el nombre del archivo' };
+    if (!isEmpty_(previo.cliente_id) && cliId && previo.cliente_id !== cliId) fail_('PAQUETE', n + ': conflicto de cliente (' + previo.fuente + ': ' + nom('CLIENTES', previo.cliente_id) + '; paquete: ' + nom('CLIENTES', cliId) + '). Corrígelo antes de aplicar.');
+    if (!isEmpty_(previo.equipo_id) && eqId && previo.equipo_id !== eqId) fail_('PAQUETE', n + ': conflicto de vehículo (' + previo.fuente + ': ' + nom('EQUIPOS', previo.equipo_id) + '; paquete: ' + nom('EQUIPOS', eqId) + '). Corrígelo antes de aplicar.');
+    if (!isEmpty_(previo.trabajo_id) && tr && previo.trabajo_id !== tr.id) fail_('PAQUETE', n + ': conflicto de trabajo (' + previo.fuente + ': ' + nom('TRABAJOS', previo.trabajo_id) + '; paquete: ' + tr.codigo + ').');
+    if (!cliId && !isEmpty_(previo.cliente_id)) cliId = previo.cliente_id;
+    if (!eqId && !isEmpty_(previo.equipo_id)) eqId = previo.equipo_id;
+    var esFactura = previo.tipo === 'Factura emitida' || previo.tipo === 'Factura recibida';
+    if (esFactura && im.tipo && im.tipo !== previo.tipo) fail_('PAQUETE', n + ': ' + previo.fuente + ' es una ' + previo.tipo + '; el paquete no la cambia a ' + im.tipo + '.');
+    var generico = function (t) { return !t || t === 'Foto' || t === 'Documento' || t === 'Video' || t === 'Audio'; };
+    var tipo = im.tipo || (!generico(previo.tipo) ? previo.tipo : '') || (/^video\//.test(info.mime) ? 'Video' : /^image\//.test(info.mime) ? 'Foto' : 'Documento');
     var res = { archivo_id: im.archivo_id, nombre: info.nombre, descripcion: im.descripcion || '', tipo: tipo, trabajo: tr ? tr.codigo : '', cliente: cliId ? (getRow_(ctx, 'CLIENTES', cliId) || {}).codigo || '' : '', captura: ya ? ya.codigo : '(nueva)' };
     if (!reg) return res;
     var datos = { estado: 'Procesada', paquete_id: reg.id, tipo: tipo };
@@ -5563,7 +5655,7 @@ function paqueteImagenes_(ctx, pq, reg) {
     var fila;
     if (ya) { if (ya.paquete_id !== reg.id) sysUpdate_(ctx, 'CAPTURAS', ya.id, datos, 'Procesada con el paquete ' + reg.codigo); fila = getRow_(ctx, 'CAPTURAS', ya.id); }
     else {
-      datos.fecha = now_(ctx); datos.origen = 'IA (paquete de imágenes)';
+      datos.fecha = dn.fecha || now_(ctx); datos.origen = 'IA (paquete de imágenes)';
       datos.archivo_id = info.id; datos.archivo_nombre = info.nombre; datos.archivo_url = info.url; datos.mime = info.mime; datos.bytes = info.bytes;
       if (!datos.titulo) datos.titulo = String(info.nombre || '').slice(0, 80);
       fila = insertSystem_(ctx, 'CAPTURAS', datos, { opId: reg.op_id + '#img' + i });
@@ -5890,6 +5982,11 @@ PublicoDiferido.prototype.enlaceActivo = function (huella) {
     if (o.m === 'enlaceRevocar' && o.a[0] === huella) x = null;
     if (o.m === 'enlaceCrear' && o.a[0].huella === huella) x = clone_(o.a[0]);
   });
+  return x;
+};
+PublicoDiferido.prototype.publicacionRevision = function (recursoId, tipo, revision) {
+  var x = this.real.publicacionRevision(recursoId, tipo, revision);
+  this.ops.forEach(function (o) { if (o.m === 'publicacionAgregar' && o.a[0].recurso_id === recursoId && o.a[0].tipo === tipo && Number(o.a[0].revision) === Number(revision)) x = Object.assign({ retirada: false }, clone_(o.a[0])); });
   return x;
 };
 PublicoDiferido.prototype.publicacionUltima = function (recursoId, tipo) {
@@ -6221,6 +6318,10 @@ PublicoMemory.prototype.publicacionUltima = function (recursoId, tipo) {
   var l = this.PUBLICACIONES.filter(function (x) { return x.recurso_id === recursoId && x.tipo === tipo; });
   l.sort(function (a, b) { return Number(b.revision) - Number(a.revision); });
   return l[0] ? JSON.parse(JSON.stringify(l[0])) : null;
+};
+PublicoMemory.prototype.publicacionRevision = function (recursoId, tipo, revision) {
+  var x = this.PUBLICACIONES.filter(function (p) { return p.recurso_id === recursoId && p.tipo === tipo && Number(p.revision) === Number(revision); })[0];
+  return x ? JSON.parse(JSON.stringify(x)) : null;
 };
 PublicoMemory.prototype.publicacionAgregar = function (r) { this.PUBLICACIONES.push(Object.assign({ retirada: false }, JSON.parse(JSON.stringify(r)))); };
 PublicoMemory.prototype.publicacionesRetirar = function (recursoId, tipo) {
@@ -6633,6 +6734,9 @@ function novedadesHtml(){
       '<div class="t" style="font-weight:700">🔔 ' + esc(r.nombre || 'El cliente') + (r.cliente && r.cliente !== r.nombre ? ' (' + esc(r.cliente) + ')' : '') + ' ' + que + ' ' + esc(r.presupuesto || 'un presupuesto') + '</div>' +
       '<div class="s">' + esc(r.titulo || '') + ' · ' + esc(fechaHora(r.recibido_en)) + '</div>' +
       (r.descartados && r.descartados.length ? '<div class="s">Descartó: ' + esc(r.descartados.join(', ')) + '</div>' : '') +
+      (r.monto_desconocido ? '<div class="s" style="margin-top:4px">Monto no disponible: no se encontró la versión que vio el cliente. Revísalo antes de confirmar.</div>' : '') +
+      (r.cambio_sin_publicar ? '<div class="s" style="margin-top:4px;color:var(--rojo,#b3261e)">Editaste el presupuesto después de publicarlo: esta respuesta es sobre la versión anterior.</div>' : '') +
+      (r.credito ? '<div class="s">Además queda a su favor ' + pesos(r.credito) + '.</div>' : '') +
       (r.monto ? '<div style="margin-top:4px;font-weight:700">Debería transferir ' + pesos(r.monto) + '</div>' + (r.saldo || r.fondo ? '<div class="s">Presupuesto ' + pesos(r.monto_presupuesto) + (r.saldo ? ' + saldo anterior ' + pesos(r.saldo) : '') + (r.fondo ? ' + fondo ' + pesos(r.fondo) : '') + '</div>' : '') : '') +
       (r.mensaje ? '<p style="margin:6px 0;white-space:pre-wrap">"' + esc(r.mensaje) + '"</p>' : '') +
       (r.vigente ? '' : '<div class="s" style="color:var(--rojo,#b3261e)">Responde a una versión que ya no está publicada.</div>') +
