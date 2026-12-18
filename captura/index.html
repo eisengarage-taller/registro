@@ -96,7 +96,7 @@ function formDelUsuario(u) {
   BORRADORES[F.dueno] = F;
   F = BORRADORES[u.id] || formNuevo(); delete BORRADORES[u.id]; F.dueno = u.id;
 }
-var grabador = null, trozosAudio = [], subiendo = false, guardando = false;
+var grabador = null, trozosAudio = [], subiendo = false, guardando = false, comprimiendo = 0;
 
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
 function uid() { return (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)); }
@@ -200,7 +200,7 @@ function procesar() {
     return adoptarSinDueno(yo).then(function () { return cola.todos(); });
   }).then(function (items) {
     // Lo guardado con otra cuenta en este navegador no se envía con la tuya (lo sin dueño ya se adoptó en adoptarSinDueno).
-    items = items.filter(function (it) { return it.usuario === yo.id; });
+    items = items.filter(function (it) { return it.usuario === yo.id && !it.conflicto; });
     items.sort(function (a, b) { return a.creado < b.creado ? -1 : 1; });
     return items.reduce(function (p, item) {
       return p.then(function () { return procesarItem(item); }).catch(function (e) {
@@ -229,6 +229,11 @@ function procesarItem(item) {
         if (i > 0 && ex.destino === 'Personal') c.destino = 'Por definir';
         return api('captura_crear', { captura: c, archivo_id: a ? a.drive_id : '', op_id: item.id + '#' + i });
       }).then(function (r) {
+        // 1.42 (C5.2): ya estaba registrado con otros datos → queda en la cola (no se reintenta) hasta que lo revises.
+        if (r.conflicto && r.conflicto.length) {
+          item.conflicto = r.captura.codigo + ': ya estaba registrado con otro ' + r.conflicto.join(', ') + '. Revísalo en EG Registro.';
+          var e = new Error(item.conflicto); e.code = 'CONFLICTO'; throw e;
+        }
         if (a) { a.hecho = true; a.codigo = r.captura.codigo; a.blob = null; } else item.codigo = r.captura.codigo;
         return cola.poner(item);
       });
@@ -281,7 +286,7 @@ function pintar() {
     (F.mostrarUrl || F.url ? '<label for="cUrl">Enlace</label><input type="url" id="cUrl" value="' + esc(F.url || '') + '" placeholder="https://">' : '') +
     formTipoDoc() + formDestino() +
     (F.archivos.length ? '<ul class="files">' + F.archivos.map(function (a, i) { return '<li><span>' + esc(a.nombre) + ' · ' + mb(a.blob.size) + '</span><button data-a="quitar" data-i="' + i + '">Quitar</button></li>'; }).join('') + '</ul>' : '') +
-    '<div class="row"><button class="btn go" data-a="guardar"' + (guardando ? ' disabled' : '') + '>' + (guardando ? 'Guardando…' : 'Guardar captura') + '</button>' + (tiene ? '<button class="btn ghost" data-a="limpiar">Limpiar</button>' : '') + '</div></div>';
+    '<div class="row"><button class="btn go" data-a="guardar"' + (guardando || comprimiendo ? ' disabled' : '') + '>' + (guardando ? 'Guardando…' : comprimiendo ? 'Preparando ' + comprimiendo + ' imagen(es)…' : 'Guardar captura') + '</button>' + (tiene ? '<button class="btn ghost" data-a="limpiar">Limpiar</button>' : '') + '</div></div>';
   h += '<div id="listas"></div>';
   $('main').innerHTML = h;
   pintarListas();
@@ -351,8 +356,8 @@ function pintarListas() {
     var hechas = r[1].filter(mio).sort(function (a, b) { return a.creado < b.creado ? 1 : -1; }).slice(0, 15);
     var h = '<h2>Por subir (' + pend.length + ')</h2>';
     h += pend.length ? '<div class="list">' + pend.map(function (it) {
-      return '<div class="it" id="it-' + it.id + '"><b>' + esc(it.titulo || it.tipo) + '</b><span class="chip">' + esc(it.tipo) + '</span>' + (it.error ? '<span class="chip err">reintenta</span>' : '') +
-        '<div class="s">' + fechaCorta(it.creado) + (it.archivos.length ? ' · ' + it.archivos.length + ' archivo(s) · ' + mb(it.archivos.reduce(function (s, a) { return s + (a.blob ? a.blob.size : 0); }, 0)) : '') + (it.error ? ' · ' + esc(it.error) : '') + '</div>' +
+      return '<div class="it" id="it-' + it.id + '"><b>' + esc(it.titulo || it.tipo) + '</b><span class="chip">' + esc(it.tipo) + '</span>' + (it.conflicto ? '<span class="chip err">revisar</span>' : it.error ? '<span class="chip err">reintenta</span>' : '') +
+        '<div class="s">' + fechaCorta(it.creado) + (it.archivos.length ? ' · ' + it.archivos.length + ' archivo(s) · ' + mb(it.archivos.reduce(function (s, a) { return s + (a.blob ? a.blob.size : 0); }, 0)) : '') + (it.error ? ' · ' + esc(it.error) : '') + '</div>' + (it.conflicto ? '<div class="row"><button class="btn ghost" data-a="resuelto" data-id="' + esc(it.id) + '">Ya lo revisé: sacar de la cola</button></div>' : '') +
         it.archivos.map(function (a, i) { return '<div class="bar"><i id="bar-' + it.id + '-' + i + '" style="width:' + Math.round((a.hecho ? 1 : (a.avance || 0)) * 100) + '%"></i></div>'; }).join('') + '</div>';
     }).join('') + '</div>' + '<div class="row"><button class="btn ghost" data-a="subir">Subir ahora</button></div>' : '<div class="empty">Nada pendiente.</div>';
     h += '<h2>Guardadas en este celular</h2>' + (hechas.length ? '<div class="list">' + hechas.map(function (x) {
@@ -375,7 +380,10 @@ function agregarArchivos(lista, origen) {
   });
   if (origen) F.origen = origen;
   var form = F;
-  return Promise.all(fs.map(comprimir)).then(function (ls) {
+  // 1.42 (C5.1): mientras se preparan las imágenes, Guardar queda bloqueado (si no, se guardaba sin ellas).
+  comprimiendo += fs.length; if (fs.length) pintar();
+  return Promise.all(fs.map(function (f) { return comprimir(f).then(function (x) { comprimiendo--; return x; }, function () { comprimiendo--; return f; }); })).then(function (ls) {
+    if (!comprimiendo) pintar();
     if (form !== F) return; // cambió el formulario mientras se comprimía
     ls.forEach(function (f) { F.archivos.push({ nombre: f.name || ('captura-' + Date.now()), mime: f.type || 'application/octet-stream', blob: f }); });
     if (F.archivos.length && F.tipo === 'Nota') F.tipo = tipoDe(F.archivos[0].mime);
@@ -385,6 +393,7 @@ function agregarArchivos(lista, origen) {
 
 function guardar() {
   if (guardando) return; // 1.14 (Q-4): un doble toque no guarda dos veces
+  if (comprimiendo) { toast('Espera: todavía se están preparando ' + comprimiendo + ' imagen(es).', true); return; }
   leerForm();
   if (!F.archivos.length && !F.texto && !F.url) { toast('Escribe una nota, un enlace o adjunta un archivo.', true); return; }
   if ([F.monto, F.monto_mio, F.monto_mama].some(function (x) { return x === null; })) { toast('Monto no válido: usa solo pesos enteros (ej. 15000 o 15.000), sin signo ni decimales.', true); return; }
@@ -498,6 +507,7 @@ document.addEventListener('click', function (ev) {
   else if (a === 'destino') { var v = el.getAttribute('data-v'); F.destino = F.destino === v ? '' : v; if (F.destino === 'Cliente' && !clientesGuardados().length) cargarClientes(); pintar(); }
   else if (a === 'pago') { F.pago_por = el.getAttribute('data-v'); pintar(); }
   else if (a === 'subir') procesar();
+  else if (a === 'resuelto') { var rid = el.getAttribute('data-id'); cola.todos().then(function (l) { var it = l.filter(function (x) { return x.id === rid; })[0]; if (!it) return; var cods = it.archivos.map(function (x) { return x.codigo; }).filter(Boolean); return cola.poner({ id: it.id, usuario: it.usuario || '', creado: it.creado, tipo: it.tipo, titulo: (it.titulo || it.tipo) + ' (revisada a mano)', codigos: cods.length ? cods : [String(it.conflicto || '').split(':')[0]] }, 'hechas').then(function () { return cola.sacar(it.id); }); }).then(pintar); }
   else if (a === 'recargar') location.reload();
 });
 ['fFoto', 'fVideo', 'fArchivo'].forEach(function (id) { $(id).addEventListener('change', function (e) { leerForm(); agregarArchivos(e.target.files); e.target.value = ''; }); });
