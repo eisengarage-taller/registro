@@ -2027,7 +2027,7 @@ var RULES_ = {
         if (!isEmpty_(prev.cliente_id) && row.cliente_id !== prev.cliente_id) camb.push('cliente');
         if (!isEmpty_(prev.equipo_id) && row.equipo_id !== prev.equipo_id) camb.push('vehículo');
         if (camb.length && isSystem_(ctx)) fail_('FACTURA_PROTEGIDA', (prev.codigo || 'La captura') + ' es una factura: no se cambia ' + camb.join(', ') + ' automáticamente. Corrígela a mano en la app (Datos → Capturas) si corresponde.');
-        if (camb.length && w) w.push({ code: 'FACTURA_CAMBIADA', message: 'Cambiaste una factura (' + camb.join(', ') + '). Quedó anotado en el diario.' });
+        if (camb.length && w) w.push({ code: 'FACTURA_CAMBIADA', message: 'Cambiaste una factura (' + camb.join(', ') + '). Quedó anotado y su archivo sigue protegido: no se borra.' });
       }
       // 1.39: vehículo de la captura (archivo por vehículo). Tiene que ser del mismo cliente.
       if (!isEmpty_(row.equipo_id)) {
@@ -3183,11 +3183,12 @@ function vistaCatalogo_(ctx, p) {
   var venta = function (catId, v) { if (catId) (ventas[catId] || (ventas[catId] = [])).push(v); };
   activeRows_(ctx, 'PRESUPUESTO_ITEMS').forEach(function (it) {
     var ps = pss[it.presupuesto_id]; if (!ps || !it.catalogo_id) return;
-    venta(it.catalogo_id, { donde: ps.codigo, estado: ps.estado, fecha: localDate_(ps.publicado_en || ps.creado_en) || '', equipo: eqTxt(ps.equipo_id), precio_neto: isEmpty_(it.precio_unitario) ? null : Number(it.precio_unitario), cantidad: isEmpty_(it.cantidad) ? 1 : Number(it.cantidad), costo_neto: isEmpty_(it.costo_unitario) ? null : Number(it.costo_unitario) });
+    var coV = it.concepto_id ? cos[it.concepto_id] : null; // 1.48.1: vendido = autorizado y con su cobro vigente
+    venta(it.catalogo_id, { vendido: ps.estado === 'Autorizado' && !!coV, donde: ps.codigo, estado: ps.estado, fecha: localDate_(ps.publicado_en || ps.creado_en) || '', equipo: eqTxt(ps.equipo_id), precio_neto: isEmpty_(it.precio_unitario) ? null : Number(it.precio_unitario), cantidad: isEmpty_(it.cantidad) ? 1 : Number(it.cantidad), costo_neto: isEmpty_(it.costo_unitario) ? null : Number(it.costo_unitario) });
   });
   activeRows_(ctx, 'PEDIDOS').forEach(function (x) {
     var co = x.concepto_id ? cos[x.concepto_id] : null; if (!x.catalogo_id || !co || co.anulado === true || isEmpty_(co.monto_cliente)) return;
-    venta(x.catalogo_id, { donde: co.codigo + ' (cobro)', estado: co.etapa || '', fecha: localDate_(co.creado_en) || '', equipo: eqTxt(pedidoEquipo_(ctx, x)), cobrado: Number(co.monto_cliente), iva: co.iva || '', cantidad: isEmpty_(x.cantidad) ? null : Number(x.cantidad) });
+    venta(x.catalogo_id, { vendido: co.etapa === 'Confirmado', donde: co.codigo + ' (cobro)', estado: co.etapa || '', fecha: localDate_(co.creado_en) || '', equipo: eqTxt(pedidoEquipo_(ctx, x)), cobrado: Number(co.monto_cliente), iva: co.iva || '', cantidad: isEmpty_(x.cantidad) ? null : Number(x.cantidad) });
   });
   var items = activeRows_(ctx, 'CATALOGO').map(function (c) {
     var pv = provs[c.proveedor_id] || {};
@@ -3275,8 +3276,9 @@ function catalogoTexto_(ctx) {
     L.push('### ' + celda(eq));
     porEq[eq].sort(function (a, b) { return a.h.fecha < b.h.fecha ? 1 : -1; }).forEach(function (x) {
       var vs = x.c.ventas.filter(function (s) { return s.equipo === eq; });
-      var vt = vs.map(function (s) { return s.donde + ' ' + (s.precio_neto !== null && s.precio_neto !== undefined ? 'neto ' + pesos(s.precio_neto) + ' c/u' : 'cobrado ' + pesos(s.cobrado) + (s.iva ? ' (' + s.iva + ')' : '')) + (s.estado ? ' · ' + s.estado : ''); }).join('; ');
-      L.push('- ' + x.h.fecha + ' · ' + celda(x.c.proveedor) + ' · ' + x.h.tipo + (x.h.origen ? ' ' + x.h.origen : '') + ' · ' + celda(x.c.descripcion, 60) + ' [' + x.c.codigo + (x.c.codigo_original ? ' · OEM ' + celda(x.c.codigo_original) : '') + '] · costo neto ' + pesos(x.h.costo_neto) + ' / con IVA ' + pesos(x.h.costo_con_iva) + (vt ? ' → vendido: ' + vt : ' → sin venta registrada') + (x.h.documento ? ' · ' + celda(x.h.documento, 50) : ''));
+      var txtV = function (l) { return l.map(function (s) { return s.donde + ' ' + (s.precio_neto !== null && s.precio_neto !== undefined ? 'neto ' + pesos(s.precio_neto) + ' c/u' : 'cobrado ' + pesos(s.cobrado) + (s.iva ? ' (' + s.iva + ')' : '')) + (s.estado ? ' · ' + s.estado : ''); }).join('; '); };
+      var vt = txtV(vs.filter(function (s) { return s.vendido; })), ct = txtV(vs.filter(function (s) { return !s.vendido; }));
+      L.push('- ' + x.h.fecha + ' · ' + celda(x.c.proveedor) + ' · ' + x.h.tipo + (x.h.origen ? ' ' + x.h.origen : '') + ' · ' + celda(x.c.descripcion, 60) + ' [' + x.c.codigo + (x.c.codigo_original ? ' · OEM ' + celda(x.c.codigo_original) : '') + '] · costo neto ' + pesos(x.h.costo_neto) + ' / con IVA ' + pesos(x.h.costo_con_iva) + (vt ? ' → vendido: ' + vt : ' → sin venta registrada') + (ct ? ' (cotizado al cliente, sin vender: ' + ct + ')' : '') + (x.h.documento ? ' · ' + celda(x.h.documento, 50) : ''));
     });
   });
   return L.join('\n') + '\n';
@@ -4464,6 +4466,16 @@ function portalNovedades_(ctx, base, next, desde) {
     else if (x.esperada && x.esperada !== y.esperada) add('Nueva fecha estimada de ' + x.articulo + ': ' + dia(x.esperada) + '.');
   });
   if (base.compras && !next.compras) add('Las compras dejan de mostrarse.', true);
+  // 1.48.1: lo que se quita, con su nombre. Es interno: no va en el mensaje al cliente.
+  if (next.compras) { var nC = ids(next.compras); (base.compras || []).forEach(function (x) { if (!nC[x.id]) add('Se quita la compra: ' + x.articulo + '.', true); }); }
+  var nP = ids(next.presupuesto_ids);
+  (base.presupuesto_ids || []).forEach(function (id) { if (!nP[id]) { var q = getRow_(ctx, 'PRESUPUESTOS', id); add('Se quita el presupuesto ' + (q ? q.codigo + ' "' + q.titulo + '"' : '') + '.', true); } });
+  [['historial_ids', 'el historial de '], ['mantencion_ids', 'la mantención de ']].forEach(function (k) {
+    var n = ids(next[k[0]]); (base[k[0]] || []).forEach(function (id) { if (!n[id] && nE[id]) add('Se quita ' + k[1] + nom(nE[id]) + '.', true); });
+  });
+  if (base.solicitar && !next.solicitar) add('Ya no podrá pedir trabajos desde el portal.', true);
+  if (String((base.cliente || {}).nombre || '') !== String((next.cliente || {}).nombre || '')) add('Cambia el nombre que ve el cliente.', true);
+  next.equipos.forEach(function (e) { if (bE[e.id] && stableJson_(bE[e.id]) !== stableJson_(e)) add('Cambian los datos de ' + nom(e) + '.', true); });
   if (next.cuenta && !base.cuenta) add('Ya puedes ver tu estado de cuenta.');
   else if (base.cuenta && !next.cuenta) add('El estado de cuenta deja de mostrarse.', true);
   else if (next.cuenta) {
@@ -6305,9 +6317,17 @@ function capturaDesdeNombre_(ctx, nombre, mime) {
  * el trabajo Pagado y Revisado. Se espera CAPTURA_DIAS_ARCHIVAR desde el último cambio (de la captura o del trabajo).
  */
 var CAPTURA_DIAS_ARCHIVAR = 7;
+/** 1.48.1: ¿el título lo escribió una persona? No lo es si está vacío o si es el nombre del archivo. */
+function tituloPropio_(c) {
+  var t = String(c.titulo || '').trim().toLowerCase(), n = String(c.archivo_nombre || '').trim().toLowerCase();
+  if (!t) return false;
+  return !(n && (t === n || t === n.slice(0, 80) || t === n.replace(/\.[a-z0-9]{1,5}$/, '') || t === n.slice(0, 200)));
+}
 function capturaEsFactura_(ctx, c) {
   if (c.tipo === 'Factura emitida' || c.tipo === 'Factura recibida') return true;
-  return activeRows_(ctx, 'GASTOS').some(function (g) { return g.captura_id === c.id && g.documento === 'Factura'; });
+  // 1.48.1: si alguna vez fue factura (el cambio de tipo queda en RECTIFICACIONES), sigue siendo un documento que se guarda.
+  if (c.codigo && rows_(ctx, 'RECTIFICACIONES').some(function (r) { return r.tabla === 'CAPTURAS' && r.campo === 'tipo' && (r.registro_id === c.codigo || r.registro_id === c.id) && /^Factura /.test(String(r.valor_anterior || '')); })) return true;
+  return rows_(ctx, 'GASTOS').some(function (g) { return g.captura_id === c.id && g.documento === 'Factura'; });
 }
 function capturaConsolidadaDesde_(ctx, c) {
   if (c.estado !== 'Procesada') return null;
@@ -6429,9 +6449,15 @@ function paqueteImagenes_(ctx, pq, reg) {
     var generico = function (t) { return !t || t === 'Foto' || t === 'Documento' || t === 'Video' || t === 'Audio'; };
     var tipo = im.tipo || (!generico(previo.tipo) ? previo.tipo : '') || (/^video\//.test(info.mime) ? 'Video' : /^image\//.test(info.mime) ? 'Foto' : 'Documento');
     var res = { archivo_id: im.archivo_id, nombre: info.nombre, descripcion: im.descripcion || '', tipo: tipo, trabajo: tr ? tr.codigo : '', cliente: cliId ? (getRow_(ctx, 'CLIENTES', cliId) || {}).codigo || '' : '', captura: ya ? ya.codigo : '(nueva)' };
+    var propio = ya && tituloPropio_(ya), otro = propio && im.descripcion && String(im.descripcion).trim() !== String(ya.titulo).trim();
+    if (otro) { res.titulo = ya.titulo; res.titulo_conservado = true; }
     if (!reg) return res;
     var datos = { estado: 'Procesada', paquete_id: reg.id, tipo: tipo };
-    if (im.descripcion) datos.titulo = String(im.descripcion).slice(0, 200);
+    // 1.48.1: si la captura ya tiene un título propio, se respeta (el del archivo sí se reemplaza) y la descripción va a notas.
+    if (im.descripcion && !propio) datos.titulo = String(im.descripcion).slice(0, 200);
+    if (otro) {
+      if (String(ya.notas || '').indexOf(String(im.descripcion)) < 0) datos.notas = [ya.notas, 'IA: ' + im.descripcion].filter(function (x) { return !isEmpty_(x); }).join('\n').slice(0, 5000);
+    }
     if (cliId) datos.cliente_id = cliId;
     if (tr) datos.trabajo_id = tr.id;
     if (eqId) datos.equipo_id = eqId;
@@ -6649,6 +6675,7 @@ TxStore.prototype.commit = function (meta) {
     if (pub) publicoAplicar_(pub.real, pub.ops);
     return [];
   }
+  if (this.base.confirmarFrescas) { var tbs = {}; cambios.forEach(function (c) { tbs[c.tabla] = true; }); this.base.confirmarFrescas(Object.keys(tbs)); } // 1.48.1
   var asiento = (meta && this.base.journalBegin) ? this.base.journalBegin({ op_id: meta.op_id, huella: meta.huella, usuario: meta.usuario, accion: meta.accion, cambios: cambios, publico: pub ? pub.ops : null }) : null;
   try {
     aplicarCambios_(this.base, cambios, false);
@@ -6982,7 +7009,8 @@ function handleInner_(ctx, action, p) {
     case 'portal_acceso_revocar': return portalAccesoRevocar_(ctx, p);
     case 'portal_acceso_rol': return portalAccesoRol_(ctx, p);
     case 'directos': return vistaDirectos_(ctx, p);
-    case 'directo_preparar': return directoPreparar_(ctx, p);
+    case 'directo_preparar':
+      var dp = directoPreparar_(ctx, p); if (p.con_lista === true) dp.data.lista = vistaDirectos_(ctx, { cliente_id: dp.data.cliente_id }).data; return dp; // 1.48.1
     case 'directo_ver_como': return directoVerComo_(ctx, p);
     case 'directo_enviar': return directoEnviar_(ctx, p);
     case 'directo_cortar': return directoCortar_(ctx, p);
@@ -7912,11 +7940,13 @@ function estadoRecordatorio(btn, estado){
     .then(function(){ toast(estado === 'Hecho' ? 'Listo.' : 'Descartado.'); cerrarHoja(); cargar(); }).catch(function(){ btn.disabled = false; });
 }
 
-function abrirHoja(titulo, html, id){
+function abrirHoja(titulo, html, id, arriba){
   HOJA_ID = id || null; HOJA_PEDIDA = id || null;
   if (String(id || '').indexOf('ficha:') !== 0) vistaCerrar('ficha'); // 1.17 (R2-4) / 1.17.1 (R3-2): la ficha ya no está a la vista
   $('sheetTitle').textContent = titulo; $('sheetBody').innerHTML = html;
   $('sheet').className = 'sheet on'; $('sheetBack').className = 'sheet-back on';
+  // 1.48.1: arriba = se abre desde el principio, con el foco en el título (para hojas cuyo estado va primero).
+  if (arriba) { $('sheet').scrollTop = 0; $('sheetBody').scrollTop = 0; $('sheetTitle').setAttribute('tabindex', '-1'); $('sheetTitle').style.outline = 'none'; $('sheetTitle').focus({ preventScroll: true }); return; }
   var f = $('sheetBody').querySelector('button, input, select, textarea'); if (f) f.focus();
 }
 var HOJA_ID = null, HOJA_PEDIDA = null;
@@ -8736,7 +8766,7 @@ function abrirPortal(clienteId){
       '<button class="btn big ghost" type="button" data-act="ps-lista-cli" data-id="' + esc(clienteId) + '">Presupuestos del cliente</button>' +
       (listo ? '<button class="btn big ghost" type="button" data-act="po-ver" data-id="' + esc(clienteId) + '">👁 Ver como cliente (lo que ve hoy)</button><button class="btn big ghost" type="button" data-act="po-pausar">Volver a preparación</button><button class="btn big danger" type="button" data-act="po-revocar">Revocar enlace</button>' : '') + '</div>' +
       '<div class="block" id="poAcc" style="margin-top:12px">Cargando personas con acceso…</div>';
-    abrirHoja('Portal · ' + S.portal.nombre, h);
+    abrirHoja('Portal · ' + S.portal.nombre, h, null, true);
     cargarAccesosPortal(clienteId);
     var t = function(){ $('poCtaOp').style.display = $('poCta').checked ? '' : 'none'; }; $('poCta').addEventListener('change', t); t();
   }).catch(function(){});
@@ -8793,8 +8823,8 @@ function abrirRevocarPortal(){
 
 /* ───── 1.45: enlaces directos (sin portal): preparar → ver igual que el cliente → enviar ───── */
 var DIR = { d: null, form: null };
-function abrirDirectos(clienteId, luego){
-  return call('directos', { cliente_id: clienteId }).then(function(r){
+function abrirDirectos(clienteId, luego, lista){
+  return (lista ? Promise.resolve({ data: lista }) : call('directos', { cliente_id: clienteId })).then(function(r){
     DIR.d = r.data;
     if (luego) { luego(r.data); return; }
     var d = r.data;
@@ -8868,7 +8898,7 @@ function prepararDirecto(btn){
   var b = { cliente_id: DIR.d.cliente.id, para_nombre: $('edPara').value.trim(), equipo_id: $('edEq').value, modo: val('edModo'), dias: Number($('edDias').value), presupuesto_id: $('edPsSel').value,
     incluye_cuenta: !!($('edCuenta') && $('edCuenta').checked), nota_cliente: $('edNota').value.trim(), cobro: Array.prototype.map.call(document.querySelectorAll('.edCc:checked'), function(c){ return c.value; }).join(','),
     pide: pide, pide_saldo: pide && hecho === 'saldo', pide_cobros: pide && hecho === 'cobros' ? Array.prototype.map.call(document.querySelectorAll('.edCo:checked'), function(c){ return c.value; }) : [],
-    pide_repuestos: pide ? montoEd('edRep') : 0, pide_repuestos_texto: $('edRepT').value.trim(), pide_otro: pide ? montoEd('edOtro') : 0, pide_otro_texto: $('edOtroT').value.trim(), op_id: opId() };
+    pide_repuestos: pide ? montoEd('edRep') : 0, pide_repuestos_texto: $('edRepT').value.trim(), pide_otro: pide ? montoEd('edOtro') : 0, pide_otro_texto: $('edOtroT').value.trim(), con_lista: true, op_id: opId() };
   if (DIR.form.id) b.id = DIR.form.id;
   if (!b.para_nombre) { toast('Escribe para quién es.', 'err'); return; }
   btn.disabled = true;
@@ -8878,7 +8908,7 @@ function prepararDirecto(btn){
       abrirHoja('Revisar ' + x.codigo, '<p style="margin-top:0">Aún no se envía. Ábrelo y mira exactamente lo que verá <b>' + esc(x.para_nombre) + '</b>.</p>' +
         (r.warnings || []).map(function(w){ return '<div class="block" style="border-color:#E9A41B;background:#FFF6DD">⚠ ' + esc(w.message) + '</div>'; }).join('') + filaDirecto(x) +
         '<button class="btn ghost" type="button" data-act="ed-lista" data-id="' + esc(x.cliente_id) + '">Ver todos los enlaces</button>');
-    });
+    }, x.lista);
   }).catch(function(){ btn.disabled = false; });
 }
 function verDirecto(id, btn){
@@ -9759,7 +9789,10 @@ function abrirArticulo(id){
       '' + botonesMargen(String(CAT.margen || '').replace(',', '.'), 'class="i" id="catMargen"', 'cat-mg') + '<label class="f"><span>Cantidad</span><input class="i" id="catCant" inputmode="decimal" value="1"></label><div id="catCalc" class="s"></div></div>';
   } else h += '<div class="block"><p class="s" style="margin:0">Sin precio registrado. Cárgalo desde la factura o cotización (IA o Datos → Precios).</p></div>';
   if (x.historial.length) h += '<div class="block"><h3>Historial de precios</h3><ul style="margin:0;padding-left:18px">' + x.historial.map(function(p){ return '<li class="s">' + esc(fmtFecha(p.fecha)) + ' · ' + esc(p.tipo) + (p.origen ? ' ' + esc(p.origen) : '') + (p.equipo ? ' · para ' + esc(p.equipo) : '') + ' · lista ' + pesos(p.precio_lista) + ' ' + esc(p.base) + (p.descuento_pct ? ' − ' + esc(p.descuento_pct) + ' %' : '') + ' → ' + pesos(p.costo_neto) + ' neto / ' + pesos(p.costo_con_iva) + ' con IVA' + (p.documento ? ' · ' + esc(p.documento) : '') + '</li>'; }).join('') + '</ul></div>';
-  if (x.ventas && x.ventas.length) h += '<div class="block"><h3>Vendido al cliente</h3><ul style="margin:0;padding-left:18px">' + x.ventas.map(function(s){ return '<li class="s">' + esc(s.donde) + (s.fecha ? ' · ' + esc(fmtFecha(s.fecha)) : '') + (s.equipo ? ' · ' + esc(s.equipo) : '') + ' · ' + (s.precio_neto !== null && s.precio_neto !== undefined ? pesos(s.precio_neto) + ' neto c/u' : pesos(s.cobrado) + ' cobrado' + (s.iva ? ' (' + esc(s.iva) + ')' : '')) + (s.estado ? ' · ' + esc(s.estado) : '') + '</li>'; }).join('') + '</ul></div>';
+  [['Vendido al cliente', true], ['Cotizado al cliente (sin vender)', false]].forEach(function(gr){
+      var vs = (x.ventas || []).filter(function(s){ return !!s.vendido === gr[1]; }); if (!vs.length) return;
+      h += '<div class="block"><h3>' + gr[0] + '</h3><ul style="margin:0;padding-left:18px">' + vs.map(function(s){ return '<li class="s">' + esc(s.donde) + (s.fecha ? ' · ' + esc(fmtFecha(s.fecha)) : '') + (s.equipo ? ' · ' + esc(s.equipo) : '') + ' · ' + (s.precio_neto !== null && s.precio_neto !== undefined ? pesos(s.precio_neto) + ' neto c/u' : pesos(s.cobrado) + ' cobrado' + (s.iva ? ' (' + esc(s.iva) + ')' : '')) + (s.estado ? ' · ' + esc(s.estado) : '') + '</li>'; }).join('') + '</ul></div>';
+  });
   h += '<button class="btn ghost" type="button" data-act="cat-volver">Volver al catálogo</button>';
   abrirHoja(x.descripcion, h);
   if (u) {
@@ -9840,7 +9873,7 @@ function validarPaquete(btn, archivo, revisarDecisiones){
     var total = PQ.paquete && PQ.paquete.operaciones ? PQ.paquete.operaciones.length : null;
     var h = '<div class="block"><h3>' + esc(d.fuente) + '</h3><p class="s" style="margin:0;color:var(--acero)">' + (PQ.archivo ? 'Bandeja: ' + esc(PQ.archivo.nombre) + ' · ' : '') + (d.autor_ia ? 'Armado por ' + esc(d.autor_ia) + ' · ' : '') + d.resultados.length + (total ? ' de ' + total : '') + ' operaciones revisadas</p></div>';
     if (!d.valido) h += '<div class="block" style="border-color:var(--freno)"><h3 style="color:var(--freno)">No se puede aplicar</h3><p style="margin:0">' + esc(d.error.message) + '</p><p class="s" style="margin:8px 0 0;color:var(--acero)">Pídele a la IA que corrija esa operación y vuelve a pegar el paquete.</p></div>';
-    if (d.imagenes && d.imagenes.length) h += '<div class="block"><h3>🖼 Imágenes (' + d.imagenes.length + ')</h3><p class="s" style="margin:0 0 6px;color:var(--acero)">Quedan como capturas Procesadas' + (d.imagenes[0].trabajo ? ' del trabajo ' + esc(d.imagenes[0].trabajo) : '') + '. Al cerrar la cuenta pasan al Archivo EG del vehículo.</p><ul style="margin:0;padding-left:18px">' + d.imagenes.map(function(x){ return '<li>' + esc(x.tipo) + ' · ' + esc(x.descripcion || x.nombre) + ' <span class="s" style="color:var(--acero)">(' + esc(x.captura) + (x.trabajo ? ' · ' + esc(x.trabajo) : x.cliente ? ' · ' + esc(x.cliente) : '') + ')</span></li>'; }).join('') + '</ul></div>';
+    if (d.imagenes && d.imagenes.length) h += '<div class="block"><h3>🖼 Imágenes (' + d.imagenes.length + ')</h3><p class="s" style="margin:0 0 6px;color:var(--acero)">Quedan como capturas Procesadas' + (d.imagenes[0].trabajo ? ' del trabajo ' + esc(d.imagenes[0].trabajo) : '') + '. Al cerrar la cuenta pasan al Archivo EG del vehículo.</p><ul style="margin:0;padding-left:18px">' + d.imagenes.map(function(x){ return '<li>' + esc(x.tipo) + ' · ' + esc(x.descripcion || x.nombre) + ' <span class="s" style="color:var(--acero)">(' + esc(x.captura) + (x.trabajo ? ' · ' + esc(x.trabajo) : x.cliente ? ' · ' + esc(x.cliente) : '') + ')</span>' + (x.titulo_conservado ? '<br><span class="s">Se conserva tu título "' + esc(x.titulo) + '"; esta descripción va a notas.</span>' : '') + '</li>'; }).join('') + '</ul></div>';
     if (d.dudas && d.dudas.length) h += '<div class="block" style="border-color:#E9C46A;background:#FFF6DD"><h3>Dudas que dejó la IA</h3><ul style="margin:0;padding-left:18px">' + d.dudas.map(function(x){ return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div>';
     var nuevos = d.resultados.filter(function(x){ return x.resultado === 'Nuevo'; }).length;
     var modif = d.resultados.filter(function(x){ return x.resultado === 'Modificado'; }).length;
