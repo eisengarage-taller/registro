@@ -3188,7 +3188,8 @@ function vistaCatalogo_(ctx, p) {
   activeRows_(ctx, 'PRESUPUESTO_ITEMS').forEach(function (it) {
     var ps = pss[it.presupuesto_id]; if (!ps || !it.catalogo_id) return;
     var coV = it.concepto_id ? cos[it.concepto_id] : null; // 1.48.1: vendido = autorizado y con su cobro vigente
-    venta(it.catalogo_id, { vendido: ps.estado === 'Autorizado' && !!coV, donde: ps.codigo, estado: ps.estado, fecha: localDate_(ps.publicado_en || ps.creado_en) || '', equipo: eqTxt(ps.equipo_id), precio_neto: isEmpty_(it.precio_unitario) ? null : Number(it.precio_unitario), cantidad: isEmpty_(it.cantidad) ? 1 : Number(it.cantidad), costo_neto: isEmpty_(it.costo_unitario) ? null : Number(it.costo_unitario) });
+    var cobV = !!coV && coV.etapa === 'Confirmado'; // 1.49.1 (H05): anular un cobro desde la app lo deja en etapa Anulado, sin borrar la fila
+    venta(it.catalogo_id, { vendido: ps.estado === 'Autorizado' && cobV, donde: ps.codigo, estado: ps.estado + (coV && !cobV ? ' · cobro ' + coV.etapa : ''), fecha: localDate_(ps.publicado_en || ps.creado_en) || '', equipo: eqTxt(ps.equipo_id), precio_neto: isEmpty_(it.precio_unitario) ? null : Number(it.precio_unitario), cantidad: isEmpty_(it.cantidad) ? 1 : Number(it.cantidad), costo_neto: isEmpty_(it.costo_unitario) ? null : Number(it.costo_unitario) });
   });
   activeRows_(ctx, 'PEDIDOS').forEach(function (x) {
     var co = x.concepto_id ? cos[x.concepto_id] : null; if (!x.catalogo_id || !co || co.anulado === true || isEmpty_(co.monto_cliente)) return;
@@ -3678,6 +3679,7 @@ function mantencionContenido_(ctx, e) {
   // 1.49: todas las veces que se hizo cada ítem (hechos) y el último km y horas conocidos (uso), para la tabla del cliente.
   var hechos = {}, uso = {}, lectura = function (k, valor, fecha, aprox, propio) {
     if (valor === null || !fecha || (uso[k] && (uso[k].fecha > fecha || (uso[k].fecha === fecha && uso[k].n >= valor)))) return;
+    if (propio && uso[k] && uso[k].n > valor) return; // 1.49.1: lo que informa el cliente no baja la última lectura (dejaría la mantención en verde)
     uso[k] = { n: valor, fecha: fecha }; if (aprox) uso[k].aprox = true; if (propio) uso[k].propio = true;
   };
   var hecho = function (item, id, o) { var l = hechos[item] || (hechos[item] = {}); if (!l[id]) l[id] = o; };
@@ -4656,7 +4658,8 @@ var DIRECTO_REPUESTOS = 'Compra de repuestos (anticipo, se rinde con boletas y f
  * tipo T cuyo código no se entrega a nadie; solo marca hasta cuándo se muestra. */
 var DIRECTO_PORTAL_TIPO = 'T';
 function directoTipo_(ed) { return ed.modo === 'Portal' ? DIRECTO_PORTAL_TIPO : DIRECTO_TIPO; }
-/** Solicitudes que se muestran hoy en el portal. Si pedía saldo o cobros y la cuenta cambió (ej. ya pagó), deja de mostrarse. */
+/** Solicitudes que se muestran hoy en el portal. Si pedía saldo o cobros y la cuenta cambió (ej. ya pagó), deja de mostrarse y no
+ *  vuelve aunque el saldo llegue al mismo monto por otro cobro (1.49.1). */
 function transferenciasPortal_(ctx, clienteId) {
   var ahora = now_(ctx);
   return activeRows_(ctx, 'ENLACES_DIRECTOS').filter(function (x) { return x.cliente_id === clienteId && x.modo === 'Portal' && x.estado === 'Enviado' && String(x.vence_en) > ahora && !directoCuentaCambio_(ctx, x); })
@@ -4680,6 +4683,16 @@ function directoMonto_(v, nombre) {
   var n = Number(v);
   if (!(n >= 0) || Math.round(n) !== n || n > 1e9) fail_('VALOR_INVALIDO', nombre + ': escribe un monto en pesos, sin decimales ni negativos.');
   return n;
+}
+function directoDeCuenta_(linea) { return linea.tipo === 'saldo' || linea.tipo === 'cobro'; }
+/**
+ * 1.49.1 (R49-01): foto de lo que respalda una solicitud: cobrado y pagado del cliente y lo pendiente de cada cobro pedido.
+ * Mirar solo el saldo no basta: puede ser el mismo con otros cobros o después de pagar.
+ */
+function directoBase_(ctx, clienteId, ids) {
+  var ce = vistaControlEconomico_(ctx, { cliente_id: clienteId }).data, cobros = {};
+  (ids || []).forEach(function (id) { var x = (ce.conceptos || []).filter(function (y) { return y.concepto_id === id; })[0]; cobros[id] = x ? x.por_cubrir : null; });
+  return { cobrado: ce.totales.cobrado_confirmado, pagado: ce.totales.pagado_confirmado, cobros: cobros };
 }
 /** Líneas de la solicitud (los montos de lo ya realizado los calcula el servidor, no la pantalla). null = no pide dinero. */
 function directoSolicitud_(ctx, c, p) {
@@ -4710,14 +4723,16 @@ function directoSolicitud_(ctx, c, p) {
     lineas.push({ tipo: 'otro', texto: t, monto: otro });
   }
   if (!lineas.length) fail_('SIN_MONTO', 'Elegiste solicitar una transferencia, pero no hay ningún monto. Marca qué incluir o elige "No pedir dinero".');
-  return { lineas: lineas };
+  var sol = { lineas: lineas };
+  if (lineas.some(directoDeCuenta_)) sol.base = directoBase_(ctx, c.id, p.pide_saldo === true ? [] : ids); // 1.49.1: interno, no se publica
+  return sol;
 }
 function directoContenido_(ctx, ed, sol) {
   var c = getRow_(ctx, 'CLIENTES', ed.cliente_id);
   var cuenta = ed.incluye_cuenta === true ? cuentaContenido_(ctx, c, '') : null, cobro = cobroPublico_(ctx, ed.cobro);
   if (cuenta) cuenta.cobro = [];
   return { formato: DIRECTO_FORMATO, codigo: ed.codigo, modo: ed.modo, para: ed.para_nombre, fecha: today_(ctx), nota: ed.nota_cliente || '',
-    vehiculo: vehiculoPublico_(getRow_(ctx, 'EQUIPOS', ed.equipo_id)), presupuesto_id: ed.presupuesto_id || '', cuenta: cuenta, solicitud: sol, cobro: cobro, taller: TALLER_PUBLICO, _cliente: ed.cliente_id };
+    vehiculo: vehiculoPublico_(getRow_(ctx, 'EQUIPOS', ed.equipo_id)), presupuesto_id: ed.presupuesto_id || '', cuenta: cuenta, solicitud: sol ? { lineas: sol.lineas } : null, cobro: cobro, taller: TALLER_PUBLICO, _cliente: ed.cliente_id };
 }
 /** Crea el enlace en preparación, o corrige uno que aún no se envía. No genera código para el cliente. */
 function directoPreparar_(ctx, p) {
@@ -4820,8 +4835,10 @@ function directoEnviar_(ctx, p) {
 }
 function directoSys_(ctx, id, cambios, motivo) { ctx._directoAccion = true; try { return sysUpdate_(ctx, 'ENLACES_DIRECTOS', id, cambios, motivo); } finally { ctx._directoAccion = false; } }
 function directoCuentaCambio_(ctx, ed) {
-  var usa = ed.incluye_cuenta === true; try { usa = usa || JSON.parse(ed.solicitud || '{"lineas":[]}').lineas.some(function (x) { return x.tipo === 'saldo' || x.tipo === 'cobro'; }); } catch (e) { usa = true; }
+  var usa = ed.incluye_cuenta === true, base = null; try { var sol = JSON.parse(ed.solicitud || '{"lineas":[]}'); base = sol.base || null; usa = usa || sol.lineas.some(directoDeCuenta_); } catch (e) { usa = true; }
   if (!usa) return false;
+  if (base) { var hoy = directoBase_(ctx, ed.cliente_id, Object.keys(base.cobros || {})); return hoy.cobrado === null || stableJson_(hoy) !== stableJson_(base); }
+  // Sin foto (solo la copia de la cuenta, o preparado antes de la 1.49.1): se compara el saldo.
   var s = directoSaldo_(ctx, ed.cliente_id); return s === null || isEmpty_(ed.saldo_cliente) || Number(ed.saldo_cliente) !== s;
 }
 function directoCortar_(ctx, p) {
@@ -4883,7 +4900,7 @@ function vistaWeb_(ctx, p) {
     var o = clone_(s); delete o._fila;
     try { o.equipos = s.equipos ? JSON.parse(s.equipos) : []; } catch (e) { o.equipos = []; }
     o.datos = webDatos_(s); // 1.49
-    if (s.tipo === SOL_HECHO) { var pe = getRow_(ctx, 'PENDIENTES', o.datos.pendiente_id); o.pendiente = pe ? { codigo: pe.codigo, descripcion: pe.descripcion, estado: pe.estado, abierto: pendienteVigente_(pe) } : null; }
+    if (s.tipo === SOL_HECHO) { var pe = getRow_(ctx, 'PENDIENTES', o.datos.pendiente_id); o.pendiente = pe ? Object.assign({ codigo: pe.codigo, descripcion: pe.descripcion, estado: pe.estado, abierto: pe.anulado !== true && pendienteVigente_(pe), version: pe.version }, hechoRevisar_(ctx, s, o.datos, pe)) : null; }
     var c = clientes[s.recurso_id];
     o.cliente = c ? { id: c.id, codigo: c.codigo, nombre: c.nombre } : null;
     return o;
@@ -4950,18 +4967,82 @@ function solicitudVehiculo_(ctx, p) {
   pub.solicitudGuardar(s.id, { estado: 'Convertida', estado_en: now_(ctx), estado_por: ctx.user.correo, trabajo: v.row.codigo, datos: '' });
   return { data: { id: s.id, estado: 'Convertida', equipo_id: v.row.id, codigo: v.row.codigo, nombre: v.row.nombre_corto, nuevo: v.nuevo }, warnings: v.warnings };
 }
-/** El cliente dijo que ya lo hizo y administración lo confirma: el pendiente se cierra. No se registra como trabajo del taller. */
+/** Número para un mensaje: 59000 → 59.000 · 125.5 → 125,5 */
+function numTexto_(n) { var p = String(n).split('.'); return p[0].replace(/\B(?=(\d{3})+(?!\d))/g, '.') + (p[1] ? ',' + p[1] : ''); }
+function pendienteItem_(pe) { return pe.item_mantencion || 'Mantención'; }
+function pendienteObjetivo_(o) {
+  return [isEmpty_(o.km) ? '' : numTexto_(o.km) + ' km', isEmpty_(o.horas) ? '' : numTexto_(o.horas) + ' horas', isEmpty_(o.fecha) ? '' : 'el ' + String(o.fecha).split('-').reverse().join('-')].filter(Boolean).join(' o ') || 'sin fecha ni km';
+}
+/** Otras próximas abiertas del mismo ítem y vehículo. */
+function proximasAbiertas_(ctx, equipoId, item, menosId) {
+  return activeRows_(ctx, 'PENDIENTES').filter(function (x) {
+    return x.id !== menosId && x.equipo_id === equipoId && pendienteItem_(x) === item && (!isEmpty_(x.item_mantencion) || x.tipo === 'Mantención') && pendienteVigente_(x) && (!isEmpty_(x.objetivo_km) || !isEmpty_(x.objetivo_horas) || !isEmpty_(x.objetivo_fecha));
+  });
+}
+function proximaTexto_(x) { return x.codigo + ' (' + pendienteObjetivo_({ km: x.objetivo_km, horas: x.objetivo_horas, fecha: x.objetivo_fecha }) + ')'; }
+/**
+ * 1.49.1 (R49-03): lo que el cliente informó contra lo que el pendiente dice hoy.
+ * bloquea = ya no es la misma mantención (otro ítem u otro vehículo). avisos = hay que verlo antes de confirmar.
+ */
+function hechoRevisar_(ctx, s, d, pe) {
+  var out = { bloquea: '', avisos: [] };
+  if (!pe || pe.anulado === true || !pendienteVigente_(pe) || pe.cliente_id !== s.recurso_id) return out;
+  var eqS = {}; try { eqS = (JSON.parse(s.equipos || '[]') || [])[0] || {}; } catch (e) { eqS = {}; }
+  var e = getRow_(ctx, 'EQUIPOS', pe.equipo_id), dif = [];
+  if (d.item && d.item !== pendienteItem_(pe)) dif.push('el cliente avisó por ' + d.item + ' y ahora dice ' + pendienteItem_(pe));
+  if (eqS.id && eqS.id !== pe.equipo_id) dif.push('era de ' + (eqS.nombre || 'otro vehículo') + ' y ahora es de ' + (e ? e.nombre_corto : 'otro vehículo'));
+  if (dif.length) { out.bloquea = 'El pendiente ' + pe.codigo + ' cambió después del aviso: ' + dif.join('; ') + '. No se puede cerrar desde aquí: revísalo en el vehículo y descarta esta solicitud.'; return out; }
+  var ob = d.objetivo, hoyO = { km: isEmpty_(pe.objetivo_km) ? '' : Number(pe.objetivo_km), horas: isEmpty_(pe.objetivo_horas) ? '' : Number(pe.objetivo_horas), fecha: pe.objetivo_fecha || '' };
+  if (ob) {
+    var antes = { km: isEmpty_(ob.km) ? '' : Number(ob.km), horas: isEmpty_(ob.horas) ? '' : Number(ob.horas), fecha: ob.fecha || '' };
+    if (stableJson_(antes) !== stableJson_(hoyO)) out.avisos.push('Cambió cuándo tocaba: cuando el cliente avisó decía ' + pendienteObjetivo_(antes) + ' y ahora dice ' + pendienteObjetivo_(hoyO) + '. Si ya lo dejaste para la próxima vez, no confirmes: se cerraría esa.');
+  }
+  var uso = e ? mantencionContenido_(ctx, e).uso : {}, f = d.fecha || today_(ctx);
+  [['km', ' km'], ['horas', ' horas']].forEach(function (k) {
+    var u = uso[k[0]]; if (isEmpty_(d[k[0]]) || !u || !(Number(d[k[0]]) < u.n) || u.fecha > f) return;
+    out.avisos.push('El cliente informó ' + numTexto_(d[k[0]]) + k[1] + ', menos que los ' + numTexto_(u.n) + k[1] + ' que ya había el ' + String(u.fecha).split('-').reverse().join('-') + '. Si confirmas queda anotado así, pero los colores siguen con la lectura mayor.');
+  });
+  return out;
+}
+/** Próxima mantención que se deja al confirmar. Devuelve los datos listos para PENDIENTES, o null si no se pidió. */
+function hechoProxima_(px) {
+  if (!px || (isEmpty_(px.km) && isEmpty_(px.horas) && isEmpty_(px.fecha))) return null;
+  var o = {}, num = function (v, entero, nombre) { var n = Number(v); if (!(n > 0) || (entero && Math.floor(n) !== n)) fail_('VALOR_INVALIDO', nombre + ' de la próxima: escribe un número mayor que cero' + (entero ? ', sin decimales.' : '.')); return n; };
+  if (!isEmpty_(px.km)) o.objetivo_km = num(px.km, true, 'Km');
+  if (!isEmpty_(px.horas)) o.objetivo_horas = num(px.horas, false, 'Horas');
+  if (!isEmpty_(px.fecha)) o.objetivo_fecha = px.fecha;
+  return o;
+}
+/**
+ * El cliente dijo que ya lo hizo y administración lo confirma: el pendiente se cierra. No se registra como trabajo del taller.
+ * 1.49.1: con p.proxima deja también la siguiente, en el mismo guardado (las dos cosas o ninguna), y no la repite si ya hay una.
+ */
 function solicitudHecho_(ctx, p) {
-  var pub = webPublico_(ctx), s = solicitudAbierta_(pub, p.id, SOL_HECHO), d = webDatos_(s), pe = getRow_(ctx, 'PENDIENTES', d.pendiente_id), w = [];
+  var pub = webPublico_(ctx), s = solicitudAbierta_(pub, p.id, SOL_HECHO), d = webDatos_(s), pe = getRow_(ctx, 'PENDIENTES', d.pendiente_id), w = [], prox = hechoProxima_(p.proxima), nueva = null;
   if (pe && pe.cliente_id !== s.recurso_id) fail_('CLIENTE_DISTINTO', 'Ese pendiente ahora es de otro cliente: descarta la solicitud.');
   if (pe && pe.anulado !== true && pendienteVigente_(pe)) {
+    var rev = hechoRevisar_(ctx, s, d, pe);
+    if (rev.bloquea) fail_('PENDIENTE_CAMBIO', rev.bloquea);
+    if (!isEmpty_(p.version) && Number(p.version) !== Number(pe.version)) fail_('PENDIENTE_CAMBIO', 'El pendiente ' + pe.codigo + ' cambió mientras lo revisabas. Vuelve a abrir la solicitud.');
+    if (rev.avisos.length && p.avisos_vistos !== true) fail_('REVISAR', rev.avisos.join(' ') + ' Vuelve a abrir la solicitud para confirmarlo.');
     var cambios = { estado: 'Resuelto', fecha_cierre: d.fecha || today_(ctx), motivo_cierre: 'Lo hizo el cliente por su cuenta (informado desde el portal)', cierre_cliente: true };
     if (!isEmpty_(d.km)) cambios.cierre_km = Number(d.km);
     if (!isEmpty_(d.horas)) cambios.cierre_horas = Number(d.horas);
     w = updateRow_(ctx, 'PENDIENTES', pe.id, pe.version, cambios, { opId: p.op_id, motivo: 'Informado por el cliente desde el portal', fuente: 'Portal del cliente', noRect: true }).warnings;
-  } else w.push({ code: 'YA_CERRADO', message: 'Ese pendiente ya estaba cerrado: solo se marcó la solicitud como revisada.' });
+    if (prox) {
+      var item = pendienteItem_(pe), hay = proximasAbiertas_(ctx, pe.equipo_id, item, pe.id);
+      if (hay.length) w.push({ code: 'PROXIMA_YA_EXISTE', message: 'No se agregó otra próxima: ya está anotada ' + hay.map(proximaTexto_).join(', ') + '. Si cambió, corrígela en el vehículo.' });
+      else {
+        var ins = insertRow_(ctx, 'PENDIENTES', Object.assign({ equipo_id: pe.equipo_id, tipo: 'Mantención', descripcion: 'Próxima: ' + item }, isEmpty_(pe.item_mantencion) ? {} : { item_mantencion: pe.item_mantencion }, prox), { opId: p.op_id + '#px' });
+        nueva = ins.row.codigo; w = w.concat(ins.warnings);
+      }
+    }
+  } else {
+    var otras = pe ? proximasAbiertas_(ctx, pe.equipo_id, pendienteItem_(pe), pe.id) : [];
+    w.push({ code: 'YA_CERRADO', message: 'Ese pendiente ya estaba cerrado: solo se marcó la solicitud como revisada.' + (otras.length ? ' Ya hay una próxima: ' + otras.map(proximaTexto_).join(', ') + '.' : '') + (prox ? ' No se agregó la próxima que escribiste' + (otras.length ? '.' : ': si falta, agrégala en el vehículo.') : '') });
+  }
   pub.solicitudGuardar(s.id, { estado: 'Convertida', estado_en: now_(ctx), estado_por: ctx.user.correo, trabajo: pe ? pe.codigo : '', datos: '' });
-  return { data: { id: s.id, estado: 'Convertida', codigo: pe ? pe.codigo : '' }, warnings: w };
+  return { data: { id: s.id, estado: 'Convertida', codigo: pe ? pe.codigo : '', proxima: nueva || '' }, warnings: w };
 }
 function respuestaEstado_(ctx, p) {
   var pub = webPublico_(ctx);
@@ -7785,8 +7866,13 @@ function aprobarRegistro(id, btn){
   var b = { nombre: $('arNombre').value.trim(), cliente_id: $('arCli').value, cliente_nombre: $('arCliNom').value.trim(), tipo_cliente: $('arTipo').value, rol: $('arRol').value, nivel: $('arNivel').value, crear_vehiculo: $('arVeh').checked };
   if (b.nombre.length < 2) { toast('Escribe el nombre.', 'err'); return; }
   if (b.crear_vehiculo) { b.vehiculo = leerVehWeb(); if (!b.vehiculo.marca || !b.vehiculo.modelo) { toast('Escribe la marca y el modelo, o desmarca "Crear este vehículo".', 'err'); return; } }
-  var x = ACC.pedidos[id] || {}, cn = b.cliente_id && x.coincide && x.coincide.cliente_id === b.cliente_id;
-  if (cn && !confirm('Vas a darle acceso al portal de ' + x.coincide.cliente + '. ¿Confirmaste que es esa persona?')) return;
+  // 1.49.1 (R49-02): ligar a un cliente que ya existe siempre se confirma, con todo a la vista.
+  if (b.cliente_id) {
+    var x = ACC.pedidos[id] || {}, co = x.coincide, c = (S.clientes || []).filter(function(y){ return y.cliente_id === b.cliente_id; })[0] || {}, eqs = (c.equipos || []).map(function(e){ return [e.nombre_corto, e.patente].filter(Boolean).join(' '); });
+    if (!confirm('Vas a darle acceso a ' + b.nombre + ' al portal de:\n\n' + (c.codigo ? c.codigo + ' · ' : '') + (c.nombre || '') + (eqs.length ? '\nVehículos: ' + eqs.slice(0, 5).join(', ') + (eqs.length > 5 ? ' y ' + (eqs.length - 5) + ' más' : '') : '') +
+      '\nRol: ' + b.rol + '\nVerá: ' + (b.rol === 'Titular' ? 'Todo' : b.nivel) + (b.crear_vehiculo ? '\nSe agrega: ' + [b.vehiculo.marca, b.vehiculo.modelo, b.vehiculo.patente].filter(Boolean).join(' ') : '') +
+      (co && co.cliente_id !== b.cliente_id ? '\n\nOJO: esa patente está registrada a nombre de OTRO cliente: ' + co.cliente + ' (' + co.codigo + ').' : !co ? '\n\nLa patente no confirma que sea este cliente.' : '') + '\n\n¿Confirmaste que es esa persona?')) return;
+  }
   resolverAcceso(id, 'aprobar', b, btn);
 }
 function accesoPedidoHtml(x, franja){
@@ -8201,7 +8287,7 @@ function abrirTrabajo(id, reintento){
     h += '<div class="block"><h3>Nuevo pendiente del vehículo</h3><label class="f"><span>Qué queda por hacer</span><input class="i" id="pDesc" placeholder="Ej. cambiar correa en la próxima visita"></label>' +
       '<label class="f"><span>Objetivo o condición</span><input class="i" id="pObj" placeholder="Ej. a los 110.000 km"></label>' +
       '<label class="f"><span>Ítem de mantención (sale como "próxima" en el resumen del cliente)</span><select class="i" id="pItem">' + options(L.items_mantencion || [], '', '—') + '</select></label>' +
-      '<div class="row2"><label class="f"><span>A los (km)</span><input class="i" id="pKm" inputmode="numeric" placeholder="Ej. 110000"></label><label class="f"><span>O a las (horas de uso)</span><input class="i" id="pHoras" inputmode="numeric" placeholder="Ej. 2500"></label></div><label class="f"><span>O en fecha</span><input class="i" id="pFecha" type="date"></label>' +
+      '<div class="row2"><label class="f"><span>A los (km)</span><input class="i" id="pKm" inputmode="numeric" placeholder="Ej. 110000"></label><label class="f"><span>O a las (horas de uso)</span><input class="i" id="pHoras" inputmode="decimal" placeholder="Ej. 2500"></label></div><label class="f"><span>O en fecha</span><input class="i" id="pFecha" type="date"></label>' +
       (isAdmin() ? '<label class="f inline" style="gap:8px"><input type="checkbox" id="pVis"> Visible para el técnico asignado</label>' : '') + '<button class="btn" data-act="guardar-pendiente" data-id="' + esc(id) + '" data-eq="' + esc(x.equipo.id) + '">Guardar pendiente</button></div>';
     if (det.length){
       h += '<div class="block"><h3>Detalle registrado</h3><ul style="margin:0;padding-left:18px">' + det.map(function(d){
@@ -8266,12 +8352,12 @@ function guardarDetalle(trabajoId, btn){
 function guardarPendiente(trabajoId, equipoId, btn){
   var desc = $('pDesc').value.trim();
   if (!desc) return toast('Describe el pendiente.', 'err');
+  var pkm = leerLectura('pKm'), phr = leerLectura('pHoras', true); if (pkm === null || phr === null) return; // 1.49.1
   btn.disabled = true;
   var datosP = { equipo_id: equipoId, trabajo_origen_id: trabajoId, descripcion: desc, objetivo: $('pObj').value.trim() };
-  var pkm = $('pKm') ? $('pKm').value.replace(/\D/g, '') : '';
   if ($('pItem') && $('pItem').value) datosP.item_mantencion = $('pItem').value;
-  if (pkm) datosP.objetivo_km = Number(pkm);
-  var phr = $('pHoras') ? $('pHoras').value.replace(/\D/g, '') : ''; if (phr) datosP.objetivo_horas = Number(phr); // 1.49
+  if (pkm) datosP.objetivo_km = pkm;
+  if (phr) datosP.objetivo_horas = phr; // 1.49
   if ($('pFecha') && $('pFecha').value) datosP.objetivo_fecha = $('pFecha').value;
   if (datosP.item_mantencion && !datosP.tipo) datosP.tipo = 'Mantención';
   if ($('pVis') && $('pVis').checked) datosP.visible_tecnico = true;
@@ -8965,23 +9051,27 @@ function crearSolVehiculo(id, btn){
 }
 /* 1.49: el cliente dice que ya lo hizo: administración confirma, se cierra el pendiente y, si quieres, se deja la próxima. */
 function abrirSolHecho(id){
-  var s = solicitudDe(id); if (!s) return; var pe = s.pendiente, d = s.datos || {}, pr = pe && pe.abierto;
+  var s = solicitudDe(id); if (!s) return; var pe = s.pendiente, d = s.datos || {}, blo = pe && pe.bloquea, avi = (pe && pe.avisos) || [], pr = pe && pe.abierto && !blo; // 1.49.1
   abrirHoja('Confirmar que está hecho', '<p style="margin:0 0 8px;white-space:pre-wrap">' + esc(s.mensaje) + '</p>' + (pe ? '<p class="s">Pendiente ' + esc(pe.codigo) + ' · ' + esc(pe.descripcion) + ' · ' + esc(pe.estado) + '</p>' : '') +
-    '<p class="s" style="color:var(--acero)">' + (pr ? 'Se cierra el pendiente. En su mantención aparece como hecho por el cliente, no como trabajo del taller.' : 'Ese pendiente ya estaba cerrado: solo se marca la solicitud como revisada.') + '</p>' +
-    (pr ? '<div class="block"><h3>¿Cuándo toca la próxima? (opcional)</h3><div class="row2"><label class="f"><span>A los (km)</span><input class="i" id="shKm" inputmode="numeric" placeholder="' + (d.km !== '' && d.km != null ? 'Lo hizo a los ' + esc(d.km) : '') + '"></label><label class="f"><span>O a las (horas de uso)</span><input class="i" id="shHr" inputmode="numeric"></label></div><label class="f"><span>O en fecha</span><input class="i" id="shFe" type="date"></label></div>' : '') +
-    '<button class="btn big go" type="button" data-act="sol-hecho-ok" data-id="' + esc(id) + '">Confirmar</button>');
+    (blo ? '<div class="block" style="border-left:5px solid var(--ambar,#e8a317)"><b>Cambió desde que avisó</b><p style="margin:6px 0 0">' + esc(blo) + '</p></div><button class="btn big danger" type="button" data-act="sol-descartar" data-id="' + esc(id) + '">Descartar solicitud</button>' : '') +
+    (pr && avi.length ? '<div class="block" style="border-left:5px solid var(--ambar,#e8a317)"><b>⚠ Revisa antes de confirmar</b>' + avi.map(function(a){ return '<p style="margin:6px 0 0">' + esc(a) + '</p>'; }).join('') + '</div>' : '') +
+    (blo ? '' : '<p class="s" style="color:var(--acero)">' + (pr ? 'Se cierra el pendiente. En su mantención aparece como hecho por el cliente, no como trabajo del taller.' : 'Ese pendiente ya estaba cerrado: solo se marca la solicitud como revisada.') + '</p>') +
+    (pr ? '<div class="block"><h3>¿Cuándo toca la próxima? (opcional)</h3><div class="row2"><label class="f"><span>A los (km)</span><input class="i" id="shKm" inputmode="numeric" placeholder="' + (d.km !== '' && d.km != null ? 'Lo hizo a los ' + esc(d.km) : '') + '"></label><label class="f"><span>O a las (horas de uso)</span><input class="i" id="shHr" inputmode="decimal" placeholder="' + (d.horas !== '' && d.horas != null ? 'Lo hizo a las ' + esc(numEditor(d.horas)) : '') + '"></label></div><label class="f"><span>O en fecha</span><input class="i" id="shFe" type="date"></label></div>' : '') +
+    (blo ? '' : '<button class="btn big go" type="button" data-act="sol-hecho-ok" data-id="' + esc(id) + '">' + (pr && avi.length ? 'Confirmar igual' : 'Confirmar') + '</button>'));
 }
 function confirmarSolHecho(id, btn){
-  var s = solicitudDe(id), d = s.datos || {}, n = function(i){ return $(i) ? $(i).value.replace(/\D/g, '') : ''; }, km = n('shKm'), hr = n('shHr'), fe = $('shFe') ? $('shFe').value : '', eq = (s.equipos[0] || {}).id;
+  var s = solicitudDe(id), pe = s.pendiente || {}, km = leerLectura('shKm'), hr = leerLectura('shHr', true), fe = $('shFe') ? $('shFe').value : ''; if (km === null || hr === null) return;
   btn.disabled = true;
-  call('solicitud_hecho', { id: id, op_id: opId() }).then(function(r){
+  // 1.49.1 (R49-05): cerrar y dejar la próxima van juntos en el servidor: se guardan las dos cosas o ninguna.
+  var p = { id: id, op_id: opId(), version: pe.version, avisos_vistos: !!(pe.avisos || []).length };
+  if (km || hr || fe) p.proxima = { km: km, horas: hr, fecha: fe };
+  call('solicitud_hecho', p).then(function(r){
     s.estado = 'Convertida'; s.trabajo = r.data.codigo; if (S.tab === 'web') pintarWeb();
-    if (!(km || hr || fe) || !eq) return null;
-    var p = { equipo_id: eq, tipo: 'Mantención', descripcion: 'Próxima: ' + (d.item || 'Mantención') };
-    if (d.item && d.item !== 'Mantención') p.item_mantencion = d.item;
-    if (km) p.objetivo_km = Number(km); if (hr) p.objetivo_horas = Number(hr); if (fe) p.objetivo_fecha = fe;
-    return call('crear', { tabla: 'PENDIENTES', datos: p, op_id: opId() }).then(function(){ return true; }, function(){ toast('Se confirmó, pero no se pudo guardar la próxima: agrégala en el vehículo.', 'err'); return false; });
-  }).then(function(prox){ cerrarHoja(); if (prox !== false) toast('Confirmado.' + (prox ? ' La próxima quedó anotada.' : '')); cargar(); porHacer(true); }).catch(function(){ btn.disabled = false; });
+    var av = (r.warnings || []).filter(function(w){ return w.code === 'YA_CERRADO' || w.code === 'PROXIMA_YA_EXISTE'; });
+    if (av.length) abrirHoja('Solicitud revisada', av.map(function(w){ return '<div class="block">' + esc(w.message) + '</div>'; }).join(''));
+    else { cerrarHoja(); toast('Confirmado.' + (r.data.proxima ? ' La próxima quedó anotada.' : '')); }
+    cargar(); porHacer(true);
+  }).catch(function(){ btn.disabled = false; });
 }
 function abrirDescartar(id){
   abrirHoja('Descartar solicitud', '<label class="f"><span>Motivo *</span><input class="i" id="sdMotivo" placeholder="Ej. duplicada, spam, no es de nuestro rubro"></label><button class="btn big danger" type="button" data-act="sol-descartar-ok" data-id="' + esc(id) + '">Descartar</button>');
@@ -9312,6 +9402,14 @@ function nuevoPresupuesto(titulo){
 /* P-4 (1.10.1): números en el editor. Se muestran con coma decimal y sin separador de miles; al leer se acepta
    "1,5", "1.5", "12.500" (miles) y "1.234,5". */
 function numEditor(v){ return v == null || v === '' ? '' : String(v).replace('.', ','); }
+/* 1.49.1 (R49-04): km u horas escritos a mano. '' = vacío, null = no sirve (y lo avisa). El punto separa miles; las horas aceptan
+   decimales con coma o punto. "1,250" no se adivina: puede ser 1250 o 1,25. */
+function leerLectura(i, horas){
+  var el = $(i), t = el ? el.value.replace(/\s/g, '') : ''; if (!t) return '';
+  var bien = /^(\d{1,3}(\.\d{3})+|\d{1,7})$/.test(t) || (horas && /^((\d{1,3}(\.\d{3})+|\d{1,7}),\d{1,2}|\d{1,7}\.\d{1,2})$/.test(t));
+  if (bien) return leerNumEditor(t);
+  toast('No entiendo "' + t + '". ' + (horas ? 'Escribe las horas así: 1250 o 125,5.' : 'Escribe los km sin decimales: 125000 o 125.000.'), 'err'); el.focus(); return null;
+}
 function leerNumEditor(v){
   v = String(v == null ? '' : v).trim().replace(/\s/g, '');
   if (v === '') return '';
