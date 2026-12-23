@@ -7641,8 +7641,8 @@ function api(action, payload){
   if (DEMO) return Promise.resolve(DemoApi.call(action, payload));
   // Con llave de acceso no se manda el token de Google (salvo para sacar la llave).
   var usarLlave = S.acceso && action !== 'acceso_abrir';
-  var body = JSON.stringify({ action: action, payload: payload, id_token: usarLlave ? null : S.token, sesion: usarLlave ? S.acceso : null });
-  var t0 = Date.now();
+  var body = JSON.stringify({ action: action, payload: payload, id_token: usarLlave ? null : S.token, sesion: usarLlave ? S.acceso : null, ctx_luego: true });
+  var t0 = Date.now(), callado = action === 'contextos_al_dia', gs = GEN.s;
   function intento(n, ocupado){
     ocupado = ocupado || 0;
     return fetch(APP_CONFIG.API_URL, { method:'POST', headers:{ 'Content-Type':'text/plain;charset=utf-8' }, body: body, redirect:'follow' })
@@ -7650,9 +7650,10 @@ function api(action, payload){
       .then(function(r){ anotarTiempo(action, Date.now() - t0, r && r.ms, n, r && r.ok === false ? ((r.error && r.error.code) || 'ERROR') : null);
         // 1.46: el servidor atiende un guardado por turno. "Ocupado" = no hizo nada: se espera y se repite con el mismo op_id.
         if (r && r.ok === false && r.error && r.error.code === 'OCUPADO' && ocupado < 3) {
-          if (!ocupado) toast('Se está guardando otra cosa. Espero mi turno y sigo solo…', 'warn');
+          if (!ocupado && !callado) toast('Se está guardando otra cosa. Espero mi turno y sigo solo…', 'warn');
           return new Promise(function(res){ setTimeout(res, 1500 * (ocupado + 1)); }).then(function(){ return intento(n, ocupado + 1); });
         }
+        if (r && r.ctx_pend && gs === GEN.s) contextosLuego();
         return r; })
       .catch(function(e){
         // Reintento con el mismo op_id: el servidor no lo aplica dos veces.
@@ -7661,8 +7662,21 @@ function api(action, payload){
         return { ok:false, error:{ code:'RED', message:'Sin conexión con el servidor. Revisa la señal y reintenta.' } };
       });
   }
-  return intento(1);
+  VUELO++;
+  return intento(1).then(function(r){ VUELO--; return r; }, function(e){ VUELO--; throw e; });
 }
+/* ───── 1.51: el archivo de contexto para la IA se rehace aparte, un rato después del último guardado ─────
+ * El servidor responde apenas el cambio quedó guardado y verificado, y anota qué archivos faltan. Si la app se cierra antes,
+ * los rehace el proceso del servidor que corre cada 10 minutos. */
+var VUELO = 0, CTX_T = null, CTX_ESPERA = 10000;
+function contextosLuego(ms){ clearTimeout(CTX_T); CTX_T = setTimeout(contextosAlDia, ms || CTX_ESPERA); }
+function contextosAlDia(yaSale){
+  clearTimeout(CTX_T); CTX_T = null;
+  if (DEMO || !(S.acceso || S.token)) return;
+  if (VUELO > 0 && yaSale !== true) return contextosLuego(CTX_ESPERA / 2); // no se pone delante de lo que estás haciendo
+  api('contextos_al_dia', {}).then(function(r){ if (r && r.ok && r.data && r.data.quedan > 0) contextosLuego(CTX_ESPERA / 2); });
+}
+document.addEventListener('visibilitychange', function(){ if (document.visibilityState === 'hidden' && CTX_T) contextosAlDia(true); });
 /* ───── 1.15 velocidad: tiempos medidos y lecturas guardadas en el equipo ───── */
 var TIEMPOS_KEY = 'eg_tiempos';
 function anotarTiempo(accion, total, servidor, intentos, error){
@@ -8495,7 +8509,7 @@ function estadoRecordatorio(btn, estado){
 }
 
 function abrirHoja(titulo, html, id, arriba){
-  HOJA_ID = id || null; HOJA_PEDIDA = id || null;
+  HOJA_ID = id || null; HOJA_PEDIDA = id || null; HOJA_N++;
   if (String(id || '').indexOf('ficha:') !== 0) vistaCerrar('ficha'); // 1.17 (R2-4) / 1.17.1 (R3-2): la ficha ya no está a la vista
   $('sheetTitle').textContent = titulo; $('sheetBody').innerHTML = html;
   $('sheet').className = 'sheet on'; $('sheetBack').className = 'sheet-back on';
@@ -8503,20 +8517,29 @@ function abrirHoja(titulo, html, id, arriba){
   if (arriba) { $('sheet').scrollTop = 0; $('sheetBody').scrollTop = 0; $('sheetTitle').setAttribute('tabindex', '-1'); $('sheetTitle').style.outline = 'none'; $('sheetTitle').focus({ preventScroll: true }); return; }
   var f = $('sheetBody').querySelector('button, input, select, textarea'); if (f) f.focus();
 }
-var HOJA_ID = null, HOJA_PEDIDA = null;
-function cerrarHoja(){ HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; if (PE && PE.alVolver) refrescarEditor(); /* 1.49 */ }
+var HOJA_ID = null, HOJA_PEDIDA = null, HOJA_N = 0; // HOJA_N (1.51): cambia cada vez que se abre o cierra una hoja
+function cerrarHoja(){ HOJA_N++; HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; if (PE && PE.alVolver) refrescarEditor(); /* 1.49 */ }
 
 /* 1.47: del vehículo a sus trabajos abiertos y de vuelta. */
 function trabajosAbiertos(f){ return f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion !== 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; }); }
 function volverHtml(equipoId){ return S.volverEq && S.volverEq === equipoId ? '<button class="btn ghost" type="button" data-act="ficha" data-id="' + esc(equipoId) + '" style="margin-bottom:12px">← Volver al vehículo</button>' : ''; }
-function abrirTrabajo(id, reintento){
+/** 1.51: después de guardar algo del trabajo: primero se ve el trabajo al día y la lista de atrás se actualiza sola.
+ * Si mientras guardaba cerraste la hoja o abriste otra, no se vuelve a abrir encima. */
+function volverAlTrabajo(id, n, campo){
+  var ver = HOJA_N === n;
+  if (ver && $(campo)) $(campo).value = ''; // ya está guardado: si la hoja no se alcanza a rehacer, no se puede guardar dos veces
+  cargar().catch(function(){});
+  return ver ? abrirTrabajo(id, false, n) : null;
+}
+function abrirTrabajo(id, reintento, n){
   var x = (S.inicio.trabajos || []).filter(function(y){ return y.trabajo.id === id; })[0];
   if (!x) { // recién creado en otro equipo, o la lista quedó vieja: se actualiza una vez
     if (reintento) { toast('Ese trabajo ya no está entre los abiertos.', 'err'); return; }
     cargar().then(function(){ abrirTrabajo(id, true); }).catch(function(){}); return;
   }
   var t = x.trabajo, abierta = S.inicio.sesion_abierta, live = abierta && abierta.trabajo_id === id;
-  call('ficha', { equipo_id: x.equipo.id }).then(function(r){
+  return call('ficha', { equipo_id: x.equipo.id }).then(function(r){
+    if (n !== undefined && HOJA_N !== n) return; // 1.51
     var f = r.data, det = [];
     f.trabajos.forEach(function(tt){ if (tt.trabajo.id === id) det = tt.detalle; });
     var mine = f.trabajos.filter(function(tt){ return tt.trabajo.id === id; })[0];
@@ -8600,14 +8623,14 @@ function dictar(){
 function guardarDetalle(trabajoId, btn){
   var desc = $('dDesc').value.trim();
   if (!desc) return toast('Escribe o dicta la descripción.', 'err');
-  btn.disabled = true;
+  btn.disabled = true; var hojaN = HOJA_N;
   var datos = { trabajo_id: trabajoId, tipo: $('dTipo').value, componente: $('dComp').value.trim(), descripcion: desc, cantidad: $('dCant').value.replace(',', '.'), unidad: $('dUni').value };
   if ($('dItem') && $('dItem').value) datos.item_mantencion = $('dItem').value;
   if ($('dVis') && $('dVis').checked) datos.visible_tecnico = true;
   var paso = fotoActual ? call('subir_foto', { trabajo_id: trabajoId, base64: fotoActual }).then(function(r){ datos.foto_url = r.data.url; }) : Promise.resolve();
   var op = opId();
   paso.then(function(){ return call('crear', { tabla:'DETALLE', datos: datos, op_id: op }); })
-    .then(function(){ toast('Detalle guardado.'); fotoActual = null; return cargar().then(function(){ abrirTrabajo(trabajoId); }); })
+    .then(function(){ toast('Detalle guardado.'); fotoActual = null; return volverAlTrabajo(trabajoId, hojaN, 'dDesc'); })
     .catch(function(){}).then(function(){ btn.disabled = false; });
 }
 
@@ -8615,7 +8638,7 @@ function guardarPendiente(trabajoId, equipoId, btn){
   var desc = $('pDesc').value.trim();
   if (!desc) return toast('Describe el pendiente.', 'err');
   var pkm = leerLectura('pKm'), phr = leerLectura('pHoras', true); if (pkm === null || phr === null) return; // 1.49.1
-  btn.disabled = true;
+  btn.disabled = true; var hojaN = HOJA_N;
   var datosP = { equipo_id: equipoId, trabajo_origen_id: trabajoId, descripcion: desc, objetivo: $('pObj').value.trim() };
   if ($('pItem') && $('pItem').value) datosP.item_mantencion = $('pItem').value;
   if (pkm) datosP.objetivo_km = pkm;
@@ -8624,7 +8647,7 @@ function guardarPendiente(trabajoId, equipoId, btn){
   if (datosP.item_mantencion && !datosP.tipo) datosP.tipo = 'Mantención';
   if ($('pVis') && $('pVis').checked) datosP.visible_tecnico = true;
   call('crear', { tabla:'PENDIENTES', datos: datosP, op_id: opId() })
-    .then(function(){ toast('Pendiente guardado.'); return cargar().then(function(){ abrirTrabajo(trabajoId); }); })
+    .then(function(){ toast('Pendiente guardado.'); return volverAlTrabajo(trabajoId, hojaN, 'pDesc'); })
     .catch(function(){}).then(function(){ btn.disabled = false; });
 }
 
