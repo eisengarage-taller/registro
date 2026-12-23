@@ -246,7 +246,7 @@ var CONTRACT = {
   /** Listas editables (hoja LISTAS). Se agregan filas sin cambiar la estructura; se desactivan, no se borran. */
   listas: {
     tipos_trabajo: ['Mantención', 'Cambio de aceite', 'Diagnóstico', 'Reparación', 'Electricidad', 'Revisión', 'Otro'],
-    actividades: ['Diagnóstico', 'Desarme', 'Reparación', 'Armado', 'Prueba', 'Mantención', 'Limpieza', 'Gestión de repuestos', 'Otro'],
+    actividades: ['Diagnóstico', 'Desarme', 'Reparación', 'Armado', 'Prueba', 'Mantención', 'Limpieza', 'Gestión de repuestos', 'Presupuesto', 'Otro'],
     motivos_pausa: ['Esperando repuesto', 'Almuerzo', 'Otro trabajo', 'Fin de jornada', 'Esperando autorización', 'Clima', 'Otro'],
     unidades: ['L', 'ml', 'kg', 'g', 'un', 'kit', 'juego', 'm', 'Nm', 'km', 'h'],
     tipos_vehiculo: ['Automóvil', 'Camioneta', 'SUV', 'Camión', 'Tracto camión', 'Maquinaria', 'Grúa horquilla', 'Moto', 'Otro'],
@@ -432,7 +432,8 @@ var CONTRACT = {
         { k: 'concepto_id', t: 'ref', ref: 'CONCEPTOS', d: 'Cobro que respalda esta sesión. Una sesión respalda un solo cobro.' },
         { k: 'estado', t: 'enum', e: 'estado_sesion', req: true, tec: 'r' },
         { k: 'motivo_pausa', t: 'lista', l: 'motivos_pausa', tec: 'w' },
-        { k: 'notas', t: 'long', tec: 'w' }
+        { k: 'notas', t: 'long', tec: 'w' },
+        { k: 'presupuesto_id', t: 'ref', ref: 'PRESUPUESTOS', d: '1.47: presupuesto en que se usó este tiempo (solo con actividad Presupuesto). Es tiempo interno: no se cobra solo ni lo ve el cliente.' }
       ]
     },
     DETALLE: {
@@ -1669,7 +1670,7 @@ var RULES_ = {
       if (!isEmpty_(row.prog_desde) && !isEmpty_(row.prog_hasta) && toMs_(row.prog_hasta) < toMs_(row.prog_desde)) fail_('FECHAS', 'La programación termina antes de empezar.');
       var pasaAEjecutado = row.estado_ejecucion === 'Ejecutado' && (!prev || prev.estado_ejecucion !== 'Ejecutado');
       if (pasaAEjecutado && prev) {
-        var abiertas = activeRows_(ctx, 'SESIONES').filter(function (s) { return s.trabajo_id === row.id && s.estado === 'Abierta'; });
+        var abiertas = activeRows_(ctx, 'SESIONES').filter(function (s) { return s.trabajo_id === row.id && s.estado === 'Abierta' && !esTiempoPs_(s); });
         if (abiertas.length) fail_('SESIONES_ABIERTAS', 'Hay ' + abiertas.length + ' sesión(es) abierta(s) en este trabajo. Ciérralas antes de marcarlo ejecutado.');
         if (isEmpty_(row.fecha_fin)) row.fecha_fin = now_(ctx);
       }
@@ -1707,6 +1708,7 @@ var RULES_ = {
       // 1.44C (H04): los minutos a cobrar no pueden ser negativos (descontarían de otras sesiones). 0 = no se cobra.
       if (!isEmpty_(row.min_facturables) && Number(row.min_facturables) < 0) fail_('VALOR_INVALIDO', 'Los minutos facturables no pueden ser negativos (usa 0 si no se cobra).');
       var trabajo = mustGet_(ctx, 'TRABAJOS', row.trabajo_id, 'Trabajo');
+      tiempoPsRegla_(ctx, row, prev);
       if (row.estado === 'Abierta') {
         if (isEmpty_(row.inicio)) fail_('REQUERIDO', 'Una sesión abierta necesita hora de inicio.');
         if (!isEmpty_(row.fin)) fail_('VALOR_INVALIDO', 'Una sesión abierta no tiene término.');
@@ -2270,7 +2272,9 @@ function sesionIniciar_(ctx, p) {
   }
   var trabajo = mustGet_(ctx, 'TRABAJOS', p.trabajo_id, 'Trabajo');
   if (trabajo.anulado === true || trabajo.estado_comercial === 'Anulado') fail_('ANULADO', 'El trabajo está anulado.');
-  if (trabajo.estado_ejecucion === 'Ejecutado') fail_('TRABAJO_CERRADO', 'El trabajo ya está ejecutado. Para seguir, crea un trabajo nuevo o reábrelo.');
+  // 1.47: contar el tiempo de un presupuesto no es trabajar en el vehículo: sirve con el trabajo ejecutado y no lo deja "En curso".
+  var esPs = p.actividad === ACT_PRESUPUESTO || !isEmpty_(p.presupuesto_id);
+  if (trabajo.estado_ejecucion === 'Ejecutado' && !esPs) fail_('TRABAJO_CERRADO', 'El trabajo ya está ejecutado. Para seguir, crea un trabajo nuevo o reábrelo.');
   if (isTecnico_(ctx) && !assigned_(ctx).trabajos[trabajo.id]) fail_('NO_PERMITIDO', 'Este trabajo no está asignado a ti.');
   var warnings = [];
   var abierta = openSessionOf_(ctx, uid);
@@ -2283,10 +2287,10 @@ function sesionIniciar_(ctx, p) {
   var at = now_(ctx);
   var res = insertRow_(ctx, 'SESIONES', {
     cliente_id: trabajo.cliente_id, trabajo_id: trabajo.id, usuario_id: uid, registrado_por: ctx.user.id,
-    actividad: p.actividad || '', modalidad: 'En vivo', dispositivo: p.dispositivo || '', fecha: localDate_(at),
+    actividad: p.actividad || '', presupuesto_id: p.presupuesto_id || '', modalidad: 'En vivo', dispositivo: p.dispositivo || '', fecha: localDate_(at),
     inicio: at, estado: 'Abierta', precision: ctx.precisionReloj === 'Informada' ? 'Informada' : 'Exacta'
   }, { system: true, opId: p.op_id });
-  if (trabajo.estado_ejecucion === 'Pendiente') {
+  if (trabajo.estado_ejecucion === 'Pendiente' && !esPs) {
     var ch = { estado_ejecucion: 'En curso' };
     if (isEmpty_(trabajo.fecha_inicio)) ch.fecha_inicio = at;
     sysUpdate_(ctx, 'TRABAJOS', trabajo.id, ch, 'Inicio de sesión');
@@ -2323,8 +2327,145 @@ function sesionPosterior_(ctx, p) {
     inicio: p.inicio || '', fin: p.fin || '', duracion_min: isEmpty_(p.inicio) ? p.duracion_min : '',
     fecha: p.fecha || '', precision: p.precision || 'Informada', estado: 'Cerrada', notas: p.notas || '', motivo_pausa: p.motivo_pausa || ''
   };
+  var avisos = [];
+  if (p.actividad === ACT_PRESUPUESTO || !isEmpty_(p.presupuesto_id)) {
+    d.actividad = p.actividad || ACT_PRESUPUESTO;
+    d.presupuesto_id = p.presupuesto_id || tiempoPsUnico_(ctx, trabajo.id);
+    avisos = tiempoPsSinCruces_(ctx, d);
+  }
   var res = insertRow_(ctx, 'SESIONES', d, { system: true, opId: p.op_id });
-  return { data: res.row, warnings: res.warnings };
+  return { data: res.row, warnings: avisos.length ? avisos.concat(res.warnings.filter(function (w) { return w.code !== 'SIN_HORARIO'; })) : res.warnings };
+}
+
+/* ───────────────────────── 1.47: tiempo de presupuesto (interno) ─────────────────────────
+ * Es una sesión con actividad "Presupuesto". Cuenta como costo del taller: no cambia el estado del trabajo, no aparece como
+ * "horas sin cobrar" y no se cobra con las horas del trabajo. Si Víctor quiere cobrarlo, lo agrega como ítem del presupuesto. */
+var ACT_PRESUPUESTO = 'Presupuesto';
+var NOTA_TIEMPO_PS = 'Tiempo de presupuesto:'; // comienzo de las notas del ítem que cobra ese tiempo
+function esTiempoPs_(s) { return s.actividad === ACT_PRESUPUESTO; }
+
+function tiempoPsRegla_(ctx, row, prev) {
+  var cambio = !prev || prev.actividad !== row.actividad || prev.presupuesto_id !== row.presupuesto_id || prev.trabajo_id !== row.trabajo_id || prev.concepto_id !== row.concepto_id;
+  if (!cambio) return;
+  if (!isEmpty_(row.presupuesto_id)) {
+    var ps = mustGet_(ctx, 'PRESUPUESTOS', row.presupuesto_id, 'Presupuesto');
+    if (ps.trabajo_id !== row.trabajo_id) fail_('VALOR_INVALIDO', 'El presupuesto ' + ps.codigo + ' es de otro trabajo.');
+    if (isEmpty_(row.actividad)) row.actividad = ACT_PRESUPUESTO;
+    if (!esTiempoPs_(row)) fail_('VALOR_INVALIDO', 'El tiempo ligado a un presupuesto lleva la actividad "' + ACT_PRESUPUESTO + '".');
+  }
+  if (!esTiempoPs_(row)) return;
+  if (isTecnico_(ctx) && !(prev && esTiempoPs_(prev))) fail_('NO_PERMITIDO', 'El tiempo de presupuestos lo lleva administración. Elige otra actividad.');
+  if (!isEmpty_(row.concepto_id)) fail_('TIEMPO_INTERNO', 'El tiempo de presupuesto es interno: si se cobra, va como ítem del presupuesto ("Cobrar este tiempo").');
+}
+/** El único presupuesto abierto del trabajo (para no dejar suelto el tiempo que llega sin decir de cuál es). */
+function tiempoPsUnico_(ctx, trabajoId) {
+  var l = activeRows_(ctx, 'PRESUPUESTOS').filter(function (x) { return x.trabajo_id === trabajoId && (x.estado === 'Borrador' || x.estado === 'Publicado'); });
+  return l.length === 1 ? l[0].id : '';
+}
+/**
+ * Tiempo informado después (por ejemplo, el que contó la IA en el chat): lo que ya estaba contado por el reloj de la app no se
+ * cuenta dos veces. Si se cruza, se guarda solo la diferencia, sin horario, y se avisa. Cambia d.
+ */
+function tiempoPsSinCruces_(ctx, d) {
+  if (isEmpty_(d.inicio) || isEmpty_(d.fin)) return [];
+  var a = toMs_(d.inicio), b = toMs_(d.fin), ya = 0;
+  if (a === null || b === null || b < a) return []; // la regla de sesiones da el error que corresponde
+  activeRows_(ctx, 'SESIONES').forEach(function (s) {
+    if (s.usuario_id !== d.usuario_id || s.estado === 'Anulada') return;
+    var o = sessionInterval_(s);
+    if (o) ya += Math.max(0, Math.min(b, o[1]) - Math.max(a, o[0]));
+  });
+  if (!ya) return [];
+  var total = Math.round((b - a) / 60000), queda = Math.max(0, Math.round((b - a - ya) / 60000));
+  d.notas = (d.notas ? d.notas + ' · ' : '') + 'Informado de ' + d.inicio + ' a ' + d.fin + ' (' + total + ' min); ' + (total - queda) + ' min ya estaban contados.';
+  d.fecha = localDate_(new Date(a).toISOString()); d.inicio = ''; d.fin = ''; d.duracion_min = queda;
+  if (d.precision === 'Exacta') d.precision = 'Informada';
+  return [{ code: 'TIEMPO_YA_CONTADO', message: 'De los ' + total + ' min de presupuesto, ' + (total - queda) + ' ya estaban contados por el reloj: se suman solo ' + queda + '.' }];
+}
+/** Al guardar un presupuesto, el tiempo de presupuesto de ese trabajo que aún no tenía presupuesto queda en este. */
+function tiempoPsLigar_(ctx, ps) {
+  var avisos = [];
+  activeRows_(ctx, 'SESIONES').filter(function (s) { return s.trabajo_id === ps.trabajo_id && esTiempoPs_(s) && isEmpty_(s.presupuesto_id) && s.estado !== 'Anulada'; }).forEach(function (s) {
+    try { sysUpdate_(ctx, 'SESIONES', s.id, { presupuesto_id: ps.id }, 'Tiempo del presupuesto ' + ps.codigo); }
+    catch (e) { if (!e || e.name !== 'AppError') throw e; avisos.push({ code: 'TIEMPO_SUELTO', message: 'El tiempo ' + s.codigo + ' no se pudo ligar a este presupuesto: ' + e.message }); }
+  });
+  return avisos;
+}
+/**
+ * Minutos y costo interno de una lista de sesiones. Las abiertas cuentan hasta "ahora" con el valor hora indicado.
+ * sin_tarifa = minutos de personas sin valor hora (no se pueden valorizar: el costo queda corto).
+ */
+function tiempoPsTotales_(sesiones, ahoraMs, valorAbierta) {
+  var r = { minutos: 0, costo: 0, sin_tarifa: 0 };
+  (sesiones || []).forEach(function (s) {
+    if (s.estado === 'Anulada') return;
+    var ab = s.estado === 'Abierta', min = ab ? Math.max(0, Math.floor((ahoraMs - Date.parse(s.inicio)) / 60000)) : Number(s.duracion_min) || 0;
+    var valor = isEmpty_(s.tarifa_valor) ? (ab ? valorAbierta : '') : s.tarifa_valor;
+    r.minutos += min;
+    if (isEmpty_(valor)) r.sin_tarifa += min; else r.costo += min * Number(valor) / 60;
+  });
+  r.costo = Math.round(r.costo);
+  return r;
+}
+/**
+ * Ganancia neta de un presupuesto antes del tiempo: lo necesario (en cada grupo, la opción más barata) o, si ya se autorizó,
+ * lo que el cliente aceptó. sin_costo = repuestos e insumos con precio y sin costo anotado (la ganancia sale inflada).
+ */
+function presupuestoGanancia_(items, aceptados) {
+  var van = items.filter(function (x) { return aceptados && presupuestoElegible_(x) ? aceptados.indexOf(x.id) >= 0 : !presupuestoElegible_(x); });
+  if (!aceptados) presupuestoGrupos_(items).forEach(function (g) {
+    if (!g.opcional) van.push(g.items.reduce(function (m, x) { return (Number(x.total) || 0) < (Number(m.total) || 0) ? x : m; }));
+  });
+  var r = { venta: 0, costo: 0, sin_costo: 0 };
+  van.forEach(function (x) {
+    var t = Number(x.total) || 0; r.venta += t;
+    if (!isEmpty_(x.costo_unitario)) r.costo += Number(x.costo_unitario) * (isEmpty_(x.cantidad) ? 1 : Number(x.cantidad));
+    else if (t > 0 && (x.tipo === 'Repuesto' || x.tipo === 'Insumo')) r.sin_costo++;
+  });
+  r.costo = Math.round(r.costo); r.ganancia = r.venta - r.costo;
+  return r;
+}
+/** Sesiones de presupuesto agrupadas por presupuesto, con el nombre de la persona (solo administración). */
+function tiempoPsPorPresupuesto_(ctx) {
+  var nombres = {}, por = {};
+  rows_(ctx, 'USUARIOS').forEach(function (u) { nombres[u.id] = u.nombre; });
+  activeRows_(ctx, 'SESIONES').forEach(function (s) {
+    if (isEmpty_(s.presupuesto_id) || !esTiempoPs_(s) || s.estado === 'Anulada') return;
+    (por[s.presupuesto_id] = por[s.presupuesto_id] || []).push({
+      id: s.id, codigo: s.codigo, version: s.version, trabajo_id: s.trabajo_id, presupuesto_id: s.presupuesto_id, usuario_id: s.usuario_id, persona: nombres[s.usuario_id] || '',
+      actividad: s.actividad, estado: s.estado, fecha: s.fecha, inicio: s.inicio, fin: s.fin, duracion_min: s.duracion_min, sin_horario: s.sin_horario === true, precision: s.precision, tarifa_valor: s.tarifa_valor
+    });
+  });
+  return por;
+}
+/** Resumen por mes: tiempo cotizando, presupuestos hechos y cuántos se aceptaron. */
+function vistaPresupuestosTiempo_(ctx, p) {
+  requireAdmin_(ctx);
+  var n = Math.floor(Number(isEmpty_(p.meses) ? 6 : p.meses));
+  if (!(n >= 1 && n <= 24)) fail_('VALOR_INVALIDO', 'Los meses deben estar entre 1 y 24.');
+  var hoy = today_(ctx), a = Number(hoy.slice(0, 4)), m = Number(hoy.slice(5, 7)), meses = [], por = {};
+  for (var i = 0; i < n; i++) {
+    var k = a + '-' + (m < 10 ? '0' : '') + m;
+    por[k] = { mes: k, minutos: 0, costo: 0, sin_tarifa: 0, hechos: 0, aceptados: 0, rechazados: 0, retirados: 0, esperando: 0, aceptado_neto: 0 };
+    meses.push(por[k]); if (--m < 1) { m = 12; a--; }
+  }
+  var ahora = toMs_(now_(ctx)), ses = {}, porPs = {};
+  activeRows_(ctx, 'SESIONES').forEach(function (s) {
+    if (!esTiempoPs_(s) || s.estado === 'Anulada') return;
+    var k = String(s.fecha).slice(0, 7); (ses[k] = ses[k] || []).push(s);
+    if (!isEmpty_(s.presupuesto_id)) (porPs[s.presupuesto_id] = porPs[s.presupuesto_id] || []).push(s);
+  });
+  meses.forEach(function (r) { var t = tiempoPsTotales_(ses[r.mes], ahora, ''); r.minutos = t.minutos; r.costo = t.costo; r.sin_tarifa = t.sin_tarifa; });
+  var conTiempo = 0, minutos = 0;
+  activeRows_(ctx, 'PRESUPUESTOS').forEach(function (ps) {
+    var r = por[String(localDate_(ps.creado_en) || '').slice(0, 7)];
+    if (!r) return;
+    r.hechos++;
+    if (ps.estado === 'Autorizado') { var items = presupuestoItems_(ctx, ps); r.aceptados++; r.aceptado_neto += presupuestoGanancia_(items, presupuestoAceptados_(ps, items) || []).venta; }
+    else if (ps.estado === 'Rechazado') r.rechazados++; else if (ps.estado === 'Retirado') r.retirados++; else r.esperando++;
+    if (porPs[ps.id]) { conTiempo++; minutos += tiempoPsTotales_(porPs[ps.id], ahora, '').minutos; }
+  });
+  return { data: { meses: meses, promedio_min: conTiempo ? Math.round(minutos / conTiempo) : null, con_tiempo: conTiempo }, warnings: [] };
 }
 
 /** Crea el cobro de mano de obra a partir de sesiones cerradas, sin cobrar dos veces. */
@@ -2341,6 +2482,7 @@ function conceptoDesdeSesiones_(ctx, p) {
   var warnings = [];
   sesiones.forEach(function (s) {
     if (s.trabajo_id !== trabajo.id) fail_('VALOR_INVALIDO', s.codigo + ' es de otro trabajo.');
+    if (esTiempoPs_(s)) fail_('TIEMPO_INTERNO', s.codigo + ' es tiempo de presupuesto (interno): si se cobra, va como ítem del presupuesto ("Cobrar este tiempo").');
     if (s.estado !== 'Cerrada' || s.anulado === true) fail_('VALOR_INVALIDO', s.codigo + ' no está cerrada.');
     if (!isEmpty_(s.concepto_id) && !(existente && s.concepto_id === existente.id)) fail_('DOBLE_COBRO', s.codigo + ' ya respalda otro cobro.');
     if (isEmpty_(s.min_facturables) && !p.usar_trabajados) fail_('REQUERIDO', s.codigo + ' no tiene minutos facturables. Defínelos o usa los trabajados.');
@@ -2895,7 +3037,8 @@ function vistaFicha_(ctx, p) {
       return {
         trabajo: project_(ctx, 'TRABAJOS', t),
         detalle: detalle.filter(function (d) { return d.trabajo_id === t.id && rowVisible_(ctx, 'DETALLE', d); }).map(function (d) { return project_(ctx, 'DETALLE', d); }),
-        horas: horasVisibles_(ctx, horasDe_(ses))
+        horas: horasVisibles_(ctx, horasDe_(ses.filter(function (s) { return !esTiempoPs_(s); }))),
+        presupuesto_min: isAdmin_(ctx) ? horasDe_(ses.filter(esTiempoPs_)).trabajados_min : 0
       };
     }),
     pendientes_vigentes: pend.filter(pendienteVigente_).map(function (x) { return project_(ctx, 'PENDIENTES', x); }),
@@ -3171,7 +3314,7 @@ function vistaCierre_(ctx, p) {
   var porTrabajo = {};
   activeRows_(ctx, 'SESIONES').forEach(function (s) {
     var t = tById[s.trabajo_id];
-    if (s.estado !== 'Cerrada' || !isEmpty_(s.concepto_id) || !t || t.estado_pago === 'No aplica') return;
+    if (s.estado !== 'Cerrada' || !isEmpty_(s.concepto_id) || !t || t.estado_pago === 'No aplica' || esTiempoPs_(s)) return;
     var g = porTrabajo[t.id] || (porTrabajo[t.id] = { trabajo_id: t.id, codigo: t.codigo, equipo_id: t.equipo_id, equipo: (equipos[t.equipo_id] || {}).nombre_corto || '', cliente_id: t.cliente_id, cliente: nombreCli(t.cliente_id), sesiones: 0, minutos: 0, ultima: '' });
     g.sesiones++; g.minutos += Number(s.duracion_min) || 0;
     if (String(s.fecha) > g.ultima) g.ultima = String(s.fecha);
@@ -3889,6 +4032,7 @@ function vistaPresupuestos_(ctx, p) {
     return (p.presupuesto_id ? x.id === p.presupuesto_id : true) && (p.trabajo_id ? x.trabajo_id === p.trabajo_id : true) && (p.cliente_id ? x.cliente_id === p.cliente_id : true);
   }).sort(function (a, b) { return String(a.creado_en) < String(b.creado_en) ? 1 : -1; });
   var catCod = {}; activeRows_(ctx, 'CATALOGO').forEach(function (c) { catCod[c.id] = c.codigo + ' · ' + c.descripcion; });
+  var tiempos = tiempoPsPorPresupuesto_(ctx);
   return { data: lista.map(function (ps) {
     var items = presupuestoItems_(ctx, ps);
     var costo = items.reduce(function (s, x) { return s + (isEmpty_(x.costo_unitario) ? 0 : Number(x.costo_unitario) * (Number(x.cantidad) || 1)); }, 0);
@@ -3896,7 +4040,8 @@ function vistaPresupuestos_(ctx, p) {
     return {
       presupuesto: ps, trabajo: { id: tr.id, codigo: tr.codigo, descripcion: tr.descripcion, estado_comercial: tr.estado_comercial },
       items: items.map(function (x) { var o = clone_(x); o.catalogo = catCod[x.catalogo_id] || ''; return o; }),
-      iva_pct: iva, totales: presupuestoTotales_(items, iva), costo_neto: Math.round(costo), huella: presupuestoHuellaRevision_(ctx, ps),
+      iva_pct: iva, totales: presupuestoTotales_(items, iva), costo_neto: Math.round(costo),
+      ganancia: presupuestoGanancia_(items, presupuestoAceptados_(ps, items)), tiempo: tiempos[ps.id] || [], huella: presupuestoHuellaRevision_(ctx, ps),
       url: enlaceUrl_(ctx, 'presupuesto', ps.enlace_codigo), respuestas: presupuestoRespuestas_(ctx, ps),
       sin_publicar: (function () { try { return presupuestoSinPublicar_(ctx, ps); } catch (e) { return false; } })()
     };
@@ -3940,6 +4085,8 @@ function presupuestoGuardar_(ctx, p) {
     if (x.presupuesto_id !== ps.id) fail_('VALOR_INVALIDO', 'El ítem ' + x.codigo + ' es de otro presupuesto.');
     if (x.anulado !== true) anularRow_(ctx, 'PRESUPUESTO_ITEMS', id, x.version, 'Quitado del presupuesto', p.op_id, 'App · Presupuesto');
   });
+  if (presupuestoItems_(ctx, ps).filter(function (x) { return String(x.notas || '').indexOf(NOTA_TIEMPO_PS) === 0; }).length > 1) fail_('DOBLE_COBRO', 'El tiempo de presupuesto está dos veces como ítem: deja uno solo.');
+  warnings = warnings.concat(tiempoPsLigar_(ctx, ps));
   if (!presupuestoItems_(ctx, ps).length) warnings.push({ code: 'SIN_ITEMS', message: 'El presupuesto no tiene ítems todavía.' });
   presupuestoGruposProblema_(presupuestoItems_(ctx, ps)).forEach(function (m) { warnings.push({ code: 'GRUPO', message: m + ' Así no se puede publicar.' }); });
   // Avisos repetidos (por ejemplo, el mismo "PUBLICADO" de cada ítem) se muestran una vez.
@@ -6583,6 +6730,12 @@ function handle_(ctx, action, p) {
   return res;
 }
 
+/** 1.47: qué dice el reloj aunque el trabajo ya no esté en la lista de abiertos (ej. un presupuesto de un trabajo terminado). */
+function sesionInfo_(ctx, s) {
+  var t = getRow_(ctx, 'TRABAJOS', s.trabajo_id) || {}, e = getRow_(ctx, 'EQUIPOS', t.equipo_id) || {};
+  return (e.nombre_corto || t.codigo || 'Trabajo') + ' · ' + String(t.descripcion || '').slice(0, 60);
+}
+
 function handleInner_(ctx, action, p) {
   switch (action) {
     case 'yo':
@@ -6594,6 +6747,8 @@ function handleInner_(ctx, action, p) {
           usuario: project_(ctx, 'USUARIOS', ctx.user), rol: rol_(ctx), version: CONTRACT.version,
           listas: listasActivas_(ctx), enums: CONTRACT.enums,
           sesion_abierta: abierta ? project_(ctx, 'SESIONES', abierta) : null,
+          sesion_info: abierta ? sesionInfo_(ctx, abierta) : '',
+          valor_hora: isAdmin_(ctx) ? (tarifaVigente_(ctx, ctx.user.id, '', today_(ctx)) || {}).valor_hora || '' : '',
           trabajos: vistaMisTrabajos_(ctx, {}).data,
           resumen: vistaResumen_(ctx, {}).data,
           recordatorios: recordatoriosPendientes_(ctx)
@@ -6633,6 +6788,7 @@ function handleInner_(ctx, action, p) {
     case 'limpieza': return vistaLimpieza_(ctx, p);
     case 'limpieza_lote': return limpiezaLote_(ctx, p);
     case 'presupuestos': return vistaPresupuestos_(ctx, p);
+    case 'presupuestos_tiempo': return vistaPresupuestosTiempo_(ctx, p);
     case 'presupuesto_guardar': return presupuestoGuardar_(ctx, p);
     case 'presupuesto_publicar': return presupuestoPublicar_(ctx, p);
     case 'presupuesto_cerrar': return presupuestoCerrar_(ctx, p);
@@ -7142,7 +7298,8 @@ function render(){
 /* ───── sesión en curso (barra ámbar) ───── */
 function trabajoInfo(trabajoId){
   var t = (S.inicio.trabajos || []).filter(function(x){ return x.trabajo.id === trabajoId; })[0];
-  return t ? (t.equipo.nombre_corto + ' · ' + String(t.trabajo.descripcion || '').slice(0, 60)) : 'Trabajo';
+  var ab = S.inicio.sesion_abierta;
+  return t ? (t.equipo.nombre_corto + ' · ' + String(t.trabajo.descripcion || '').slice(0, 60)) : (ab && ab.trabajo_id === trabajoId && S.inicio.sesion_info) || 'Trabajo';
 }
 function renderRun(){
   var s = S.inicio && S.inicio.sesion_abierta;
@@ -7170,7 +7327,7 @@ function renderTrabajos(){
     var t = x.trabajo, live = abierta && abierta.trabajo_id === t.id;
     return '<button class="item" type="button" data-act="trabajo" data-id="' + esc(t.id) + '">' + plate(x.equipo.patente) +
       '<div class="body"><div class="t">' + esc(x.equipo.nombre_corto) + '</div><div class="s">' + esc(String(t.descripcion || '').slice(0, 90)) + '</div>' +
-      '<div class="chips"><span class="chip">' + esc(t.estado_ejecucion) + '</span>' + (t.tipo_trabajo ? '<span class="chip">' + esc(t.tipo_trabajo) + '</span>' : '') +
+      '<div class="chips"><span class="chip">' + esc(t.estado_ejecucion) + '</span>' + (t.estado_comercial === 'Cotizado' ? '<span class="chip">Cotizado</span>' : '') + (t.tipo_trabajo ? '<span class="chip">' + esc(t.tipo_trabajo) + '</span>' : '') +
       (x.asignados.length ? '<span class="chip">' + esc(x.asignados.join(', ')) + '</span>' : '') + (live ? '<span class="chip live">Tu sesión corre aquí</span>' : '') + '</div></div></button>';
   }).join('') + '</div>';
   $('main').innerHTML = h;
@@ -7584,23 +7741,29 @@ function abrirHoja(titulo, html, id){
 var HOJA_ID = null, HOJA_PEDIDA = null;
 function cerrarHoja(){ HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; }
 
-function abrirTrabajo(id){
+/* 1.47: del vehículo a sus trabajos abiertos y de vuelta. */
+function trabajosAbiertos(f){ return f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion !== 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; }); }
+function volverHtml(equipoId){ return S.volverEq && S.volverEq === equipoId ? '<button class="btn ghost" type="button" data-act="ficha" data-id="' + esc(equipoId) + '" style="margin-bottom:12px">← Volver al vehículo</button>' : ''; }
+function abrirTrabajo(id, reintento){
   var x = (S.inicio.trabajos || []).filter(function(y){ return y.trabajo.id === id; })[0];
-  if (!x) return;
+  if (!x) { // recién creado en otro equipo, o la lista quedó vieja: se actualiza una vez
+    if (reintento) { toast('Ese trabajo ya no está entre los abiertos.', 'err'); return; }
+    cargar().then(function(){ abrirTrabajo(id, true); }).catch(function(){}); return;
+  }
   var t = x.trabajo, abierta = S.inicio.sesion_abierta, live = abierta && abierta.trabajo_id === id;
   call('ficha', { equipo_id: x.equipo.id }).then(function(r){
     var f = r.data, det = [];
     f.trabajos.forEach(function(tt){ if (tt.trabajo.id === id) det = tt.detalle; });
     var mine = f.trabajos.filter(function(tt){ return tt.trabajo.id === id; })[0];
     var L = S.inicio.listas;
-    var h = '<div class="block inline" style="gap:14px">' + plate(x.equipo.patente, true) + '<div><div class="t" style="font-weight:600">' + esc(x.equipo.nombre_corto) + '</div><div class="s" style="color:var(--acero)">' + esc([x.equipo.marca, x.equipo.modelo].filter(Boolean).join(' ')) + '</div></div></div>';
+    var h = volverHtml(x.equipo.id) + '<div class="block inline" style="gap:14px">' + plate(x.equipo.patente, true) + '<div><div class="t" style="font-weight:600">' + esc(x.equipo.nombre_corto) + '</div><div class="s" style="color:var(--acero)">' + esc([x.equipo.marca, x.equipo.modelo].filter(Boolean).join(' ')) + '</div></div></div>';
     h += '<div class="block"><h3>' + esc(t.codigo) + ' · ' + esc(t.tipo_trabajo || 'Trabajo') + '</h3><p style="margin:0 0 8px">' + esc(t.descripcion) + '</p>' +
       '<dl class="kv"><dt>Ejecución</dt><dd>' + esc(t.estado_ejecucion) + '</dd>' + (t.prog_desde ? '<dt>Agendado</dt><dd>' + esc(fmtFecha(t.prog_desde)) + '</dd>' : '') +
-      (mine ? '<dt>Horas</dt><dd>' + fmtMin(mine.horas.trabajados_min) + '</dd>' : '') + '</dl></div>';
+      (mine ? '<dt>Horas</dt><dd>' + fmtMin(mine.horas.trabajados_min) + '</dd>' : '') + (mine && mine.presupuesto_min ? '<dt>Presupuestando</dt><dd>' + fmtMin(mine.presupuesto_min) + '</dd>' : '') + '</dl></div>';
     if (live){
       h += '<div class="block"><p style="margin:0 0 10px">Tienes una sesión corriendo en este trabajo.</p><div class="inline"><button class="btn" data-act="pausar">Pausar</button><button class="btn ghost" data-act="terminar">Terminar sesión</button></div></div>';
     } else {
-      h += '<div class="block"><label class="f"><span>Actividad</span><select class="i" id="fAct">' + options(L.actividades, '', 'Elegir…') + '</select></label>' +
+      h += '<div class="block"><label class="f"><span>Actividad</span><select class="i" id="fAct">' + options((L.actividades || []).filter(function(v){ return isAdmin() || v !== ACT_PRESUPUESTO; }), '', 'Elegir…') + '</select></label>' +
         '<button class="btn big go" data-act="iniciar" data-id="' + esc(id) + '">Iniciar sesión</button>' +
         (abierta ? '<p class="s" style="color:var(--acero);margin:8px 0 0">Tu sesión en otro trabajo se pausará con el motivo "Otro trabajo".</p>' : '') + '</div>';
     }
@@ -7709,12 +7872,14 @@ function iniciar(trabajoId, btn){
 
 function pedirPausa(){
   var s = S.inicio.sesion_abierta; if (!s) return;
+  if (esMiTiempoPs(s)) return detenerTiempoPs(false); // 1.47: sin pedir motivo y sin cerrar el presupuesto
   var h = '<p style="margin-top:0">Elige el motivo. Al reanudar se abre una sesión nueva.</p><div class="list">' +
     S.inicio.listas.motivos_pausa.map(function(m){ return '<button class="item" type="button" data-act="pausa-motivo" data-m="' + esc(m) + '"><div class="body"><div class="t">' + esc(m) + '</div></div></button>'; }).join('') + '</div>';
   abrirHoja('Pausar sesión', h);
 }
 function cerrarSesion(motivo){
   var s = S.inicio.sesion_abierta; if (!s) return;
+  if (esMiTiempoPs(s)) return detenerTiempoPs(true);
   var accion = motivo ? 'sesion_pausar' : 'sesion_terminar';
   call(accion, { sesion_id: s.id, motivo_pausa: motivo || '', op_id: opId() })
     .then(function(r){ toast((motivo ? 'Sesión pausada: ' : 'Sesión terminada: ') + fmtMin(r.data.duracion_min) + '.'); cerrarHoja(); return cargar(); })
@@ -8029,6 +8194,7 @@ function guardarResumen(btn){
 function abrirFicha(equipoId){
   // 1.16 (R-6): la ficha se pinta solo si sigue siendo lo último que se pidió abrir (vale para la primera respuesta y las actualizaciones).
   HOJA_PEDIDA = 'ficha:' + equipoId;
+  S.volverEq = equipoId;
   leer('ficha', { equipo_id: equipoId }, function(r, copia, actualiza){
     if (HOJA_PEDIDA !== 'ficha:' + equipoId) return; // ya la cerró o abrió otra cosa: no se vuelve a abrir
     var f = r.data, e = f.equipo;
@@ -8038,16 +8204,22 @@ function abrirFicha(equipoId){
       '<dt>Vehículo</dt><dd>' + esc([e.marca, e.modelo, e.version_modelo].filter(Boolean).join(' ') || e.nombre_corto) + '</dd>' +
       (e.anio ? '<dt>Año</dt><dd>' + esc(e.anio) + '</dd>' : '') + (e.motor_codigo ? '<dt>Motor</dt><dd>' + esc(e.motor_codigo) + '</dd>' : '') +
       (e.vin ? '<dt>VIN</dt><dd>' + esc(e.vin) + '</dd>' : '') + '</dl></div>';
-    if (isAdmin() && f.cliente) h += '<button class="btn big" type="button" data-act="nt-ficha" style="margin-bottom:12px">+ Nuevo trabajo para este vehículo</button>';
+    var abiertos = trabajosAbiertos(f), idsAb = abiertos.map(function(tt){ return tt.trabajo.id; }), antiguos = f.trabajos.filter(function(tt){ return idsAb.indexOf(tt.trabajo.id) < 0; });
+    if (abiertos.length) h += '<div class="block" id="fiAbiertos"><h3>' + (abiertos.length === 1 ? 'Trabajo abierto' : 'Trabajos abiertos') + '</h3>' + abiertos.map(function(tt, i){
+      var t = tt.trabajo;
+      return '<div style="' + (i ? 'border-top:1px solid var(--linea);margin-top:12px;padding-top:12px' : '') + '"><div class="s" style="color:var(--acero)">' + esc(t.codigo) + ' · ' + esc(t.estado_ejecucion) + (t.estado_comercial === 'Cotizado' ? ' · Cotizado' : '') + (t.prog_desde ? ' · agendado ' + esc(fmtFecha(t.prog_desde)) : '') + (tt.horas.trabajados_min ? ' · ' + fmtMin(tt.horas.trabajados_min) : '') + '</div><div style="margin:2px 0 8px">' + esc(t.descripcion) + '</div>' +
+        '<div class="inline" style="gap:8px;flex-wrap:wrap"><button class="btn go" type="button" data-act="trabajo-f" data-id="' + esc(t.id) + '">Abrir trabajo</button>' + (isAdmin() ? '<button class="btn" type="button" data-act="ps-lista-tr" data-id="' + esc(t.id) + '">Presupuestos</button>' : '') + '</div></div>';
+    }).join('') + '</div>';
+    if (isAdmin() && f.cliente) h += '<div style="display:grid;gap:8px;margin-bottom:12px"><button class="btn big" type="button" data-act="nt-ficha">+ Nuevo trabajo para este vehículo</button><button class="btn big ghost" type="button" data-act="np-ficha">+ Nuevo presupuesto</button></div>';
     if (isAdmin() && f.cliente) h += bloqueHistorial(f) + bloqueMantencion(f);
     if (f.pendientes_vigentes.length) h += '<div class="block"><h3>Pendientes vigentes</h3><ul style="margin:0;padding-left:18px">' + f.pendientes_vigentes.map(function(p){ return '<li>' + esc(p.descripcion) + (p.objetivo ? ' · ' + esc(p.objetivo) : '') + ' <span class="chip">' + esc(p.estado) + '</span>' + (p.estado_aporte === 'Borrador' ? ' <span class="chip warn">borrador</span>' : '') + '</li>'; }).join('') + '</ul></div>';
     if (f.referencias.length) h += '<div class="block"><h3>Datos técnicos</h3><ul style="margin:0;padding-left:18px">' + f.referencias.map(function(rf){ return '<li>' + esc(rf.tipo) + (rf.componente ? ' · ' + esc(rf.componente) : '') + ': ' + esc(rf.especificacion || rf.descripcion || '') + (rf.cantidad !== '' && rf.cantidad != null ? ' · ' + esc(rf.cantidad) + ' ' + esc(rf.unidad || '') : '') + (rf.torque ? ' · torque ' + esc(rf.torque) : '') + '</li>'; }).join('') + '</ul></div>';
-    h += '<div class="block"><h3>Historia</h3>' + (f.trabajos.length ? '<div class="history">' + f.trabajos.map(function(tt){
+    h += '<div class="block"><h3>Historia</h3>' + (antiguos.length ? '<div class="history">' + antiguos.map(function(tt){
       var t = tt.trabajo;
       return '<div class="hist' + (t.estado_ejecucion === 'Ejecutado' ? ' ej' : '') + '"><div class="d">' + esc(fmtFecha(t.fecha_fin || t.fecha_inicio || t.prog_desde)) + ' · ' + esc(t.codigo) + ' · ' + esc(t.estado_ejecucion) + (t.km ? ' · ' + fmtKm(t.km) : '') + (tt.horas.trabajados_min ? ' · ' + fmtMin(tt.horas.trabajados_min) : '') + '</div>' +
         '<div>' + esc(t.descripcion) + '</div>' + (tt.detalle.length ? '<ul>' + tt.detalle.map(function(d){ return '<li>' + esc(d.tipo) + ': ' + esc(d.descripcion) + (d.cantidad !== '' && d.cantidad != null ? ' (' + esc(d.cantidad) + ' ' + esc(d.unidad || '') + ')' : '') + '</li>'; }).join('') + '</ul>' : '') +
-        (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' ? '<button class="btn ghost" type="button" data-act="msg-cliente" data-id="' + esc(t.id) + '" style="margin-top:8px">Mensaje al cliente' + (t.resumen_cliente ? ' ✓' : '') + '</button>' + (t.publicable === true && t.resumen_cliente ? ' <span class="chip ok">En historial</span>' : '') : '') + '</div>';
-    }).join('') + '</div>' : '<p style="margin:0;color:var(--acero)">Sin trabajos registrados.</p>') + '</div>';
+        (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' ? '<button class="btn ghost" type="button" data-act="msg-cliente" data-id="' + esc(t.id) + '" style="margin-top:8px">Mensaje al cliente' + (t.resumen_cliente ? ' ✓' : '') + '</button>' + (t.publicable === true && t.resumen_cliente ? ' <span class="chip ok">En historial</span>' : '') : '') + (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' ? ' <button class="btn ghost" type="button" data-act="ps-lista-tr" data-id="' + esc(t.id) + '" style="margin-top:8px">Presupuestos</button>' : '') + '</div>';
+    }).join('') + '</div>' : '<p style="margin:0;color:var(--acero)">' + (abiertos.length ? 'Sin trabajos terminados.' : 'Sin trabajos registrados.') + '</p>') + '</div>';
     if (f.pendientes_historicos.length) h += '<div class="block"><h3>Pendientes cerrados</h3><ul style="margin:0;padding-left:18px">' + f.pendientes_historicos.map(function(p){ return '<li>' + esc(p.descripcion) + ' <span class="chip ok">' + esc(p.estado) + '</span></li>'; }).join('') + '</ul></div>';
     abrirHoja(e.nombre_corto, h, 'ficha:' + equipoId);
   });
@@ -8538,12 +8710,13 @@ function abrirPresupuestos(filtro){
   PSU.filtro = filtro;
   call('presupuestos', filtro).then(function(r){
     PSU.lista = r.data;
-    var h = (filtro.trabajo_id ? '<button class="btn big go" type="button" data-act="ps-nuevo" style="width:100%;margin-bottom:12px">Nuevo presupuesto</button>' : '<p class="s" style="color:var(--acero)">Para un presupuesto nuevo, ábrelo desde el trabajo (pestaña Trabajos).</p>') +
+    var h = (filtro.trabajo_id ? (S.volverEq && S.ficha && S.ficha.equipo.id === S.volverEq && S.ficha.trabajos.some(function(tt){ return tt.trabajo.id === filtro.trabajo_id; }) ? volverHtml(S.volverEq) : '') + '<button class="btn big go" type="button" data-act="ps-nuevo" style="width:100%;margin-bottom:12px">Nuevo presupuesto</button>' : '<p class="s" style="color:var(--acero)">Para un presupuesto nuevo, ábrelo desde el trabajo o desde la ficha del vehículo.</p>') +
       (r.data.length ? '<div class="list">' + r.data.map(function(x){
+        var tm = tiempoPsTotales_(x.tiempo, Date.now(), S.inicio.valor_hora);
         var p = x.presupuesto, m = x.totales.necesario.neto ? Math.round((1 - x.costo_neto / (x.totales.necesario.neto + x.totales.opcional.neto)) * 100) : null;
         return '<button class="item" type="button" data-act="ps-abrir" data-id="' + esc(p.id) + '"><div class="body"><div class="t">' + esc(p.codigo) + ' · ' + esc(p.titulo) + '</div>' +
           '<div class="s">' + esc(x.trabajo.codigo || '') + ' · ' + (x.totales.necesario.desde ? 'desde ' : '') + pesos(x.totales.necesario.total) + ' con IVA' + (x.totales.opcional.neto ? ' + opcional ' + pesos(x.totales.opcional.total) : '') + (x.costo_neto && m !== null ? ' · margen aprox. ' + m + ' %' : '') + '</div>' +
-          '<div class="chips">' + chipPs(p.estado) + (p.vence_en && p.estado === 'Publicado' ? '<span class="chip">hasta ' + esc(fmtFecha(p.vence_en)) + '</span>' : '') + (x.respuestas.filter(function(z){ return z.estado === 'Nueva'; }).length ? '<span class="chip warn">respuesta nueva</span>' : '') + '</div></div></button>';
+          '<div class="chips">' + chipPs(p.estado) + (tm.minutos ? '<span class="chip">' + fmtMin(tm.minutos) + ' presupuestando</span>' : '') + (p.vence_en && p.estado === 'Publicado' ? '<span class="chip">hasta ' + esc(fmtFecha(p.vence_en)) + '</span>' : '') + (x.respuestas.filter(function(z){ return z.estado === 'Nueva'; }).length ? '<span class="chip warn">respuesta nueva</span>' : '') + '</div></div></button>';
       }).join('') + '</div>' : '<div class="empty">Sin presupuestos.</div>');
     abrirHoja('Presupuestos', h);
   }).catch(function(){});
@@ -8556,9 +8729,20 @@ function cargarApoyoPs(){
 function abrirPresupuesto(id){
   cargarApoyoPs().then(function(){ return call('presupuestos', { presupuesto_id: id }); }).then(function(r){ var x = r.data[0]; if (x) editorPresupuesto(x); }).catch(function(){});
 }
-function nuevoPresupuesto(){
+function nuevoPresupuesto(titulo){
   var tid = PSU.filtro && PSU.filtro.trabajo_id; if (!tid) return;
-  cargarApoyoPs().then(function(){ editorPresupuesto({ presupuesto: { trabajo_id: tid, titulo: '', estado: 'Borrador', cobro: '' }, items: [], respuestas: [], totales: null, iva_pct: 19 }); });
+  cargarApoyoPs().then(function(){
+    editorPresupuesto({ presupuesto: { trabajo_id: tid, titulo: titulo || '', estado: 'Borrador', cobro: '' }, items: [], respuestas: [], totales: null, iva_pct: 19, tiempo: [] });
+    var este = PSU.actual;
+    // 1.47: el tiempo parte solo al crear uno nuevo. Si ya corría para este trabajo, sigue el mismo; lo contado antes sin presupuesto se suma.
+    var mia = miTiempoPs();
+    if (mia && !mia.presupuesto_id) { ponerTiempoPs(mia); pintarTiempoPs(); } else if (puedoContarPs()) iniciarTiempoPs(null, true);
+    call('listar', { tabla: 'SESIONES', filtro: { trabajo_id: tid, actividad: ACT_PRESUPUESTO, presupuesto_id: '' } }).then(function(r){
+      if (PSU.actual !== este) return;
+      r.data.filter(function(s){ return s.estado === 'Cerrada'; }).forEach(function(s){ if (s.usuario_id !== S.inicio.usuario.id) s.persona = 'Otra persona'; ponerTiempoPs(s); });
+      pintarTiempoPs();
+    }).catch(function(){});
+  });
 }
 /* P-4 (1.10.1): números en el editor. Se muestran con coma decimal y sin separador de miles; al leer se acepta
    "1,5", "1.5", "12.500" (miles) y "1.234,5". */
@@ -8608,10 +8792,10 @@ function filaItemPs(it, i){
 }
 function editorPresupuesto(x){
   var p = x.presupuesto, cerrado = ['Autorizado', 'Rechazado', 'Retirado'].indexOf(p.estado) >= 0;
-  PSU.actual = x; PSU.borrar = []; PSU.items = x.items.map(function(it){ return Object.assign({}, it); });
+  PSU.actual = x; PSU.borrar = []; PSU.items = x.items.map(function(it){ return Object.assign({}, it); }); PSU.tiempo = (x.tiempo || []).slice();
   var cobro = String(p.cobro || '').split(',');
   var h = '<div class="block"><div class="chips" style="margin:0 0 6px">' + chipPs(p.estado) + (p.codigo ? '<span class="chip">' + esc(p.codigo) + '</span>' : '') + (x.trabajo ? '<span class="chip">' + esc(x.trabajo.codigo || '') + '</span>' : '') + (p.vence_en && p.estado === 'Publicado' ? '<span class="chip">válido hasta ' + esc(fmtFecha(p.vence_en)) + '</span>' : '') + (x.sin_publicar ? '<span class="chip" style="border-color:var(--senal)">cambios sin publicar</span>' : '') + '</div>' +
-    (p.respuesta_detalle ? '<p class="s" style="margin:0">' + esc(p.respuesta_detalle) + '</p>' : '') + '</div>';
+    (p.respuesta_detalle ? '<p class="s" style="margin:0">' + esc(p.respuesta_detalle) + '</p>' : '') + '</div><div class="block" id="psTiempo"></div>';
   if (x.respuestas && x.respuestas.length) {
     h += '<div class="block"><h3>Respuestas del cliente</h3>' + x.respuestas.map(function(r){
       var vig = Number(r.revision) === Number(p.revision) && p.estado === 'Publicado' && !x.sin_publicar;
@@ -8641,7 +8825,7 @@ function editorPresupuesto(x){
     (p.id && !cerrado ? '<button class="btn big ghost" type="button" data-act="ps-confirmar">Registrar respuesta por otro medio</button>' : '') +
     (p.id && p.enlace_codigo ? '<button class="btn big ghost" type="button" data-act="ps-copiar">Copiar enlace</button><button class="btn big danger" type="button" data-act="ps-retirar">Retirar del cliente</button>' : '') + '</div>';
   abrirHoja(p.codigo ? 'Presupuesto ' + p.codigo : 'Nuevo presupuesto', h);
-  pintarItemsPs();
+  pintarItemsPs(); pintarTiempoPs();
 }
 function leerItemsPs(){
   Array.prototype.forEach.call(document.querySelectorAll('.psItem'), function(el){
@@ -8697,8 +8881,172 @@ function totalesPs(){
     (opc ? '<dt>Opcional</dt><dd>' + pesos(ci(opc)) + ' con IVA</dd>' : '') +
     etapasOrden.map(function(k){ return '<dt>' + esc(etapasPs[k].nombre) + '</dt><dd>' + pesos(ci(etapasPs[k].total)) + ' con IVA</dd>'; }).join('') +
     (etapasOrden.length ? '<dt><b>Todo marcado (como parte en la web)</b></dt><dd><b>' + pesos(ci(etapasOrden.reduce(function(s, k){ return s + etapasPs[k].total; }, 0) + PSU.items.filter(function(it){ return !it.etapa; }).reduce(function(s, it){ var c = calcItemPs(it); return s + (it.alternativa ? 0 : (c.total || 0)); }, 0))) + '</b></dd>' : '') +
-    (costo ? '<dt>Costo (interno)</dt><dd>' + pesos(costo) + (ventaC ? ' · margen ' + Math.round((1 - costo / ventaC) * 100) + ' % en ítems con costo' : '') + '</dd>' : '') + '</dl>';
+    (costo ? '<dt>Costo (interno)</dt><dd>' + pesos(costo) + (ventaC ? ' · margen ' + Math.round((1 - costo / ventaC) * 100) + ' % en ítems con costo' : '') + '</dd>' : '') + '</dl>' + gananciaHtml();
+  pintarCobrarT();
 }
+/** 1.47: lo que queda de verdad (neto): precio − costo − tiempo usado en cotizar. Solo interno. */
+function gananciaHtml(){
+  var p = PSU.actual.presupuesto, acept = p.estado === 'Autorizado' ? PSU.items.filter(function(it){ return it.concepto_id; }).map(function(it){ return it.id; }) : null;
+  var g = presupuestoGanancia_(PSU.items.map(function(it){ var c = calcItemPs(it); return { id: it.id, tipo: it.tipo, opcional: !!it.opcional, alternativa: it.alternativa, cantidad: c.cant, total: c.total || 0, costo_unitario: c.costo == null ? '' : c.costo }; }), acept), t = totalTiempoPs();
+  if (!g.venta && !t.minutos) return '';
+  var queda = g.ganancia - t.costo;
+  return '<div style="border-top:1px solid var(--linea);margin-top:10px;padding-top:10px"><div class="s" style="color:var(--acero);margin-bottom:4px">Tu ganancia (neta, no la ve el cliente)' + (acept ? '' : ' · sin los opcionales') + '</div><dl class="kv" id="psGan"><dt>Precio − costo</dt><dd>' + pesos(g.ganancia) + '</dd><dt>Tiempo usado (' + fmtMin(t.minutos) + ')</dt><dd>' + (t.minutos && t.sin_tarifa === t.minutos ? 'falta el valor hora' : (t.costo ? '−' : '') + pesos(t.costo)) + '</dd>' +
+    '<dt><b>Te queda</b></dt><dd><b' + (queda < 0 ? ' style="color:var(--senal)"' : '') + '>' + (queda < 0 ? '−' + pesos(-queda) : pesos(queda)) + (g.venta ? ' · ' + Math.round(queda / g.venta * 100) + ' %' : '') + '</b></dd></dl>' +
+    (g.sin_costo ? '<p class="s" style="margin:6px 0 0;color:var(--senal)">Ojo: ' + (g.sin_costo === 1 ? 'hay 1 repuesto o insumo' : 'hay ' + g.sin_costo + ' repuestos o insumos') + ' sin costo anotado, así que la ganancia real es menor.</p>' : '') + '</div>';
+}
+/* ───── 1.47: tiempo de presupuesto (interno: el cliente nunca lo ve) ─────
+   Cada tramo es una sesión con actividad "Presupuesto". Los botones solo repintan este bloque: lo escrito en el presupuesto no se toca. */
+function esMiTiempoPs(s){ return !!s && s.actividad === ACT_PRESUPUESTO && s.estado === 'Abierta' && s.usuario_id === S.inicio.usuario.id; }
+/** Mi reloj, si está corriendo para este presupuesto (o para este trabajo, mientras el presupuesto no se ha guardado). */
+function miTiempoPs(){
+  var s = S.inicio.sesion_abierta, p = PSU.actual && PSU.actual.presupuesto;
+  return p && esMiTiempoPs(s) && s.trabajo_id === p.trabajo_id && (s.presupuesto_id ? s.presupuesto_id === p.id : true) ? s : null;
+}
+function ponerTiempoPs(s){
+  var l = PSU.tiempo, i = l.map(function(x){ return x.id; }).indexOf(s.id);
+  if (!s.persona) s.persona = i >= 0 ? l[i].persona : S.inicio.usuario.nombre;
+  if (i >= 0) l[i] = s; else l.push(s);
+}
+function totalTiempoPs(){ return tiempoPsTotales_(PSU.tiempo || [], Date.now(), S.inicio.valor_hora); }
+function esItemTiempo(it){ return String(it.notas || '').indexOf(NOTA_TIEMPO_PS) === 0; }
+function relojTexto(seg){ var h = Math.floor(seg / 3600), m = Math.floor(seg % 3600 / 60), s = seg % 60, z = function(n){ return (n < 10 ? '0' : '') + n; }; return h + ':' + z(m) + ':' + z(s); }
+function pintarTiempoPs(){
+  clearInterval(PSU.tick);
+  var box = $('psTiempo'); if (!box) return;
+  var p = PSU.actual.presupuesto, cerrado = ['Autorizado', 'Rechazado', 'Retirado'].indexOf(p.estado) >= 0, mia = miTiempoPs(), n = PSU.tiempo.length;
+  var otras = PSU.tiempo.filter(function(s){ return s.estado === 'Abierta' && !(mia && mia.id === s.id); });
+  var bt = function(act, txt, cls){ return '<button class="btn' + (cls ? ' ' + cls : '') + '" type="button" data-act="' + act + '">' + txt + '</button>'; };
+  box.innerHTML = '<div class="inline" style="justify-content:space-between;gap:10px;flex-wrap:wrap"><div><div class="s" style="color:var(--acero)">Tiempo en este presupuesto</div><div id="psReloj" style="font:700 30px/1.1 \'Barlow Condensed\',sans-serif;font-variant-numeric:tabular-nums"></div>' +
+      '<div class="s" id="psRelojSub"></div></div><div class="inline" style="gap:6px;flex-wrap:wrap">' +
+      (mia ? bt('pt-pausar', 'Pausar') + bt('pt-terminar', 'Terminar', 'ghost') : cerrado ? '' : bt('pt-iniciar', n ? 'Seguir contando' : 'Empezar a contar', 'go')) + '</div></div>' +
+    (otras.length ? '<p class="s" style="margin:8px 0 0">También está contando: ' + esc(otras.map(function(s){ return s.persona; }).join(', ')) + '.</p>' : '') +
+    (n || p.id ? '<details id="psTiempoDet" style="margin-top:8px"' + (PSU.tiempoVer ? ' open' : '') + '><summary style="cursor:pointer;padding:6px 0">Ver y corregir</summary>' +
+      PSU.tiempo.map(function(s){
+        var ab = s.estado === 'Abierta', hm = function(x){ return new Date(x).toLocaleTimeString('es-CL', { hour:'2-digit', minute:'2-digit' }); };
+        return '<div class="inline" style="justify-content:space-between;gap:8px;border-top:1px solid var(--linea);padding:6px 0"><span>' + esc(fmtFecha(s.fecha)) + (s.inicio ? ' · ' + hm(s.inicio) + (ab ? ' → ahora' : ' a ' + hm(s.fin)) : ' · sin hora') + ' · <b>' + (ab ? 'contando' : fmtMin(s.duracion_min)) + '</b>' + (s.persona ? ' · ' + esc(s.persona) : '') + '</span>' +
+          (ab ? '' : '<button class="btn ghost" type="button" data-act="pt-corregir" data-id="' + esc(s.id) + '">Corregir</button>') + '</div>';
+      }).join('') + (p.id ? '<button class="btn ghost" type="button" data-act="pt-agregar" style="margin-top:6px">+ Agregar minutos a mano</button>' : '') + '</details>' : '') +
+    (cerrado ? '' : '<div id="psCobrarT" style="margin-top:8px"></div>') +
+    '<p class="s" style="margin:8px 0 0;color:var(--acero)">Es solo para ti: el cliente no lo ve ni se le cobra, a menos que toques «Cobrar este tiempo».</p>';
+  var det = $('psTiempoDet'); if (det) det.addEventListener('toggle', function(){ PSU.tiempoVer = det.open; });
+  var minAntes = -1;
+  function pinta(){
+    var r = $('psReloj'); if (!r || !$('sheet').classList.contains('on')) { clearInterval(PSU.tick); return; }
+    var t = totalTiempoPs(), corre = PSU.tiempo.some(function(s){ return s.estado === 'Abierta'; });
+    var seg = PSU.tiempo.reduce(function(a, s){ return a + (s.estado === 'Abierta' ? Math.max(0, Math.floor((Date.now() - Date.parse(s.inicio)) / 1000)) : (Number(s.duracion_min) || 0) * 60); }, 0);
+    r.textContent = corre ? relojTexto(seg) : fmtMin(t.minutos);
+    if (t.minutos === minAntes) return;
+    minAntes = t.minutos;
+    $('psRelojSub').textContent = (mia ? 'Contando…' : n ? 'Detenido' : 'Sin contar') + (t.costo ? ' · te cuesta ' + pesos(t.costo) : '') + (t.sin_tarifa ? ' · falta el valor hora (Datos → Tarifas)' : '');
+    pintarCobrarT(); totalesPs();
+  }
+  pinta(); if (PSU.tiempo.some(function(s){ return s.estado === 'Abierta'; })) PSU.tick = setInterval(pinta, 1000);
+}
+function pintarCobrarT(){
+  var c = $('psCobrarT'); if (!c || c.querySelector('input')) return;
+  var ya = PSU.items.some(esItemTiempo), t = totalTiempoPs();
+  c.innerHTML = ya ? '<span class="s">✓ El tiempo ya está cobrado como ítem. Si cambian los minutos, corrige ese ítem.</span>' : t.minutos ? '<button class="btn" type="button" data-act="pt-cobrar">Cobrar este tiempo</button>' : '';
+}
+/** Un solo reloj por persona: si hay otro corriendo, se pregunta antes de pausarlo. */
+function puedoContarPs(){
+  var s = S.inicio.sesion_abierta;
+  if (!s || miTiempoPs()) return true;
+  return confirm('Tienes corriendo el tiempo de: ' + trabajoInfo(s.trabajo_id) + (s.actividad ? ' (' + s.actividad + ')' : '') + '.\n\n¿Lo pauso y empiezo a contar este presupuesto?');
+}
+function iniciarTiempoPs(btn, yaPregunte){
+  var x = PSU.actual, p = x && x.presupuesto; if (!p) return Promise.resolve();
+  if (!yaPregunte && !puedoContarPs()) return Promise.resolve();
+  if (btn) btn.disabled = true;
+  var d = { trabajo_id: p.trabajo_id, actividad: ACT_PRESUPUESTO, dispositivo: dispositivo(), cerrar_abierta: !!S.inicio.sesion_abierta, op_id: opId() };
+  if (p.id) d.presupuesto_id = p.id;
+  return call('sesion_iniciar', d).then(function(r){
+    var s = r.data; S.inicio.sesion_abierta = s; S.inicio.sesion_info = ''; renderRun();
+    var a = PSU.actual && PSU.actual.presupuesto;
+    if (a && a.trabajo_id === s.trabajo_id && (!s.presupuesto_id || s.presupuesto_id === a.id)) {
+      ponerTiempoPs(s); pintarTiempoPs();
+      // Se guardó el presupuesto justo mientras partía el reloj: se liga ahora.
+      if (a.id && !s.presupuesto_id) call('editar', { tabla: 'SESIONES', id: s.id, version: s.version, cambios: { presupuesto_id: a.id }, motivo: 'Tiempo del presupuesto', fuente: 'EG Registro', op_id: opId() }).then(function(q){ S.inicio.sesion_abierta = q.data; ponerTiempoPs(q.data); pintarTiempoPs(); }).catch(function(){});
+    }
+    cargar().catch(function(){});
+  }).catch(function(){ if (btn) btn.disabled = false; });
+}
+/** Detiene mi reloj de presupuesto, desde el presupuesto o desde la barra de arriba, sin cerrar lo que esté abierto. */
+function detenerTiempoPs(termina, btn){
+  var s = S.inicio.sesion_abierta; if (!esMiTiempoPs(s)) return;
+  if (btn) btn.disabled = true;
+  call('sesion_terminar', { sesion_id: s.id, op_id: opId() }).then(function(r){
+    if (btn) btn.disabled = false;
+    S.inicio.sesion_abierta = null; renderRun();
+    if (PSU.tiempo && PSU.tiempo.some(function(x){ return x.id === s.id; })) { ponerTiempoPs(r.data); if (r.data.duracion_min > 120) PSU.tiempoVer = true; pintarTiempoPs(); }
+    toast((termina ? 'Tiempo terminado: ' : 'En pausa: ') + fmtMin(r.data.duracion_min) + '.' + (r.data.duracion_min > 120 ? ' Si quedó corriendo de más, corrígelo en el presupuesto.' : ''), r.data.duracion_min > 120 ? 'warn' : undefined);
+    cargar().catch(function(){});
+  }).catch(function(){ if (btn) btn.disabled = false; });
+}
+function minutosDe(txt){ var v = String(txt == null ? '' : txt).trim(); return /^\d{1,4}$/.test(v) ? Number(v) : null; }
+function corregirTiempoPs(id){
+  var s = PSU.tiempo.filter(function(x){ return x.id === id; })[0]; if (!s) return;
+  var v = prompt('¿Cuántos minutos fueron en realidad? (0 = no contar)', String(Number(s.duracion_min) || 0)); if (v === null) return;
+  var m = minutosDe(v); if (m === null) { toast('Escribe solo los minutos, ej. 45.', 'err'); return; }
+  if (m === Number(s.duracion_min)) return;
+  var c = {};
+  if (s.inicio) {
+    var fin = Date.parse(s.inicio) + m * 60000;
+    if (fin > Date.now()) { toast('Con esos minutos terminaría en el futuro. Si empezaste antes, usa «Agregar minutos a mano».', 'err'); return; }
+    c.fin = new Date(fin).toISOString();
+  } else c.duracion_min = m;
+  if (s.precision === 'Exacta') c.precision = 'Informada';
+  call('editar', { tabla: 'SESIONES', id: s.id, version: s.version, cambios: c, motivo: 'Minutos reales del presupuesto', fuente: 'EG Registro', op_id: opId() })
+    .then(function(r){ ponerTiempoPs(r.data); pintarTiempoPs(); toast('Corregido: ' + fmtMin(r.data.duracion_min) + '.'); }).catch(function(){});
+}
+function agregarTiempoPs(){
+  var p = PSU.actual.presupuesto, v = prompt('¿Cuántos minutos agrego a este presupuesto?', ''); if (v === null) return;
+  var m = minutosDe(v); if (!m) { toast('Escribe solo los minutos, ej. 45.', 'err'); return; }
+  call('sesion_posterior', { trabajo_id: p.trabajo_id, presupuesto_id: p.id, actividad: ACT_PRESUPUESTO, duracion_min: m, fecha: hoyLocal(), precision: 'Estimada', op_id: opId() })
+    .then(function(r){ ponerTiempoPs(r.data); pintarTiempoPs(); toast('Agregado: ' + fmtMin(m) + '.'); }).catch(function(){});
+}
+/** Cobrar es siempre una decisión de Víctor: se eligen los minutos y entra como un ítem más, que se puede editar o quitar. */
+function pedirCobrarT(){
+  var t = totalTiempoPs(), c = $('psCobrarT'); if (!c) return;
+  var vh = t.minutos > t.sin_tarifa && t.costo ? Math.round(t.costo * 60 / (t.minutos - t.sin_tarifa)) : S.inicio.valor_hora || '';
+  c.innerHTML = '<div class="row2"><label class="f"><span>Minutos a cobrar</span><input class="i" id="ptMin" inputmode="numeric" value="' + t.minutos + '"></label><label class="f"><span>Valor hora neto</span><input class="i" id="ptVh" inputmode="numeric" value="' + esc(vh) + '"></label></div>' +
+    '<p class="s" id="ptCalc" style="margin:0 0 8px"></p><div class="inline" style="gap:6px;flex-wrap:wrap"><button class="btn go" type="button" data-act="pt-cobrar-ok">Agregar como ítem</button><button class="btn ghost" type="button" data-act="pt-cobrar-no">Cancelar</button></div>';
+  var calc = function(){ var x = cobroT(); $('ptCalc').textContent = x ? 'El cliente vería «' + DESC_TIEMPO_PS + '» a ' + pesos(x.con_iva) + ' con IVA, sin los minutos.' : 'Escribe los minutos y el valor hora.'; };
+  $('ptMin').addEventListener('input', calc); $('ptVh').addEventListener('input', calc); calc(); $('ptMin').focus();
+}
+var DESC_TIEMPO_PS = 'Diagnóstico y elaboración del presupuesto';
+function cobroT(){
+  var m = minutosDe($('ptMin').value), vh = leerNumEditor($('ptVh').value);
+  if (!m || !(vh > 0)) return null;
+  var pr = precioCliente_(m * vh / 60, 0, ivaPs()); return { min: m, vh: vh, neto: pr.neto, con_iva: pr.con_iva };
+}
+function cobrarTiempoPs(){
+  var x = cobroT(); if (!x) { toast('Escribe los minutos y el valor hora.', 'err'); return; }
+  leerItemsPs();
+  if (PSU.items.some(esItemTiempo)) { toast('El tiempo ya está como ítem.', 'err'); return; }
+  PSU.items.push({ tipo: 'Mano de obra', descripcion: DESC_TIEMPO_PS, cantidad: 1, opcional: false, catalogo_id: '', costo_unitario: '', margen_pct: '', precio_unitario: x.neto, notas: NOTA_TIEMPO_PS + ' ' + x.min + ' min a ' + pesos(x.vh) + ' la hora' });
+  $('psCobrarT').innerHTML = ''; pintarItemsPs(); pintarCobrarT(); toast('Agregado como ítem. Falta guardar.');
+}
+/** Desde el vehículo: crea solo el trabajo (Cotizado, sin empezar) y abre el presupuesto con el reloj andando. */
+function pedirPresupuestoFicha(){
+  var f = S.ficha; if (!f || !f.cliente) return;
+  var ab = trabajosAbiertos(f);
+  S.np = { eq: f.equipo, cli: f.cliente, op: opId() };
+  abrirHoja('Nuevo presupuesto', volverHtml(f.equipo.id) + '<div class="block inline" style="gap:14px">' + plate(f.equipo.patente, true) + '<div style="font-weight:600">' + esc(f.equipo.nombre_corto) + '</div></div>' +
+    (ab.length ? '<div class="block"><p style="margin:0">Este vehículo ya tiene ' + (ab.length === 1 ? 'un trabajo abierto (' + esc(ab[0].trabajo.codigo) + ')' : ab.length + ' trabajos abiertos') + '. Si el presupuesto es para eso, vuelve y toca «Presupuestos» en ese trabajo.</p></div>' : '') +
+    '<div class="block"><label class="f"><span>¿Qué vas a cotizar? *</span><input class="i" id="npDesc" placeholder="Ej. Cambio de embrague"></label><button class="btn big go" type="button" data-act="np-crear">Empezar presupuesto</button>' +
+    '<p class="s" style="margin:8px 0 0;color:var(--acero)">Se crea un trabajo «Cotizado», sin empezar, y parte el reloj del presupuesto.</p></div>');
+  $('npDesc').focus();
+}
+function crearPresupuestoFicha(btn){
+  var n = S.np, desc = $('npDesc').value.trim(); if (!n) return;
+  if (!desc) { toast('Escribe qué vas a cotizar.', 'err'); $('npDesc').focus(); return; }
+  btn.disabled = true;
+  call('crear', { tabla: 'TRABAJOS', datos: { cliente_id: n.cli.id, equipo_id: n.eq.id, descripcion: desc, estado_comercial: 'Cotizado' }, op_id: n.op }).then(function(r){
+    S.np = null; PSU.filtro = { trabajo_id: r.data.id }; toast('Trabajo ' + r.data.codigo + ' creado como Cotizado.');
+    return asegurarClientes().catch(function(){}).then(function(){ nuevoPresupuesto(desc); });
+  }).catch(function(){ btn.disabled = false; });
+}
+
 /* ───── 1.46: agregar desde el inventario lo que calza en el vehículo del presupuesto ───── */
 function abrirInvPs(recargar){
   var box = $('psInv'); if (!box) return;
@@ -8842,7 +9190,14 @@ function renderHoras(){
         rows.map(function(x){ return '<tr><td>' + esc(x.nombre) + (x.abiertas ? ' <span class="chip live">en curso</span>' : '') + (x.sin_horario ? ' <span class="chip">' + x.sin_horario + ' sin horario</span>' : '') + '</td><td class="n">' + fmtHM(x.trabajados_min) + '</td>' + (conFact ? '<td class="n">' + fmtHM(x.facturables_min) + '</td>' : '') + '<td class="n ses">' + x.sesiones + '</td></tr>'; }).join('') + '</tbody></table></div>';
     }
     var h = tabla(d.por_persona, 'Por persona') + tabla(d.por_actividad, 'Por actividad');
-    $('horasBody').outerHTML = (h || '<div class="empty">Sin sesiones este mes.</div>') + '<div id="pagoBody"></div>';
+    $('horasBody').outerHTML = (h || '<div class="empty">Sin sesiones este mes.</div>') + '<div id="psmBody"></div><div id="pagoBody"></div>';
+    if (isAdmin()) call('presupuestos_tiempo', { meses: 6 }).then(function(rt){
+      var box = $('psmBody'), q = rt.data, ms = q.meses.filter(function(x){ return x.minutos || x.hechos; }); if (!box || !ms.length) return;
+      var NOM = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+      box.innerHTML = '<h3 class="section-title" style="font-size:19px;margin-top:18px">Presupuestos por mes</h3><p style="margin:-6px 0 10px;color:var(--acero)">Tiempo usado en cotizar y cuántos aceptaron.' + (q.promedio_min !== null ? ' Promedio: ' + fmtMin(q.promedio_min) + ' por presupuesto.' : '') + '</p>' +
+        '<div class="tw"><table class="h"><thead><tr><th>Mes</th><th class="n">Tiempo</th><th class="n">Te costó</th><th class="n">Hechos</th><th class="n">Aceptados</th></tr></thead><tbody>' +
+        ms.map(function(x){ return '<tr><td>' + NOM[Number(x.mes.slice(5)) - 1] + ' ' + x.mes.slice(0, 4) + '</td><td class="n">' + fmtHM(x.minutos) + '</td><td class="n">' + (x.minutos && x.sin_tarifa === x.minutos ? 'sin valor hora' : pesos(x.costo)) + '</td><td class="n">' + x.hechos + '</td><td class="n">' + x.aceptados + (x.hechos ? ' (' + Math.round(x.aceptados / x.hechos * 100) + ' %)' : '') + '</td></tr>'; }).join('') + '</tbody></table></div>';
+    }).catch(function(){});
     if (isAdmin()) api('pago_trabajadores', { desde: d0 }).then(function(rp){
       if (!rp.ok || !rp.data.length) return;
       $('pagoBody').innerHTML = '<h3 class="section-title" style="font-size:19px;margin-top:18px">Pago a trabajadores</h3><p style="margin:-6px 0 10px;color:var(--acero)">Solo lo ves tú. Horas efectivas por el valor vigente de cada actividad.</p><div class="tw"><table class="h"><thead><tr><th>Persona y actividad</th><th class="n">Horas</th><th class="n">Monto</th></tr></thead><tbody>' +
@@ -9357,8 +9712,19 @@ function aplicarPaquete(btn){
 document.addEventListener('click', function(ev){
   var el = ev.target.closest('[data-act]'); if (!el) return;
   var a = el.getAttribute('data-act'), id = el.getAttribute('data-id');
-  if (a === 'tab'){ S.tab = el.getAttribute('data-tab'); vistaCerrar('clientes'); vistaCerrar('listar'); renderTabs(); render(); } // 1.17.1 (R3-2)
-  else if (a === 'trabajo') abrirTrabajo(id);
+  if (a === 'tab'){ S.volverEq = null; S.tab = el.getAttribute('data-tab'); vistaCerrar('clientes'); vistaCerrar('listar'); renderTabs(); render(); } // 1.17.1 (R3-2)
+  else if (a === 'trabajo') { S.volverEq = null; abrirTrabajo(id); }
+  else if (a === 'trabajo-f') abrirTrabajo(id);
+  else if (a === 'np-ficha') pedirPresupuestoFicha();
+  else if (a === 'np-crear') crearPresupuestoFicha(el);
+  else if (a === 'pt-iniciar') iniciarTiempoPs(el);
+  else if (a === 'pt-pausar') detenerTiempoPs(false, el);
+  else if (a === 'pt-terminar') detenerTiempoPs(true, el);
+  else if (a === 'pt-corregir') corregirTiempoPs(id);
+  else if (a === 'pt-agregar') agregarTiempoPs();
+  else if (a === 'pt-cobrar') pedirCobrarT();
+  else if (a === 'pt-cobrar-ok') cobrarTiempoPs();
+  else if (a === 'pt-cobrar-no') { $('psCobrarT').innerHTML = ''; pintarCobrarT(); }
   else if (a === 'ficha') abrirFicha(id);
   else if (a === 'cliente') abrirCliente(id);
   else if (a === 'rev-lote') revisarLote(el);
@@ -9533,7 +9899,7 @@ document.addEventListener('click', function(ev){
   }
   else if (a === 'dt-cobrar-mo'){
     call('listar', { tabla: 'SESIONES', filtro: { trabajo_id: id, estado: 'Cerrada' } }).then(function(r){
-      var libres = r.data.filter(function(x){ return !x.concepto_id; });
+      var libres = r.data.filter(function(x){ return !x.concepto_id && x.actividad !== ACT_PRESUPUESTO; }); // 1.47: el tiempo de presupuesto es interno
       if (!libres.length) return toast('No hay sesiones cerradas sin cobrar en este trabajo.', 'err');
       return call('concepto_desde_sesiones', { trabajo_id: id, sesion_ids: libres.map(function(x){ return x.id; }), usar_trabajados: true, op_id: opId() })
         .then(function(c){ toast('Cobro ' + c.data.codigo + ' creado como Cotizado por $' + Number(c.data.monto_cliente).toLocaleString('es-CL') + '. Revísalo y confírmalo.'); cerrarHoja(); });
