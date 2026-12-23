@@ -51,6 +51,12 @@ main{padding:16px}
 .plate.big b{font-size:38px}
 .plate.big small{font-size:10px}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.mgs{display:grid;grid-template-columns:repeat(6,1fr);gap:5px}
+.mg{min-width:0;min-height:44px;padding:6px 0;border:1px solid var(--linea);border-radius:10px;background:var(--chapa);color:inherit;font:600 15px Barlow,sans-serif;cursor:pointer;white-space:nowrap}
+.mg[aria-pressed="true"]{background:var(--asfalto);border-color:var(--asfalto);color:#fff}
+.sug{position:fixed;z-index:65;background:var(--chapa);border:1px solid var(--linea);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);overflow:auto;max-height:230px}
+.sug button{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--linea);background:none;color:inherit;font:500 16px Barlow,sans-serif;padding:11px 14px;cursor:pointer}
+.sug button:last-child{border-bottom:0}.sug button[aria-selected="true"],.sug button:hover{background:var(--concreto)}
 .chip{font-size:13px;border:1px solid var(--linea);border-radius:999px;padding:1px 9px;background:var(--concreto)}
 .chip.warn{border-color:#E9C46A;background:#FFF6DD}
 .chip.ok{border-color:#A7D3B5;background:#EAF6EE}
@@ -359,7 +365,8 @@ var CONTRACT = {
         { k: 'visible_tecnico', t: 'bool' },
         { k: 'fuente', t: 'text' },
         { k: 'notas', t: 'long' },
-        { k: 'catalogo_id', t: 'ref', ref: 'CATALOGO', d: 'Repuesto del catálogo que calza en este equipo (para volver a comprarlo).' }
+        { k: 'catalogo_id', t: 'ref', ref: 'CATALOGO', d: 'Repuesto del catálogo que calza en este equipo (para volver a comprarlo).' },
+        { k: 'item_id', t: 'ref', ref: 'INVENTARIO', d: '1.46: artículo del inventario que calza en este equipo (para agregarlo a sus presupuestos).' }
       ]
     },
     TRABAJOS: {
@@ -824,7 +831,7 @@ var CONTRACT = {
     },
     PRESUPUESTO_ITEMS: {
       file: 'BASE', scope: 'cliente', prefix: 'PI', tecnico: 'ninguno',
-      d: 'Líneas de un presupuesto. Precio al cliente neto (más IVA). El precio sale del costo y el margen: precio = costo ÷ (1 − margen %).',
+      d: 'Líneas de un presupuesto. Precio al cliente neto (más IVA). El precio sale del costo y el margen: precio = costo ÷ (1 − margen %), con el final con IVA redondeado hacia arriba (a $100 bajo $50.000, a $500 desde ahí).',
       columns: [
         { k: 'presupuesto_id', t: 'ref', ref: 'PRESUPUESTOS', req: true },
         { k: 'cliente_id', t: 'ref', ref: 'CLIENTES', d: 'Lo completa el sistema desde el presupuesto.' },
@@ -2194,12 +2201,13 @@ var RULES_ = {
         }
       }
       if (!isEmpty_(row.margen_pct) && !(Number(row.margen_pct) >= 0 && Number(row.margen_pct) < 100)) fail_('VALOR_INVALIDO', 'El margen debe estar entre 0 y 99 %.');
+      if (margenDudoso_(row.margen_pct) && (!prev || String(prev.margen_pct) !== String(row.margen_pct))) fail_('VALOR_INVALIDO', 'Ítem "' + row.descripcion + '": el margen ' + String(row.margen_pct).replace('.', ',') + ' % es menos de 1 %. Escribe 5, 10, 15, 20 o 25 (o 0 para vender al costo).');
       // P-11: si cambia el costo o el margen y el precio no se tocó, se recalcula cuando el precio anterior era el calculado.
       // Si el precio anterior se había escrito a mano, se conserva y se avisa.
       if (prev && !isEmpty_(row.precio_unitario) && String(row.precio_unitario) === String(prev.precio_unitario) &&
           (String(row.costo_unitario) !== String(prev.costo_unitario) || String(row.margen_pct) !== String(prev.margen_pct))) {
         var eraCalc = !isEmpty_(prev.costo_unitario) && !isEmpty_(prev.margen_pct) && Number(prev.margen_pct) < 100 &&
-          Number(prev.precio_unitario) === precioCliente_(prev.costo_unitario, prev.margen_pct, ivaPct_(ctx)).neto;
+          (Number(prev.precio_unitario) === precioCliente_(prev.costo_unitario, prev.margen_pct, ivaPct_(ctx)).neto || Number(prev.precio_unitario) === precioSinRedondeo_(prev.costo_unitario, prev.margen_pct));
         if (eraCalc) row.precio_unitario = '';
         else w.push({ code: 'PRECIO_MANUAL', message: 'Ítem "' + row.descripcion + '": cambió el costo o el margen, pero el precio ($' + row.precio_unitario + ') se había escrito a mano y se mantiene. Para recalcularlo, deja el precio vacío.' });
       }
@@ -2982,13 +2990,27 @@ function precioCosto_(lista, base, descPct, ivaPct) {
   var neto = base === 'Con IVA' ? bruto / (1 + ivaPct / 100) : bruto;
   return { neto: Math.round(neto), con_iva: Math.round(neto * (1 + ivaPct / 100)) };
 }
-/** Precio al cliente con el margen de Víctor: costo ÷ (1 − margen). Ej. 100 al 10 % → 111. */
+/** Precio al cliente con el margen de Víctor: costo ÷ (1 − margen), redondeado. Ej. 18.000 al 15 % → 21.176 neto → $25.200 con IVA. */
 function precioCliente_(costoNeto, margenPct, ivaPct) {
   var m = Number(margenPct);
   if (!(m >= 0 && m < 100)) fail_('VALOR_INVALIDO', 'El margen debe estar entre 0 y 99 %.');
-  var neto = Number(costoNeto) / (1 - m / 100);
-  return { neto: Math.round(neto), con_iva: Math.round(neto * (1 + ivaPct / 100)) };
+  // 1.46: redondeo hacia arriba sobre el precio final con IVA: a $100 bajo $50.000 y a $500 desde ese valor.
+  var exacto = Math.round(Number(costoNeto) / (1 - m / 100) * (1 + ivaPct / 100)), paso = exacto < 50000 ? 100 : 500;
+  var final = Math.ceil(exacto / paso) * paso, neto = Math.round(final / (1 + ivaPct / 100));
+  return { neto: neto, con_iva: conIva_(neto, ivaPct) };
 }
+/** Precio neto sin redondear (así se calculaba hasta la 1.45): sirve para reconocer los precios calculados antes. */
+function precioSinRedondeo_(costoNeto, margenPct) { return Math.round(Number(costoNeto) / (1 - Number(margenPct) / 100)); }
+/**
+ * 1.46: total con IVA. Como el neto es entero, una centena exacta no siempre se alcanza (21.177 + 19 % = 25.201):
+ * si el total queda a $1 o $2 de una centena, se deja en la centena. La misma regla está en eg.js (EG.conIva).
+ */
+function conIva_(neto, ivaPct) {
+  var n = Number(neto) || 0, t = n + Math.round(n * ivaPct / 100), c = Math.round(t / 100) * 100;
+  return ivaPct > 0 && c > 0 && Math.abs(t - c) <= 2 ? c : t;
+}
+/** 1.46: un margen entre 0 y 1 es casi seguro un error (0,85 en vez de 15). 0 = vender al costo. */
+function margenDudoso_(m) { return !isEmpty_(m) && Number(m) > 0 && Number(m) < 1; }
 function precioOrden_(a, b) { return a.fecha !== b.fecha ? (a.fecha < b.fecha ? 1 : -1) : (String(a.creado_en) < String(b.creado_en) ? 1 : -1); }
 function vigenciaDias_(ctx) { var v = Number((ctx.config || {}).precio_vigencia_dias); return v >= 1 ? Math.floor(v) : 60; }
 
@@ -3053,7 +3075,7 @@ function catalogoTexto_(ctx) {
   L.push('## Cómo calcular (muestra siempre el cálculo completo)');
   L.push('- Costo neto = precio de lista × (1 − descuento %). Si el precio viene con IVA, además ÷ ' + f + '.');
   L.push('- Costo con IVA (lo que se paga) = costo neto × ' + f + '.');
-  L.push('- Precio al cliente neto = costo neto ÷ (1 − margen %). Ej.: costo $100 con margen 10 % → 100 ÷ 0,9 = $111. El margen lo indica Víctor en cada cotización: pregúntalo si no lo dio.');
+  L.push('- Precio al cliente neto = costo neto ÷ (1 − margen %). El final con IVA se redondea hacia arriba: a $100 bajo $50.000 y a $500 desde ahí. Ej.: costo $18.000 con margen 15 % → 18.000 ÷ 0,85 = $21.176 neto → $25.200 con IVA. El margen lo indica Víctor en cada cotización: pregúntalo si no lo dio.');
   L.push('- Precio al cliente con IVA = precio neto × ' + f + '.');
   L.push('- Precios con más de ' + v.vigencia_dias + ' días: dilo y sugiere confirmarlos con el proveedor antes de enviar la cotización.');
   L.push('- Si una factura no cuadra con las condiciones del proveedor (descuento, neto o con IVA), avísalo antes de registrarla.');
@@ -3754,7 +3776,7 @@ function presupuestoTotales_(items, ivaPct, aceptados) {
     var ts = g.items.map(function (x) { return Number(x.total) || 0; }), min = Math.min.apply(null, ts);
     if (g.opcional) opc += min; else { nec += min; if (Math.max.apply(null, ts) !== min) desde = true; }
   });
-  var con = function (n) { return { neto: n, iva: Math.round(n * ivaPct / 100), total: n + Math.round(n * ivaPct / 100) }; };
+  var con = function (n) { var t = conIva_(n, ivaPct); return { neto: n, iva: t - n, total: t }; };
   var r = { necesario: con(nec), opcional: con(opc), aceptado: con(fijo + acept) };
   if (desde) r.necesario.desde = true;
   // 1.34: con etapas, la página parte con todo marcado (en grupos, la primera opción): ese es el total "todo".
@@ -4020,7 +4042,7 @@ function presupuestoCerrar_(ctx, p) {
         if (!visto) fail_('RESPUESTA_SIN_PUBLICACION', 'No se encontró la versión que vio el cliente; no se puede confirmar por la web. Confírmalo "por otro medio" con el detalle.');
         if (visto.total !== totalCon) fail_('CAMBIO_SIN_PUBLICAR', 'Lo que se cobraría (' + totalCon + ') no coincide con lo que el cliente vio y aceptó (' + visto.total + '), por ejemplo por un cambio de precio o de IVA. Publica de nuevo y pide una nueva respuesta, o confírmalo "por otro medio".');
       }
-      var montos = ok.map(function (x) { return Math.round((Number(x.total) || 0) * (1 + iva / 100)); });
+      var montos = ok.map(function (x) { return conIva_(x.total, iva); });
       montosCuadrar_(montos, totalCon);
       ok.forEach(function (x, i) {
         var cant = Number(x.cantidad) || 1;
@@ -5096,6 +5118,79 @@ function vistaStock_(ctx, p) {
     };
   });
   return { data: { items: out, errores: errores }, warnings: [] };
+}
+
+/**
+ * 1.46: artículos del inventario para el presupuesto de un vehículo, con stock y último costo. Solo administración.
+ * calza: 'si' = anotado como que calza, pedido para este vehículo o usado antes en él; 'posible' = el texto nombra la patente,
+ * el modelo o el motor; 'no' = se pidió para este vehículo y no correspondió; '' = sin dato.
+ * Lo que es de otro cliente no se muestra.
+ */
+function vistaRepuestosVehiculo_(ctx, p) {
+  requireAdmin_(ctx);
+  var eqId = p.equipo_id;
+  if (isEmpty_(eqId)) eqId = mustGet_(ctx, 'TRABAJOS', p.trabajo_id, 'Trabajo').equipo_id;
+  var e = mustGet_(ctx, 'EQUIPOS', eqId, 'Vehículo');
+  var llave = function (s) { return String(s == null ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, ''); };
+  var palabras = function (s) { return ' ' + normTxt_(s).replace(/[^a-z0-9]+/g, ' ').trim() + ' '; };
+  var si = {}, no = {}, cats = {}, pedidoCosto = {}, trabajos = {};
+  var cat = function (itemId, catId) { if (itemId && catId) (cats[itemId] || (cats[itemId] = {}))[catId] = true; };
+  var catsEq = {}, codsEq = {};
+  activeRows_(ctx, 'REFERENCIAS').forEach(function (r) {
+    cat(r.item_id, r.catalogo_id);
+    if (r.equipo_id !== e.id) return;
+    if (!isEmpty_(r.item_id)) si[r.item_id] = 'Anotado que calza';
+    if (!isEmpty_(r.catalogo_id)) catsEq[r.catalogo_id] = true;
+    if (llave(r.especificacion).length >= 4) codsEq[llave(r.especificacion)] = true;
+  });
+  rows_(ctx, 'TRABAJOS').forEach(function (t) { trabajos[t.id] = t; });
+  activeRows_(ctx, 'PEDIDOS').forEach(function (x) {
+    if (isEmpty_(x.item_id)) return;
+    cat(x.item_id, x.catalogo_id);
+    if (!isEmpty_(x.costo_proveedor)) pedidoCosto[x.item_id] = { codigo: x.codigo, monto: Number(x.costo_proveedor), cantidad: isEmpty_(x.cantidad) ? null : Number(x.cantidad) };
+    if (pedidoEquipo_(ctx, x) !== e.id) return;
+    if (x.resultado === 'No corresponde' || x.resultado === 'Defectuoso') { if (x.resultado === 'No corresponde') no[x.item_id] = 'No correspondió (' + x.codigo + ')'; }
+    else if (!si[x.item_id]) si[x.item_id] = x.resultado === 'Instalado' ? 'Instalado antes (' + x.codigo + ')' : 'Pedido para este vehículo (' + x.codigo + ')';
+  });
+  activeRows_(ctx, 'MOV_INVENTARIO').forEach(function (m) {
+    var t = trabajos[m.trabajo_id];
+    if (m.tipo === 'Salida' && t && t.equipo_id === e.id && !si[m.item_id]) si[m.item_id] = 'Usado antes (' + t.codigo + ')';
+  });
+  var catalogo = {}, porCodigo = {};
+  activeRows_(ctx, 'CATALOGO').forEach(function (c) {
+    catalogo[c.id] = c;
+    [c.codigo_original, c.codigo_proveedor].forEach(function (k) { k = llave(k); if (k.length >= 4) (porCodigo[k] || (porCodigo[k] = [])).push(c.id); });
+  });
+  var precios = activeRows_(ctx, 'PRECIOS').sort(precioOrden_), hoy = today_(ctx), vig = vigenciaDias_(ctx);
+  var nombra = [];
+  palabras([e.modelo, e.motor_codigo].join(' ')).trim().split(' ').forEach(function (w) { if (w.length >= 2 && /[a-z]/.test(w) && ['de', 'la', 'el', 'en', 'cc', 'lt'].indexOf(w) < 0) nombra.push(w); });
+  var pat = llave(e.patente), art = {};
+  activeRows_(ctx, 'INVENTARIO').forEach(function (i) { art[i.id] = i; });
+  var items = vistaStock_(ctx, {}).data.items.filter(function (x) { return x.propietario !== 'Cliente' || x.cliente_id === e.cliente_id; }).map(function (x) {
+    var i = art[x.item_id] || {}, cod = llave(i.codigo_articulo), ids = Object.keys(cats[x.item_id] || {});
+    if (cod.length >= 4) (porCodigo[cod] || []).forEach(function (id) { if (ids.indexOf(id) < 0) ids.push(id); });
+    ids = ids.filter(function (id) { return catalogo[id]; });
+    var pr = precios.filter(function (q) { return ids.indexOf(q.catalogo_id) >= 0; })[0] || null, dias = pr ? diasEntre_(pr.fecha, hoy) : null;
+    var calza = '', motivo = '';
+    if (si[x.item_id] === 'Anotado que calza') { calza = 'si'; motivo = si[x.item_id]; }
+    else if (no[x.item_id]) { calza = 'no'; motivo = no[x.item_id]; }
+    else if (si[x.item_id]) { calza = 'si'; motivo = si[x.item_id]; }
+    else if ((cod.length >= 4 && codsEq[cod]) || ids.some(function (id) { return catsEq[id]; })) { calza = 'si'; motivo = 'Código en los datos técnicos'; }
+    else {
+      var txt = [i.articulo, i.notas].concat(ids.map(function (id) { return catalogo[id].aplica_a; })).join(' '), pl = palabras(txt);
+      if (pat.length >= 5 && llave(txt).indexOf(pat) >= 0) { calza = 'posible'; motivo = 'Nombra la patente'; }
+      else { var w = nombra.filter(function (z) { return pl.indexOf(' ' + z + ' ') >= 0; })[0]; if (w) { calza = 'posible'; motivo = 'Nombra "' + w.toUpperCase() + '"'; } }
+    }
+    return {
+      item_id: x.item_id, codigo: x.codigo, articulo: x.articulo, codigo_articulo: i.codigo_articulo || '', unidad: x.unidad || '', ubicacion: x.ubicacion || '', del_cliente: x.propietario === 'Cliente',
+      stock: x.stock, calza: calza, motivo: motivo, catalogo_id: pr ? pr.catalogo_id : (ids[0] || ''),
+      costo_neto: pr ? Number(pr.costo_neto) : null, costo_fecha: pr ? pr.fecha : '', costo_antiguo: pr ? dias !== null && dias > vig : false,
+      pedido_costo: pr ? null : (pedidoCosto[x.item_id] || null)
+    };
+  });
+  var orden = { si: 0, posible: 1, '': 2, no: 3 };
+  items.sort(function (a, b) { return orden[a.calza] - orden[b.calza] || (a.stock > 0 ? 0 : 1) - (b.stock > 0 ? 0 : 1) || String(a.articulo).localeCompare(String(b.articulo)); });
+  return { data: { equipo: { id: e.id, nombre_corto: e.nombre_corto || '', patente: e.patente || '' }, items: items }, warnings: [] };
 }
 
 /** Horas trabajadas y facturables por persona, actividad y trabajo. El técnico solo ve las suyas. */
@@ -6596,6 +6691,7 @@ function handleInner_(ctx, action, p) {
     case 'mantencion_revocar': return mantencionRevocar_(ctx, p);
     case 'clientes': return vistaClientes_(ctx, p);
     case 'stock': return vistaStock_(ctx, p);
+    case 'repuestos_vehiculo': return vistaRepuestosVehiculo_(ctx, p);
     case 'horas': return vistaHoras_(ctx, p);
     case 'integridad': requireAdmin_(ctx); return { data: revisarIntegridad_(ctx), warnings: [] };
     case 'pago_trabajadores': return vistaPagoTrabajadores_(ctx, p);
@@ -6766,6 +6862,7 @@ function fmtHM(m){ m = Number(m) || 0; var h = Math.floor(m / 60), r = m % 60; r
 function fmtKm(n){ return (n === '' || n == null) ? '' : Number(n).toLocaleString('es-CL') + ' km'; }
 function dispositivo(){ var w = Math.min(screen.width, screen.height); return w < 600 ? 'Celular' : (w < 1000 ? 'Tablet' : 'PC'); }
 function isAdmin(){ return S.inicio && S.inicio.rol !== 'Tecnico'; }
+function sinTildes(s){ return String(s == null ? '' : s).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim(); }
 function options(list, sel, empty){
   var h = empty ? '<option value="">' + esc(empty) + '</option>' : '';
   (list || []).forEach(function(v){ h += '<option' + (v === sel ? ' selected' : '') + '>' + esc(v) + '</option>'; });
@@ -6780,13 +6877,20 @@ function api(action, payload){
   var usarLlave = S.acceso && action !== 'acceso_abrir';
   var body = JSON.stringify({ action: action, payload: payload, id_token: usarLlave ? null : S.token, sesion: usarLlave ? S.acceso : null });
   var t0 = Date.now();
-  function intento(n){
+  function intento(n, ocupado){
+    ocupado = ocupado || 0;
     return fetch(APP_CONFIG.API_URL, { method:'POST', headers:{ 'Content-Type':'text/plain;charset=utf-8' }, body: body, redirect:'follow' })
       .then(function(r){ return r.json(); })
-      .then(function(r){ anotarTiempo(action, Date.now() - t0, r && r.ms, n, r && r.ok === false ? ((r.error && r.error.code) || 'ERROR') : null); return r; })
+      .then(function(r){ anotarTiempo(action, Date.now() - t0, r && r.ms, n, r && r.ok === false ? ((r.error && r.error.code) || 'ERROR') : null);
+        // 1.46: el servidor atiende un guardado por turno. "Ocupado" = no hizo nada: se espera y se repite con el mismo op_id.
+        if (r && r.ok === false && r.error && r.error.code === 'OCUPADO' && ocupado < 3) {
+          if (!ocupado) toast('Se está guardando otra cosa. Espero mi turno y sigo solo…', 'warn');
+          return new Promise(function(res){ setTimeout(res, 1500 * (ocupado + 1)); }).then(function(){ return intento(n, ocupado + 1); });
+        }
+        return r; })
       .catch(function(e){
         // Reintento con el mismo op_id: el servidor no lo aplica dos veces.
-        if (n < 2) return new Promise(function(res){ setTimeout(res, 1200); }).then(function(){ return intento(n + 1); });
+        if (n < 2) return new Promise(function(res){ setTimeout(res, 1200); }).then(function(){ return intento(n + 1, ocupado); });
         anotarTiempo(action, Date.now() - t0, null, n, 'RED');
         return { ok:false, error:{ code:'RED', message:'Sin conexión con el servidor. Revisa la señal y reintenta.' } };
       });
@@ -7619,17 +7723,32 @@ function cerrarSesion(motivo){
 
 /* ───── pestaña Vehículos (resumen) ───── */
 function renderVehiculos(){
-  var rs = S.inicio.resumen || [];
-  var h = '<h2 class="section-title">Vehículos</h2><p style="margin:-6px 0 12px;color:var(--acero)">Primero el que tuvo el trabajo terminado más reciente.</p>';
-  if (!rs.length) h += '<div class="empty">No hay vehículos para mostrar.</div>';
-  h += '<div class="list">' + rs.map(function(v){
+  var enfocado = document.activeElement && document.activeElement.id === 'vehBuscar';
+  $('main').innerHTML = '<h2 class="section-title">Vehículos</h2><p style="margin:-6px 0 12px;color:var(--acero)">Primero el que tuvo el trabajo terminado más reciente.</p>' +
+    '<input id="vehBuscar" type="search" data-sinorto placeholder="Buscar patente, marca, modelo o cliente" aria-label="Buscar vehículo" autocomplete="off" style="width:100%;margin-bottom:12px;padding:10px 12px;border:1px solid var(--linea);border-radius:var(--radio);background:var(--chapa);font-size:16px" value="' + esc(S.vehBuscar || '') + '">' +
+    '<div id="vehLista"></div>';
+  var b = $('vehBuscar'); b.addEventListener('input', function(){ S.vehBuscar = this.value; pintarVehiculos(); });
+  if (enfocado) { b.focus(); try { b.setSelectionRange(b.value.length, b.value.length); } catch (e) {} }
+  pintarVehiculos();
+}
+/* 1.46: cada palabra buscada debe estar en la patente (con o sin guion), nombre, marca, modelo, código o cliente. */
+function pintarVehiculos(){
+  var cont = $('vehLista'); if (!cont) return;
+  var todos = S.inicio.resumen || [], ps = sinTildes(S.vehBuscar).split(/\s+/).filter(Boolean), junto = sinTildes(S.vehBuscar).replace(/[^a-z0-9]/g, '');
+  var rs = todos.filter(function(v){
+    if (!ps.length) return true;
+    var pat = sinTildes(v.patente).replace(/[^a-z0-9]/g, ''), txt = sinTildes([v.patente, pat, v.nombre_corto, v.marca, v.modelo, v.codigo, v.cliente].join(' '));
+    return (junto && pat.indexOf(junto) >= 0) || ps.every(function(w){ return txt.indexOf(w) >= 0; });
+  });
+  if (!rs.length) { cont.innerHTML = '<div class="empty">' + (todos.length ? 'Ningún vehículo coincide.' : 'No hay vehículos para mostrar.') + '</div>'; return; }
+  var h = '<div class="list">' + rs.map(function(v){
     var prox = [fmtKm(v.proxima_km), v.proxima_horas ? v.proxima_horas + ' h' : '', fmtFecha(v.proxima_fecha)].filter(Boolean).join(' / ');
     return '<button class="item" type="button" data-act="ficha" data-id="' + esc(v.equipo_id) + '">' + plate(v.patente) + '<div class="body"><div class="t">' + esc(v.nombre_corto) + (v.cliente ? ' <span style="font-weight:400;color:var(--acero)">· ' + esc(v.cliente) + '</span>' : '') + '</div>' +
       '<div class="s">' + (v.ultima_fecha ? 'Último: ' + esc(fmtFecha(v.ultima_fecha)) + ' · ' + esc(v.ultima_descripcion.slice(0, 70)) : 'Sin trabajos terminados') + '</div>' +
       '<div class="chips">' + (v.km !== '' && v.km != null ? '<span class="chip">' + fmtKm(v.km) + '</span>' : '') + (prox ? '<span class="chip">Próxima: ' + esc(prox) + '</span>' : '') +
       (v.en_curso ? '<span class="chip warn">En curso</span>' : '') + (v.pendientes_vigentes ? '<span class="chip warn">' + v.pendientes_vigentes + ' pendiente' + (v.pendientes_vigentes > 1 ? 's' : '') + '</span>' : '') + '</div></div></button>';
   }).join('') + '</div>';
-  $('main').innerHTML = h;
+  cont.innerHTML = h;
 }
 
 /* ───── pestaña Clientes (administración) ───── */
@@ -8451,10 +8570,28 @@ function leerNumEditor(v){
   if (v.indexOf(',') >= 0) return Number(v.replace(/\./g, '').replace(',', '.'));
   return Number(v);
 }
+function ivaPs(){ var a = PSU.actual; return a && a.iva_pct !== '' && a.iva_pct != null ? Number(a.iva_pct) : 19; }
+function conCostoMargen(it){ return it.costo_unitario !== '' && it.costo_unitario != null && it.margen_pct !== '' && it.margen_pct != null && Number(it.margen_pct) >= 0 && Number(it.margen_pct) < 100; }
 function precioVisible(it){
   if (it.precio_unitario == null || it.precio_unitario === '') return '';
-  var tiene = it.costo_unitario !== '' && it.costo_unitario != null && it.margen_pct !== '' && it.margen_pct != null && Number(it.margen_pct) < 100;
-  return tiene && Number(it.precio_unitario) === Math.round(Number(it.costo_unitario) / (1 - Number(it.margen_pct) / 100)) ? '' : it.precio_unitario;
+  return conCostoMargen(it) && Number(it.precio_unitario) === precioCliente_(it.costo_unitario, it.margen_pct, ivaPs()).neto ? '' : it.precio_unitario;
+}
+/* 1.46: precio calculado antes del redondeo: se respeta tal cual, pero si cambia el costo o el margen se recalcula. */
+function precioAntiguo(it){ return precioVisible(it) !== '' && conCostoMargen(it) && Number(it.precio_unitario) === precioSinRedondeo_(it.costo_unitario, it.margen_pct); }
+var MARGENES = [5, 10, 15, 20, 25];
+function margenMalo(m){ return m !== '' && m != null && (!(Number(m) >= 0 && Number(m) < 100) || margenDudoso_(m)); }
+/* Botones de margen + "Otro". El valor vive siempre en el campo (clase o id indicados), que se ve solo con "Otro". */
+function botonesMargen(valor, attr, act){
+  var v = valor == null || valor === '' ? '' : Number(valor), otro = v !== '' && MARGENES.indexOf(v) < 0;
+  return '<div class="f" style="margin-bottom:10px"><span style="display:block;font-size:14px;color:var(--acero);margin-bottom:4px">Margen</span><div class="mgs" role="group" aria-label="Margen">' + MARGENES.map(function(m){ return '<button class="mg" type="button" data-act="' + act + '" data-m="' + m + '" aria-pressed="' + (v === m) + '">' + m + ' %</button>'; }).join('') +
+    '<button class="mg" type="button" data-act="' + act + '" data-m="otro" aria-pressed="' + otro + '">Otro</button></div>' +
+    '<input ' + attr + ' inputmode="decimal" aria-label="Otro margen, en %" placeholder="Margen en %, ej. 30 (0 = al costo)" style="margin-top:6px" value="' + esc(numEditor(valor)) + '"' + (otro ? '' : ' hidden') + '></div>';
+}
+function tocarMargen(el, inp){
+  var m = el.getAttribute('data-m');
+  Array.prototype.forEach.call(el.parentNode.querySelectorAll('.mg'), function(b){ b.setAttribute('aria-pressed', String(b === el)); });
+  if (m === 'otro') { inp.hidden = false; inp.focus(); inp.select(); return; }
+  inp.hidden = true; inp.value = m; inp.dispatchEvent(new Event('input', { bubbles: true }));
 }
 function filaItemPs(it, i){
   var L = S.inicio.listas || {}, E = S.inicio.enums || {};
@@ -8463,8 +8600,8 @@ function filaItemPs(it, i){
     '<div class="row2"><label class="f"><span>Tipo</span><select class="i piTipo">' + options(E.tipo_concepto, it.tipo || 'Repuesto') + '</select></label><label class="f"><span>Cantidad</span><input class="i piCant" inputmode="decimal" value="' + esc(numEditor(it.cantidad == null ? 1 : it.cantidad)) + '"></label></div>' +
     '<label class="f"><span>Descripción para el cliente *</span><input class="i piDesc" value="' + esc(it.descripcion || '') + '"></label>' +
     '<label class="f"><span>Repuesto del catálogo (opcional)</span><select class="i piCat">' + catOpts + '</select></label>' +
-    '<div class="row2"><label class="f"><span>Costo neto (interno)</span><input class="i piCosto" inputmode="numeric" value="' + esc(numEditor(it.costo_unitario)) + '"></label><label class="f"><span>Margen %</span><input class="i piMargen" inputmode="decimal" value="' + esc(numEditor(it.margen_pct)) + '"></label></div>' +
-    '<label class="f"><span>Precio neto unitario al cliente (vacío = costo y margen)</span><input class="i piPrecio" inputmode="numeric" value="' + esc(numEditor(precioVisible(it))) + '"></label>' +
+    '<label class="f"><span>Costo neto (interno)</span><input class="i piCosto" inputmode="numeric" value="' + esc(numEditor(it.costo_unitario)) + '"></label>' + botonesMargen(it.margen_pct, 'class="i piMargen"', 'ps-mg') +
+    '<label class="f"><span>Precio neto unitario al cliente (vacío = costo y margen, redondeado)</span><input class="i piPrecio"' + (precioAntiguo(it) ? ' data-antiguo="1"' : '') + ' inputmode="numeric" value="' + esc(numEditor(precioVisible(it))) + '"></label>' +
     '<label class="f"><span>Grupo de alternativas (ej. Bujías: mismo texto = el cliente elige una)</span><input class="i piAlt" maxlength="40" value="' + esc(it.alternativa || '') + '" placeholder="Vacío = ítem normal"></label>' +
     '<label class="f"><span>Etapa (ej. Etapa 1 · nacional: mismo texto = misma sección con subtotal; en la web parte marcado)</span><input class="i piEtapa" maxlength="40" value="' + esc(it.etapa || '') + '" placeholder="Vacío = sin etapas"></label>' +
     '<div class="inline" style="justify-content:space-between;flex-wrap:wrap"><label class="inline" style="gap:8px"><input type="checkbox" class="piOpc"' + (it.opcional === true ? ' checked' : '') + '> Opcional (recomendado)</label><span class="s piCalc" style="color:var(--acero)"></span><span class="inline" style="gap:6px"><button class="btn ghost" type="button" data-act="ps-alt" title="Agrega otra opción de este ítem (ej. original / japonesa / china)">+ Alternativa</button><button class="btn ghost" type="button" data-act="ps-quitar">Quitar</button></span></div></div>';
@@ -8497,7 +8634,7 @@ function editorPresupuesto(x){
     '<label class="f"><span>Texto del fondo para el cliente</span><input class="i" id="psFondoTxt" maxlength="160" value="' + esc(p.fondo_texto || '') + '" placeholder="Fondo para compras y trabajos adicionales (anticipo, se rinde con boletas y facturas)"></label>' +
     '<label class="f"><span>Notas internas (no se publican)</span><textarea class="i" id="psNotas" rows="2">' + esc(p.notas || '') + '</textarea></label></div>' +
     '<h3 style="margin:14px 0 6px">Ítems</h3><div id="psItems"></div>' +
-    '<button class="btn" type="button" data-act="ps-item" style="margin-bottom:10px">+ Agregar ítem</button>' +
+    '<button class="btn" type="button" data-act="ps-item" style="margin-bottom:10px">+ Agregar ítem</button> <button class="btn ghost" type="button" data-act="ps-inv" style="margin-bottom:10px">+ Del inventario</button><div id="psInv" class="block" hidden></div>' +
     '<div class="block" id="psTot"></div></fieldset>';
   h += '<div style="display:grid;gap:8px">' + (!cerrado ? '<button class="btn big" type="button" data-act="ps-guardar">Guardar</button>' : '') +
     (p.id && !cerrado ? '<button class="btn big go" type="button" data-act="ps-directo">Enviar por enlace directo</button><button class="btn big ghost" type="button" data-act="ps-publicar">' + (p.estado === 'Publicado' ? 'Actualizar en su portal' : 'Publicar en su portal') + '</button>' : '') +
@@ -8521,13 +8658,15 @@ function leerItemsPs(){
 function calcItemPs(it){
   var costo = it.costo_unitario;
   if (costo === '' && it.catalogo_id) { var c = (PSU.cat || []).filter(function(z){ return z.id === it.catalogo_id; })[0]; if (c && c.ultimo) costo = c.ultimo.costo_neto; }
-  var precio = it.precio_unitario !== '' ? it.precio_unitario : (costo !== '' && it.margen_pct !== '' && it.margen_pct < 100 ? Math.round(costo / (1 - it.margen_pct / 100)) : null);
+  var precio = it.precio_unitario !== '' ? it.precio_unitario : (costo !== '' && it.margen_pct !== '' && !margenMalo(it.margen_pct) ? precioCliente_(costo, it.margen_pct, ivaPs()).neto : null);
   var cant = it.cantidad === '' ? 1 : it.cantidad;
   return { costo: costo === '' ? null : costo, precio: precio, total: precio == null ? null : Math.round(cant * precio), cant: cant };
 }
 function pintarItemsPs(){
   var box = $('psItems'); if (!box) return;
   box.innerHTML = PSU.items.map(filaItemPs).join('') || '<div class="empty">Sin ítems.</div>';
+  // 1.46: con un precio calculado antes del redondeo, cambiar el costo o el margen lo vuelve a calcular.
+  Array.prototype.forEach.call(box.querySelectorAll('.piCosto,.piMargen'), function(i){ i.addEventListener('input', function(){ var pr = i.closest('.psItem').querySelector('.piPrecio'); if (pr.getAttribute('data-antiguo')) { pr.value = ''; pr.removeAttribute('data-antiguo'); } }); });
   Array.prototype.forEach.call(box.querySelectorAll('input,select'), function(i){ i.addEventListener('input', totalesPs); i.addEventListener('change', totalesPs); });
   totalesPs();
 }
@@ -8536,7 +8675,7 @@ function totalesPs(){
   var iva = PSU.actual && PSU.actual.iva_pct !== '' && PSU.actual.iva_pct != null ? Number(PSU.actual.iva_pct) : 19, nec = 0, opc = 0, costo = 0, ventaC = 0, grupos = {}, desde = false, avisoG = [], etapasPs = {}, etapasOrden = [];
   Array.prototype.forEach.call(document.querySelectorAll('.psItem'), function(el){
     var it = PSU.items[+el.getAttribute('data-i')], c = calcItemPs(it);
-    el.querySelector('.piCalc').textContent = c.total == null ? 'Falta precio' : pesos(c.precio) + ' c/u · total ' + pesos(c.total) + ' neto';
+    el.querySelector('.piCalc').textContent = margenMalo(it.margen_pct) ? 'Margen no válido: usa 5, 10, 15, 20 o 25' : c.total == null ? (c.costo != null ? 'Elige el margen' : 'Falta precio') : pesos(c.precio) + ' neto c/u · ' + pesos(conIva_(c.total, iva)) + ' con IVA' + (c.cant !== 1 ? ' por ' + numEditor(c.cant) : '');
     if (it.alternativa) { var gk = it.alternativa.toLowerCase(); (grupos[gk] = grupos[gk] || { nombre: it.alternativa, items: [] }).items.push({ opcional: !!it.opcional, total: c.total }); }
     else if (c.total != null) { if (it.opcional) opc += c.total; else nec += c.total; }
     if (c.costo != null) { costo += c.costo * c.cant; if (c.total != null) ventaC += c.total; }
@@ -8551,26 +8690,80 @@ function totalesPs(){
     if (g.items.some(function(x){ return x.opcional !== op; })) avisoG.push('en "' + g.nombre + '" marca todas como opcionales o ninguna');
     if (op) opc += min; else { nec += min; if (Math.max.apply(null, ts) !== min) desde = true; }
   });
-  var ci = function(n){ return n + Math.round(n * iva / 100); };
+  var ci = function(n){ return conIva_(n, iva); };
   var t = $('psTot'); if (!t) return;
   t.innerHTML = (avisoG.length ? '<p class="s" style="margin:0 0 6px;color:var(--senal)">Grupos: ' + esc(avisoG.join('; ')) + '. Así no se puede publicar.</p>' : '') +
-    '<dl class="kv"><dt>Necesario neto' + (desde ? ' (desde)' : '') + '</dt><dd>' + pesos(nec) + '</dd><dt>IVA ' + iva + ' %</dt><dd>' + pesos(Math.round(nec * iva / 100)) + '</dd><dt><b>Total al cliente' + (desde ? ' desde' : '') + '</b></dt><dd><b>' + pesos(ci(nec)) + '</b></dd>' +
+    '<dl class="kv"><dt>Necesario neto' + (desde ? ' (desde)' : '') + '</dt><dd>' + pesos(nec) + '</dd><dt>IVA ' + iva + ' %</dt><dd>' + pesos(ci(nec) - nec) + '</dd><dt><b>Total al cliente' + (desde ? ' desde' : '') + '</b></dt><dd><b>' + pesos(ci(nec)) + '</b></dd>' +
     (opc ? '<dt>Opcional</dt><dd>' + pesos(ci(opc)) + ' con IVA</dd>' : '') +
     etapasOrden.map(function(k){ return '<dt>' + esc(etapasPs[k].nombre) + '</dt><dd>' + pesos(ci(etapasPs[k].total)) + ' con IVA</dd>'; }).join('') +
     (etapasOrden.length ? '<dt><b>Todo marcado (como parte en la web)</b></dt><dd><b>' + pesos(ci(etapasOrden.reduce(function(s, k){ return s + etapasPs[k].total; }, 0) + PSU.items.filter(function(it){ return !it.etapa; }).reduce(function(s, it){ var c = calcItemPs(it); return s + (it.alternativa ? 0 : (c.total || 0)); }, 0))) + '</b></dd>' : '') +
     (costo ? '<dt>Costo (interno)</dt><dd>' + pesos(costo) + (ventaC ? ' · margen ' + Math.round((1 - costo / ventaC) * 100) + ' % en ítems con costo' : '') + '</dd>' : '') + '</dl>';
+}
+/* ───── 1.46: agregar desde el inventario lo que calza en el vehículo del presupuesto ───── */
+function abrirInvPs(recargar){
+  var box = $('psInv'); if (!box) return;
+  if (!box.hidden && !recargar) { box.hidden = true; return; }
+  box.hidden = false; if (!recargar) { PSU.invQ = ''; box.innerHTML = '<div class="empty">Buscando en el inventario…</div>'; }
+  return call('repuestos_vehiculo', { trabajo_id: PSU.actual.presupuesto.trabajo_id }).then(function(r){
+    if ($('psInv') !== box) return;
+    PSU.inv = r.data; var e = r.data.equipo;
+    box.innerHTML = '<h3>Inventario para ' + esc(e.nombre_corto) + (e.patente ? ' · ' + esc(e.patente) : '') + '</h3>' +
+      '<input class="i" id="psInvQ" type="search" data-sinorto autocomplete="off" aria-label="Buscar en el inventario" placeholder="Buscar en todo el inventario (ej. filtro)" value="' + esc(PSU.invQ) + '" style="margin-bottom:8px"><div id="psInvLista"></div>' +
+      '<p class="s" style="margin:8px 0 0;color:var(--acero)">Agregar al presupuesto no descuenta stock: se descuenta cuando registras su salida.</p>';
+    $('psInvQ').addEventListener('input', function(){ PSU.invQ = this.value; pintarInvPs(); });
+    pintarInvPs();
+  }).catch(function(){ if ($('psInv') === box) box.hidden = true; });
+}
+function pintarInvPs(){
+  var box = $('psInvLista'); if (!box || !PSU.inv) return;
+  var ws = sinTildes(PSU.invQ).split(/\s+/).filter(Boolean), todos = PSU.inv.items;
+  var l = todos.filter(function(x){
+    if (!ws.length) return x.calza === 'si' || x.calza === 'posible';
+    var t = sinTildes([x.codigo, x.articulo, x.codigo_articulo, x.ubicacion].join(' ')); return ws.every(function(w){ return t.indexOf(w) >= 0; });
+  });
+  if (!l.length) { box.innerHTML = '<div class="empty">' + (!todos.length ? 'El inventario está vacío.' : ws.length ? 'Nada coincide.' : 'Todavía no hay artículos anotados para este vehículo. Búscalo arriba y toca «Calza en este vehículo»: la próxima vez saldrá solo.') + '</div>'; return; }
+  box.innerHTML = l.slice(0, 40).map(function(x){
+    var ya = PSU.items.some(function(it){ return String(it.notas || '').indexOf('Inventario ' + x.codigo) === 0; });
+    var chip = function(t, c){ return '<span class="chip' + (c ? ' ' + c : '') + '">' + esc(t) + '</span>'; };
+    return '<div style="border-top:1px solid var(--linea);padding:10px 0"><div style="font-weight:600">' + esc(x.articulo) + (x.codigo_articulo ? ' · ' + esc(x.codigo_articulo) : '') + '</div><div class="chips">' +
+      (x.stock == null ? chip('Stock sin contar', 'warn') : x.stock > 0 ? chip('Quedan ' + numEditor(x.stock) + ' ' + x.unidad, 'ok') : chip('Sin stock', 'warn')) +
+      (x.del_cliente ? chip('Es del cliente: va en $0') : x.costo_neto != null ? chip('Costo ' + pesos(x.costo_neto) + ' neto' + (x.costo_antiguo ? ' · del ' + fmtFecha(x.costo_fecha) + ', confirmar' : ''), x.costo_antiguo ? 'warn' : '') : chip('Sin costo registrado', 'warn')) +
+      (x.motivo ? chip((x.calza === 'posible' ? 'Posible: ' : '') + x.motivo, x.calza === 'no' ? 'warn' : '') : '') + (x.ubicacion ? chip(x.ubicacion) : '') + '</div>' +
+      (!x.del_cliente && x.costo_neto == null && x.pedido_costo ? '<div class="s" style="color:var(--acero)">En el pedido ' + esc(x.pedido_costo.codigo) + ' costó ' + pesos(x.pedido_costo.monto) + (x.pedido_costo.cantidad ? ' por ' + esc(numEditor(x.pedido_costo.cantidad)) : '') + ' (revisa si es neto).</div>' : '') +
+      '<div class="inline" style="gap:6px;flex-wrap:wrap;margin-top:8px"><button class="btn" type="button" data-act="ps-inv-add" data-id="' + esc(x.item_id) + '">' + (ya ? 'Agregar otra vez' : 'Agregar') + '</button>' + (ya ? '<span class="s">✓ Ya está en el presupuesto</span>' : '') +
+      (x.motivo !== 'Anotado que calza' ? '<button class="btn ghost" type="button" data-act="ps-inv-calza" data-id="' + esc(x.item_id) + '">Calza en este vehículo</button>' : '') + '</div></div>';
+  }).join('') + (l.length > 40 ? '<p class="s">Hay ' + l.length + ' resultados: escribe algo más para acotar.</p>' : '');
+}
+function itemInv(id){ return ((PSU.inv || {}).items || []).filter(function(x){ return x.item_id === id; })[0]; }
+function agregarInvPs(id){
+  var x = itemInv(id); if (!x) return;
+  leerItemsPs();
+  var it = { tipo: 'Repuesto', descripcion: x.articulo + (x.del_cliente ? ' (repuesto del cliente)' : ''), cantidad: 1, unidad: x.unidad, opcional: false, catalogo_id: x.catalogo_id || '', costo_unitario: '', margen_pct: '', notas: 'Inventario ' + x.codigo };
+  if (x.del_cliente) { it.costo_unitario = 0; it.precio_unitario = 0; it.catalogo_id = ''; } else if (x.costo_neto != null) it.costo_unitario = x.costo_neto;
+  PSU.items.push(it); pintarItemsPs(); pintarInvPs();
+  toast('Agregado: ' + x.articulo + '.' + (x.del_cliente ? '' : x.costo_neto != null ? ' Elige el margen.' : ' Escribe el costo y elige el margen.'));
+}
+function calzaInvPs(id, btn){
+  var x = itemInv(id); if (!x) return;
+  btn.disabled = true;
+  var d = { equipo_id: PSU.inv.equipo.id, tipo: /filtro/i.test(x.articulo) ? 'Filtro' : 'Repuesto', descripcion: x.articulo, especificacion: x.codigo_articulo || '', item_id: x.item_id, confirmado: true, fuente: 'Inventario ' + x.codigo };
+  if (x.catalogo_id) d.catalogo_id = x.catalogo_id;
+  call('crear', { tabla: 'REFERENCIAS', datos: d, op_id: opId() }).then(function(){ toast('Anotado: calza en ' + PSU.inv.equipo.nombre_corto + '.'); return abrirInvPs(true); }).catch(function(){ btn.disabled = false; });
 }
 function guardarPresupuesto(btn, luego){
   leerItemsPs();
   var p = PSU.actual.presupuesto;
   if (!$('psTit').value.trim()) { toast('Escribe el título.', 'err'); return Promise.reject(); }
   if (PSU.items.some(function(it){ return !it.descripcion; })) { toast('Cada ítem necesita descripción.', 'err'); return Promise.reject(); }
+  var malo = PSU.items.filter(function(it){ return margenMalo(it.margen_pct); })[0];
+  if (malo) { toast('"' + malo.descripcion + '": el margen ' + numEditor(malo.margen_pct) + ' % no es válido. Usa 5, 10, 15, 20 o 25, u "Otro" (0 = al costo).', 'err'); return Promise.reject(); }
   var cab = { trabajo_id: p.trabajo_id, titulo: $('psTit').value.trim(), diagnostico: $('psDiag').value.trim(), condiciones: $('psCond').value.trim(), validez_dias: $('psVal').value.trim() === '' ? '' : Number($('psVal').value), notas: $('psNotas').value.trim(),
     cobro: Array.prototype.map.call(document.querySelectorAll('.psCobro:checked'), function(c){ return c.value; }).join(','),
     incluir_saldo: $('psSaldo').checked, fondo: $('psFondo').value.replace(/[^\d]/g, '') === '' ? '' : Number($('psFondo').value.replace(/[^\d]/g, '')), fondo_texto: $('psFondoTxt').value.trim(), saldo_texto: $('psSaldoTxt').value.trim() };
   if (p.id) { cab.id = p.id; cab.version = p.version; delete cab.trabajo_id; }
   var items = PSU.items.map(function(it, i){
     var o = { orden: i + 1, tipo: it.tipo, descripcion: it.descripcion, cantidad: it.cantidad, catalogo_id: it.catalogo_id, costo_unitario: it.costo_unitario, margen_pct: it.margen_pct, precio_unitario: it.precio_unitario, opcional: it.opcional, alternativa: it.alternativa || '', etapa: it.etapa || '' };
+    if (it.notas) o.notas = it.notas; if (it.unidad) o.unidad = it.unidad;
     if (it.id) { o.id = it.id; o.version = it.version; }
     return o;
   });
@@ -8996,7 +9189,7 @@ function abrirArticulo(id){
   h += '<div class="block"><h3>Condiciones de ' + esc(pv.nombre || 'proveedor') + '</h3><p class="s" style="margin:0">Precios ' + esc(pv.precios_base || 'sin dato') + ' · descuento habitual ' + (pv.descuento_pct === null || pv.descuento_pct === undefined ? 'sin dato' : esc(pv.descuento_pct) + ' %') + (pv.descuento_condicion ? ' (' + esc(pv.descuento_condicion) + ')' : '') + (pv.medios_pago ? ' · pago: ' + esc(pv.medios_pago) : '') + (pv.telefono ? ' · ' + esc(pv.telefono) : '') + '</p></div>';
   if (u) {
     h += '<div class="block"><h3>Precio al cliente</h3><p class="s" style="margin:0 0 8px">Último costo: ' + pesos(u.costo_neto) + ' neto (' + pesos(u.costo_con_iva) + ' con IVA) · ' + esc(fmtFecha(u.fecha)) + (x.vigente ? '' : ' · <b>tiene ' + x.dias + ' días: confírmalo con el proveedor</b>') + '</p>' +
-      '<div class="row2"><label class="f"><span>Margen %</span><input class="i" id="catMargen" inputmode="decimal" value="' + esc(CAT.margen || '') + '" placeholder="Ej. 10"></label><label class="f"><span>Cantidad</span><input class="i" id="catCant" inputmode="decimal" value="1"></label></div><div id="catCalc" class="s"></div></div>';
+      '' + botonesMargen(String(CAT.margen || '').replace(',', '.'), 'class="i" id="catMargen"', 'cat-mg') + '<label class="f"><span>Cantidad</span><input class="i" id="catCant" inputmode="decimal" value="1"></label><div id="catCalc" class="s"></div></div>';
   } else h += '<div class="block"><p class="s" style="margin:0">Sin precio registrado. Cárgalo desde la factura o cotización (IA o Datos → Precios).</p></div>';
   if (x.historial.length) h += '<div class="block"><h3>Historial de precios</h3><ul style="margin:0;padding-left:18px">' + x.historial.map(function(p){ return '<li class="s">' + esc(fmtFecha(p.fecha)) + ' · ' + esc(p.tipo) + (p.origen ? ' ' + esc(p.origen) : '') + (p.equipo ? ' · para ' + esc(p.equipo) : '') + ' · lista ' + pesos(p.precio_lista) + ' ' + esc(p.base) + (p.descuento_pct ? ' − ' + esc(p.descuento_pct) + ' %' : '') + ' → ' + pesos(p.costo_neto) + ' neto / ' + pesos(p.costo_con_iva) + ' con IVA' + (p.documento ? ' · ' + esc(p.documento) : '') + '</li>'; }).join('') + '</ul></div>';
   if (x.ventas && x.ventas.length) h += '<div class="block"><h3>Vendido al cliente</h3><ul style="margin:0;padding-left:18px">' + x.ventas.map(function(s){ return '<li class="s">' + esc(s.donde) + (s.fecha ? ' · ' + esc(fmtFecha(s.fecha)) : '') + (s.equipo ? ' · ' + esc(s.equipo) : '') + ' · ' + (s.precio_neto !== null && s.precio_neto !== undefined ? pesos(s.precio_neto) + ' neto c/u' : pesos(s.cobrado) + ' cobrado' + (s.iva ? ' (' + esc(s.iva) + ')' : '')) + (s.estado ? ' · ' + esc(s.estado) : '') + '</li>'; }).join('') + '</ul></div>';
@@ -9006,9 +9199,10 @@ function abrirArticulo(id){
     var calc = function(){
       var m = String($('catMargen').value).replace(',', '.'), n = Number(String($('catCant').value).replace(',', '.')) || 1;
       CAT.margen = $('catMargen').value;
-      if (m === '') { $('catCalc').innerHTML = 'Escribe el margen para ver el precio al cliente.'; return; }
+      if (m === '') { $('catCalc').innerHTML = 'Elige el margen para ver el precio al cliente.'; return; }
+      if (margenMalo(m)) { $('catCalc').textContent = 'Margen no válido: usa 5, 10, 15, 20 o 25 (o 0 para vender al costo).'; return; }
       var r; try { r = precioCliente_(u.costo_neto, Number(m), d.iva_pct); } catch (e) { $('catCalc').textContent = e.message; return; }
-      $('catCalc').innerHTML = pesos(u.costo_neto) + ' ÷ (1 − ' + esc(m) + ' %) = <b>' + pesos(r.neto) + ' neto</b> · ' + pesos(r.con_iva) + ' con IVA' + (n !== 1 ? '<br>× ' + n + ' = <b>' + pesos(Math.round(r.neto * n)) + ' neto</b> · ' + pesos(Math.round(r.con_iva * n)) + ' con IVA' : '') + '<br>Ganancia: ' + pesos(Math.round((r.neto - u.costo_neto) * n)) + ' neto.';
+      $('catCalc').innerHTML = pesos(u.costo_neto) + ' ÷ (1 − ' + esc(m) + ' %), redondeado = <b>' + pesos(r.neto) + ' neto</b> · ' + pesos(r.con_iva) + ' con IVA' + (n !== 1 ? '<br>× ' + n + ' = <b>' + pesos(Math.round(r.neto * n)) + ' neto</b> · ' + pesos(conIva_(Math.round(r.neto * n), d.iva_pct)) + ' con IVA' : '') + '<br>Ganancia: ' + pesos(Math.round((r.neto - u.costo_neto) * n)) + ' neto.';
     };
     $('catMargen').addEventListener('input', calc); $('catCant').addEventListener('input', calc); calc();
   }
@@ -9210,6 +9404,11 @@ document.addEventListener('click', function(ev){
   else if (a === 'ps-abrir') asegurarClientes().then(function(){ abrirPresupuesto(id); }).catch(function(){ abrirPresupuesto(id); });
   else if (a === 'ps-nuevo') nuevoPresupuesto();
   else if (a === 'ps-item') { leerItemsPs(); PSU.items.push({ tipo: 'Repuesto', cantidad: 1, opcional: false }); pintarItemsPs(); }
+  else if (a === 'ps-mg') tocarMargen(el, el.closest('.psItem').querySelector('.piMargen'));
+  else if (a === 'cat-mg') tocarMargen(el, $('catMargen'));
+  else if (a === 'ps-inv') abrirInvPs();
+  else if (a === 'ps-inv-add') agregarInvPs(id);
+  else if (a === 'ps-inv-calza') calzaInvPs(id, el);
   else if (a === 'ps-alt') {
     // 1.33: otra opción del mismo ítem; si no tenía grupo, el grupo toma su descripción.
     leerItemsPs(); var ai = +el.closest('.psItem').getAttribute('data-i'), base = PSU.items[ai]; if (!base) return;
@@ -9413,6 +9612,9 @@ var DemoApi = (function(){
   H(vic, 'crear', { tabla:'PRECIOS', datos:{ catalogo_id:ca1.id, fecha:isoD(90), tipo:'Compra', precio_lista:18500, documento:'Factura 880' } });
   H(vic, 'crear', { tabla:'PRECIOS', datos:{ catalogo_id:ca1.id, fecha:isoD(3), tipo:'Compra', precio_lista:20000, documento:'Factura 1001' } });
   H(vic, 'crear', { tabla:'PRECIOS', datos:{ catalogo_id:ca2.id, fecha:isoD(75), tipo:'Cotización', precio_lista:23800, documento:'Cotización por WhatsApp' } });
+  H(vic, 'crear', { tabla:'INVENTARIO', datos:{ articulo:'Filtro de aceite Hilux', codigo_articulo:'W712', unidad:'un', propietario:'Taller', conteo_inicial:3, conteo_confirmado:true, fecha_conteo:isoD(5) } });
+  H(vic, 'crear', { tabla:'INVENTARIO', datos:{ articulo:'Filtro de combustible', codigo_articulo:'FC-8810', unidad:'un', propietario:'Taller', conteo_inicial:1, conteo_confirmado:true, fecha_conteo:isoD(5) } });
+  H(vic, 'crear', { tabla:'INVENTARIO', datos:{ articulo:'Filtro de aire Volvo FH', unidad:'un', propietario:'Cliente', cliente_id:c1.id, conteo_inicial:2, conteo_confirmado:true, fecha_conteo:isoD(5) } });
   H(vic, 'crear', { tabla:'PENDIENTES', datos:{ equipo_id:e1.id, trabajo_origen_id:h1.id, descripcion:'Cambiar filtro secador de aire', objetivo:'Próxima mantención', estado:'Abierto', visible_tecnico:true } });
   H(vic, 'crear', { tabla:'DETALLE', datos:{ trabajo_id:t1.id, tipo:'Procedimiento', componente:'Bomba de agua', descripcion:'Torque pernos bomba de agua 25 Nm en cruz. Usar sello nuevo.', visible_tecnico:true } });
   H(vic, 'crear', { tabla:'DETALLE', datos:{ trabajo_id:t1.id, tipo:'Observación', descripcion:'Cliente pide factura a nombre de la casa matriz (dato interno).' } });
@@ -9435,6 +9637,91 @@ var DemoApi = (function(){
     }
   };
 })();
+
+/* ───── 1.46: sugerencias al escribir (palabras del taller y respuestas típicas). Nunca cambia nada sola: hay que tocarla. ───── */
+var VOCABULARIO = ('aceite de motor|aceite de caja|aceite de diferencial|aceite hidráulico|abrazadera|acumulador|afinamiento|alineación|alternador|amortiguador|amortiguador delantero|amortiguador trasero|anticongelante|árbol de levas|arnés eléctrico|balanceo|bandeja de suspensión|batería|biela|bocina|bobina de encendido|bomba de agua|bomba de aceite|bomba de combustible|bomba de dirección|bomba de freno|bomba inyectora|bujía|bujía incandescente|bujías|buje|cable de encendido|caja de cambios|caja de dirección|caliper|cambio de aceite|cambio de aceite y filtros|camisa|cardán|cárter|catalizador|chicotes|cigüeñal|cilindro de rueda|cilindro hidráulico|cilindro maestro|compresión|compresor de aire|conector|correa de accesorios|correa de distribución|correa auxiliar|cremallera|cruceta|cubrepolvo|culata|deflector|desgaste|desmontaje|diagnóstico|diferencial|dirección hidráulica|disco de freno|discos de freno|distribución|electroventilador|embrague|empaquetadura de culata|empaquetadura|escáner|espárrago|evaporador|filtro de aceite|filtro de aire|filtro de cabina|filtro de combustible|filtro de petróleo|filtro hidráulico|filtro secador|frenos|fuga de aceite|fuga de refrigerante|fuga de combustible|fusible|grasa|homocinética|horómetro|instalación|intercooler|inyector|inyectores|kilometraje|kit de distribución|kit de embrague|limpieza de inyectores|limpieza de cuerpo de aceleración|líquido de frenos|luces|lubricación|mangueras|manguera|mantención|mantención preventiva|mano de obra|motor de partida|múltiple de admisión|múltiple de escape|neumático|neumáticos|palier|parabrisas|pastillas de freno|perno|pernos|pistón|polea|presión de aceite|prensa de embrague|prueba de ruta|radiador|rectificado|refrigerante|regulador|relé|rellenar|reparación|repuesto|repuestos|resorte|retén|retén de cigüeñal|revisión|revisión técnica|rodamiento|rodamiento de rueda|rótula|sello|sensor de oxígeno|sensor de temperatura|sensor de presión|servicio|silenciador|soporte de motor|soporte de caja|suspensión|tambor de freno|tapón de cárter|tensor de correa|terminal de dirección|termostato|tornillo|torque|transmisión|turbo|válvula|válvula termostática|válvulas|ventilador|viscosidad|volante de motor|zapatas de freno').split('|')
+  .map(function(t){ return { t: t, n: sinTildes(t) }; });
+var CONOCIDAS = {}; VOCABULARIO.forEach(function(v){ v.n.split(' ').forEach(function(w){ CONOCIDAS[w] = true; }); });
+/* Respuestas típicas por campo: se muestran al tocarlo y se filtran al escribir. */
+function frasesDe(el){
+  var d = new Date(), dos = function(n){ return (n < 10 ? '0' : '') + n; }, hoy = dos(d.getDate()) + '-' + dos(d.getMonth() + 1);
+  if (el.id === 'pcDet') {
+    var v = $('pcDec') && $('pcDec').value === 'Rechazado' ? 'Rechazó' : 'Autorizó';
+    return ['por WhatsApp', 'por teléfono', 'en persona', 'por correo'].map(function(m){ return v + ' ' + m + ' el ' + hoy; });
+  }
+  if (el.id === 'psrMotivo') return ['Se reemplaza por otro presupuesto', 'El cliente no lo va a hacer por ahora', 'Trabajo terminado', 'Era una prueba'];
+  if (el.id === 'psTit') return ['Cambio de aceite y filtros', 'Mantención preventiva', 'Reparación de frenos', 'Reparación de suspensión', 'Diagnóstico'];
+  return [];
+}
+/* true si a y b difieren en una sola letra (cambiada, de más, de menos o dos invertidas). */
+function casiIgual(a, b){
+  if (a === b || Math.abs(a.length - b.length) > 1) return false;
+  var i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  if (a.length === b.length) return a.slice(i + 1) === b.slice(i + 1) || (a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2));
+  return a.length > b.length ? a.slice(i + 1) === b.slice(i) : a.slice(i) === b.slice(i + 1);
+}
+/* Para un texto y la posición del cursor: [{ texto, desde }] = con qué reemplazar desde "desde" hasta el cursor. */
+function sugerir(texto, cur, frases){
+  var antes = texto.slice(0, cur), out = [], vistos = {};
+  if (/[\wáéíóúüñ]/i.test(texto.charAt(cur))) return out;
+  var poner = function(t, desde){ var k = desde + '|' + t; if (!vistos[k] && t !== antes.slice(desde) && out.length < 5) { vistos[k] = true; out.push({ texto: t, desde: desde }); } };
+  var todo = sinTildes(texto); (frases || []).forEach(function(f){ if (cur === texto.length && sinTildes(f).indexOf(todo) === 0) poner(f, 0); });
+  var re = /[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+/g, m, ini = [];
+  while ((m = re.exec(antes))) ini.push(m.index);
+  if (!ini.length || !/[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]$/.test(antes)) return out;
+  var mayus = function(t, desde){ var c = antes.charAt(desde); return c !== c.toLowerCase() ? t.charAt(0).toUpperCase() + t.slice(1) : t; };
+  for (var k = Math.min(4, ini.length); k >= 1; k--) {
+    var d = ini[ini.length - k], seg = sinTildes(antes.slice(d)); if (seg.length < 3) continue;
+    VOCABULARIO.forEach(function(v){ if (v.n.indexOf(seg) === 0) poner(mayus(v.t, d), d); });
+  }
+  var du = ini[ini.length - 1], w = sinTildes(antes.slice(du));
+  if (w.length >= 5 && !CONOCIDAS[w] && !CONOCIDAS[w.replace(/e?s$/, '')] && !CONOCIDAS[w.replace(/s$/, '')])
+    VOCABULARIO.forEach(function(v){ if (v.n.indexOf(' ') < 0 ? casiIgual(w, v.n) : false) poner(mayus(v.t, du), du); else v.n.split(' ').forEach(function(p, i){ if (p.length >= 5 && casiIgual(w, p)) poner(mayus(v.t.split(' ')[i], du), du); }); });
+  return out;
+}
+var SUG = { el: null, caja: null, l: [], i: -1 };
+function sugCerrar(){ if (SUG.caja) SUG.caja.remove(); SUG.el = null; SUG.caja = null; SUG.l = []; SUG.i = -1; }
+function sugSirve(el){
+  if (!el || !el.tagName || el.readOnly || el.disabled || el.hasAttribute('data-sinorto')) return false;
+  if (el.tagName !== 'TEXTAREA' && !(el.tagName === 'INPUT' && (el.type === 'text' || el.type === ''))) return false;
+  var im = el.getAttribute('inputmode'); if (im && im !== 'text') return false;
+  return !/patente|vin|correo|mail|nombre|para|tel|rut|codigo|llave|url|link|buscar|apodo|^pq/i.test(el.id || '');
+}
+function sugUbicar(){
+  if (!SUG.caja) return; if (!document.contains(SUG.el)) return sugCerrar();
+  var r = SUG.el.getBoundingClientRect(), alto = SUG.caja.offsetHeight, vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+  SUG.caja.style.left = r.left + 'px'; SUG.caja.style.width = r.width + 'px';
+  SUG.caja.style.top = (r.bottom + alto + 6 > vh && r.top - alto - 4 > 0 ? r.top - alto - 4 : r.bottom + 4) + 'px';
+}
+function sugMostrar(el){
+  var l = sugSirve(el) ? sugerir(el.value, el.selectionStart == null ? el.value.length : el.selectionStart, frasesDe(el)) : [];
+  sugCerrar(); if (!l.length) return;
+  SUG.el = el; SUG.l = l;
+  var c = document.createElement('div'); c.className = 'sug'; c.setAttribute('role', 'listbox'); c.setAttribute('aria-label', 'Sugerencias');
+  c.innerHTML = l.map(function(s, i){ return '<button type="button" role="option" tabindex="-1" data-i="' + i + '">' + esc(s.texto) + '</button>'; }).join('');
+  c.addEventListener('mousedown', function(e){ e.preventDefault(); });
+  c.addEventListener('click', function(e){ e.stopPropagation(); var b = e.target.closest('button'); if (b) sugElegir(+b.getAttribute('data-i')); });
+  document.body.appendChild(c); SUG.caja = c; sugUbicar();
+}
+function sugElegir(i){
+  var el = SUG.el, s = SUG.l[i]; if (!el || !s) return;
+  var cur = el.selectionStart == null ? el.value.length : el.selectionStart, resto = el.value.slice(cur), ini = el.value.slice(0, s.desde) + s.texto;
+  sugCerrar(); el.value = ini + resto; el.focus(); try { el.setSelectionRange(ini.length, ini.length); } catch (e) {}
+  SUG.pausa = true; el.dispatchEvent(new Event('input', { bubbles: true })); SUG.pausa = false;
+}
+document.addEventListener('input', function(e){ if (!SUG.pausa) sugMostrar(e.target); });
+document.addEventListener('focusin', function(e){ if (sugSirve(e.target) && !e.target.value && frasesDe(e.target).length) sugMostrar(e.target); else if (e.target !== SUG.el) sugCerrar(); });
+document.addEventListener('focusout', function(e){ if (e.target === SUG.el) sugCerrar(); });
+document.addEventListener('scroll', sugUbicar, true); window.addEventListener('resize', sugUbicar);
+document.addEventListener('keydown', function(e){
+  if (!SUG.caja) return;
+  var k = e.key, n = SUG.l.length;
+  if (k === 'Escape') { sugCerrar(); e.preventDefault(); e.stopImmediatePropagation(); return; }
+  if (k === 'Enter' && SUG.i >= 0) { sugElegir(SUG.i); e.preventDefault(); e.stopImmediatePropagation(); return; }
+  if (k !== 'ArrowDown' && !(k === 'ArrowUp' && SUG.i >= 0)) return;
+  SUG.i = k === 'ArrowDown' ? (SUG.i + 1) % n : (SUG.i - 1 + n) % n; e.preventDefault();
+  Array.prototype.forEach.call(SUG.caja.children, function(b, j){ b.setAttribute('aria-selected', String(j === SUG.i)); if (j === SUG.i && b.scrollIntoView) b.scrollIntoView({ block: 'nearest' }); });
+}, true);
 
 arrancar();
 })();
