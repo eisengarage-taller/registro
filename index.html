@@ -3775,14 +3775,18 @@ function mantAvisoClave_(r) {
   return [r.cliente_id, r.equipo_id, r.item_mantencion || '', n(r.objetivo_km), n(r.objetivo_horas), r.objetivo_fecha || ''].join('|');
 }
 function mantAvisado_(r) { return !isEmpty_(r.avisado_en) && r.avisado_sobre === mantAvisoClave_(r); }
-/** Solo lo Abierto: Programado o En curso ya está conversado con el cliente. */
-function mantPorAvisar_(r) {
-  return r.anulado !== true && r.estado === 'Abierto' && r.estado_aporte === 'Aprobado' && (!isEmpty_(r.item_mantencion) || r.tipo === 'Mantención') &&
-    (!isEmpty_(r.objetivo_km) || !isEmpty_(r.objetivo_horas) || !isEmpty_(r.objetivo_fecha));
-}
+/** Abierto o Programado (un plan a tantos km también queda "Programado"). En curso y Por verificar ya se están viendo. */
+function mantVigenteAviso_(r) { return r.anulado !== true && ['Abierto', 'Programado'].indexOf(r.estado) >= 0 && r.estado_aporte === 'Aprobado'; }
+function mantSinObjetivo_(r) { return isEmpty_(r.objetivo_km) && isEmpty_(r.objetivo_horas) && isEmpty_(r.objetivo_fecha); }
+function mantPorAvisar_(r) { return mantVigenteAviso_(r) && (!isEmpty_(r.item_mantencion) || r.tipo === 'Mantención') && !mantSinObjetivo_(r); }
+/** Mantenciones que dicen cuándo toca solo como texto ("a los 68.000 km"), o no lo dicen: no se pueden comparar con nada. */
+function mantFaltaCuando_(r) { return mantVigenteAviso_(r) && mantSinObjetivo_(r) && (!isEmpty_(r.item_mantencion) || /mantenci|preventiv/i.test(String(r.tipo || ''))); }
 function mantencionesAvisar_(ctx) {
-  var hoy = today_(ctx), porEq = {}, trabajos = {}, clientes = {}, grupos = {}, orden = [], sin = [], solo = [], n = 0;
-  activeRows_(ctx, 'PENDIENTES').forEach(function (r) { if (mantPorAvisar_(r)) (porEq[r.equipo_id] = porEq[r.equipo_id] || []).push(r); });
+  var hoy = today_(ctx), porEq = {}, trabajos = {}, clientes = {}, grupos = {}, orden = [], sin = [], solo = [], falta = [], n = 0, sinCuando = {};
+  activeRows_(ctx, 'PENDIENTES').forEach(function (r) {
+    if (mantPorAvisar_(r)) (porEq[r.equipo_id] = porEq[r.equipo_id] || []).push(r);
+    else if (mantFaltaCuando_(r)) (sinCuando[r.equipo_id] = sinCuando[r.equipo_id] || []).push(r);
+  });
   activeRows_(ctx, 'TRABAJOS').forEach(function (t) { if (t.estado_comercial !== 'Anulado') (trabajos[t.equipo_id] = trabajos[t.equipo_id] || []).push(t); });
   activeRows_(ctx, 'CLIENTES').forEach(function (c) { if (c.estado !== 'Inactivo') clientes[c.id] = c; });
   // Vehículos con alguna próxima vigente (aunque ya esté programada): no se repite lo que dice el último trabajo.
@@ -3790,6 +3794,9 @@ function mantencionesAvisar_(ctx) {
   activeRows_(ctx, 'PENDIENTES').forEach(function (r) { if (pendienteVigente_(r) && (!isEmpty_(r.item_mantencion) || r.tipo === 'Mantención')) conProxima[r.equipo_id + '|' + r.cliente_id] = true; });
   activeRows_(ctx, 'EQUIPOS').forEach(function (e) {
     var c = clientes[e.cliente_id]; if (!c) return;
+    (sinCuando[e.id] || []).forEach(function (r) {
+      if (delDueno_(e, r)) falta.push({ id: r.id, version: r.version, codigo: r.codigo, equipo_id: e.id, vehiculo: e.nombre_corto, cliente: c.nombre, item: r.item_mantencion || '', tipo: r.tipo || '', objetivo: String(r.objetivo || '').slice(0, 120), descripcion: String(r.descripcion || '').slice(0, 160) });
+    });
     var ps = (porEq[e.id] || []).filter(function (r) { return delDueno_(e, r); });
     var tr = (trabajos[e.id] || []).filter(function (t) { return delDueno_(e, t); });
     var u = conProxima[e.id + '|' + e.cliente_id] ? null : ultimaEjecucion_(tr), px = u && { km: u.proxima_km, horas: u.proxima_horas, fecha: u.proxima_fecha };
@@ -3805,7 +3812,7 @@ function mantencionesAvisar_(ctx) {
       if (s.nivel === 0) return;
       if (s.nivel < 0) { sin.push({ equipo_id: e.id, vehiculo: e.nombre_corto, cliente: c.nombre, item: pendienteItem_(r), estado: s.estado }); return; }
       items.push({ id: r.id, version: r.version, codigo: r.codigo, item: pendienteItem_(r), descripcion: String(r.descripcion || '').slice(0, 120), km: o.km, horas: o.horas, fecha: o.fecha,
-        nivel: s.nivel, estado: s.estado, falta: s.falta, avisado_en: mantAvisado_(r) ? r.avisado_en : '' });
+        programado: r.estado === 'Programado', nivel: s.nivel, estado: s.estado, falta: s.falta, avisado_en: mantAvisado_(r) ? r.avisado_en : '' });
     });
     if (!items.length) return;
     items.sort(function (a, b) { return b.nivel - a.nivel || a.item.localeCompare(b.item); });
@@ -3819,7 +3826,7 @@ function mantencionesAvisar_(ctx) {
     if (pend.length) { g.por_avisar++; if (!g.prueba) n++; }
   });
   orden.sort(function (a, b) { return b.nivel - a.nivel || String(a.cliente).localeCompare(String(b.cliente)); });
-  return { hoy: hoy, por_avisar: n, clientes: orden, sin_lectura: sin, solo_trabajo: solo };
+  return { hoy: hoy, por_avisar: n, clientes: orden, falta_cuando: falta, sin_lectura: sin, solo_trabajo: solo };
 }
 function vistaMantencionesAvisar_(ctx) { requireAdmin_(ctx); return { data: mantencionesAvisar_(ctx), warnings: [] }; }
 /** Marca (o desmarca, avisado: false) lo que ya se le avisó al cliente. No envía nada. */
@@ -8271,9 +8278,9 @@ function abrirMantAvisar(){
 function maFecha(f){ return String(f || '').split('-').reverse().join('-'); }
 function maNum(n){ return Number(n).toLocaleString('es-CL', { useGrouping: 'always' }); }
 function maDias(f){ var n = Math.round((Date.parse(MA.d.hoy + 'T12:00:00Z') - Date.parse(f + 'T12:00:00Z')) / 864e5); return n <= 0 ? 'hoy' : n === 1 ? 'ayer' : 'hace ' + n + ' días'; }
-function maItemHtml(x){ return '<div class="s" style="margin-top:4px"><span class="chip ' + (x.nivel === 2 ? 'bad' : 'warn') + '">' + esc(x.estado) + '</span> <b>' + esc(x.item) + '</b> · ' + esc(x.falta) + (x.item === 'Mantención' || x.item === 'Otro' ? '<br>' + esc(x.descripcion) : '') + '</div>'; }
+function maItemHtml(x){ return '<div class="s" style="margin-top:4px"><span class="chip ' + (x.nivel === 2 ? 'bad' : 'warn') + '">' + esc(x.estado) + '</span> <b>' + esc(x.item) + '</b> · ' + esc(x.falta) + (x.programado ? ' · programada' : '') + (x.item === 'Mantención' || x.item === 'Otro' ? '<br>' + esc(x.descripcion) : '') + '</div>'; }
 function maVehHtml(v, items){
-  return '<div style="margin-top:8px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(v.equipo_id) + '" style="cursor:pointer">' + esc(v.nombre) + (v.patente ? ' · ' + esc(String(v.patente).toUpperCase()) : '') + '</button>' +
+  return '<div style="margin-top:8px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(v.equipo_id) + '" style="cursor:pointer">' + esc(v.nombre) + (v.patente && sinTildes(v.nombre).replace(/[^a-z0-9]/g, '').indexOf(sinTildes(v.patente).replace(/[^a-z0-9]/g, '')) < 0 ? ' · ' + esc(String(v.patente).toUpperCase()) : '') + '</button>' +
     (v.no_activo ? ' <span class="s">No está marcado como activo.</span>' : '') + (v.trabajo_abierto ? ' <span class="s">Ojo: tiene abierto el ' + esc(v.trabajo_abierto) + '</span>' : '') + items.map(maItemHtml).join('') + '</div>';
 }
 function pintarMantAvisar(){
@@ -8282,7 +8289,8 @@ function pintarMantAvisar(){
   h += pend.length ? pend.map(function(g){
     return '<div class="block"><h3>' + esc(g.cliente) + (g.prueba ? ' <span class="chip">Prueba</span>' : '') + '</h3>' + g.equipos.map(function(v){ var it = v.items.filter(function(x){ return !x.avisado_en; }); return it.length ? maVehHtml(v, it) : ''; }).join('') +
       '<button class="btn go" type="button" data-act="ma-mensaje" data-id="' + esc(g.cliente_id) + '" style="margin-top:12px">Preparar mensaje</button></div>';
-  }).join('') : '<div class="empty">✅ Nadie por avisar.</div>';
+  }).join('') : '<div class="empty">' + (d.falta_cuando.length ? 'Nadie por avisar con los datos que hay, pero a ' + d.falta_cuando.length + (d.falta_cuando.length > 1 ? ' mantenciones les' : ' mantención le') + ' falta decir cuándo toca.' : '✅ Nadie por avisar.') + '</div>';
+  if (d.falta_cuando.length) h += '<div class="block"><h3>Falta decir cuándo toca</h3><p class="s" style="margin:0 0 6px">Los km o la fecha están solo como texto, o no están. Complétalos y desde ahí avisa solo.</p>' + d.falta_cuando.map(function(x){ return '<div style="margin-bottom:12px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(x.equipo_id) + '" style="cursor:pointer">' + esc(x.vehiculo) + '</button> <span class="s">' + esc(x.cliente) + '</span><div class="s" style="margin:4px 0">' + esc(x.descripcion) + (x.objetivo ? ' · <b>' + esc(x.objetivo) + '</b>' : '') + '</div><button class="btn ghost" type="button" data-act="ma-cuando" data-id="' + esc(x.id) + '" style="padding:4px 10px;min-height:0">Completar</button></div>'; }).join('') + '</div>';
   if (ya.length) h += '<div class="block"><h3>Ya avisados</h3>' + ya.map(function(g){
     return g.equipos.map(function(v){ return v.items.filter(function(x){ return x.avisado_en; }).map(function(x){
       return '<div style="margin-bottom:10px"><b>' + esc(g.cliente) + '</b> · ' + esc(v.nombre) + '<div class="s">' + esc(x.item) + ' · ' + esc(x.estado.toLowerCase()) + ', ' + esc(x.falta) + '</div><div class="inline" style="flex-wrap:wrap;gap:8px"><span class="chip ok">Avisado ' + esc(maDias(x.avisado_en)) + ' (' + esc(maFecha(x.avisado_en)) + ')</span><button class="btn ghost" type="button" data-act="ma-quitar" data-id="' + esc(x.id) + '" style="padding:4px 10px;min-height:0">Quitar marca</button></div></div>';
@@ -8291,6 +8299,29 @@ function pintarMantAvisar(){
   if (d.sin_lectura.length) h += '<div class="block"><h3>No se puede saber</h3><p class="s" style="margin:0 0 6px">Falta anotar los km o las horas en algún trabajo del vehículo.</p>' + d.sin_lectura.map(function(x){ return '<div class="s" style="margin-top:4px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(x.equipo_id) + '" style="cursor:pointer">' + esc(x.vehiculo) + '</button> ' + esc(x.cliente) + ' · ' + esc(x.item) + ' · ' + esc(x.estado.toLowerCase()) + '</div>'; }).join('') + '</div>';
   if (d.solo_trabajo.length) h += '<div class="block"><h3>Anotadas solo en el trabajo</h3><p class="s" style="margin:0 0 6px">La próxima está en el último trabajo, pero no como pendiente de mantención. Créalo en el vehículo para poder avisar y marcar desde aquí.</p>' + d.solo_trabajo.map(function(x){ return '<div class="s" style="margin-top:4px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(x.equipo_id) + '" style="cursor:pointer">' + esc(x.vehiculo) + '</button> ' + esc(x.cliente) + ' · ' + esc(x.trabajo) + ' · ' + esc(x.estado.toLowerCase()) + ', ' + esc(x.falta) + '</div>'; }).join('') + '</div>';
   abrirHoja('Mantenciones por avisar', h, null, true);
+}
+/** Número que ya está escrito en el texto ("a los 68.000 km", "2.172 h"), solo como sugerencia para revisar. */
+function sugerirCuando(t){
+  var n = '(\\d{1,3}(?:\\.\\d{3})+|\\d{1,7})\\s*', km = new RegExp(n + '(?:km|kil[oó]metros)', 'i').exec(t), hr = new RegExp(n + '(?:h|hrs?|horas)(?![a-záéíóú])', 'i').exec(t), f = function(m){ return m ? m[1].replace(/\./g, '') : ''; };
+  return { km: f(km), horas: f(hr) };
+}
+function abrirMantCuando(id){
+  var x = MA.d && MA.d.falta_cuando.filter(function(y){ return y.id === id; })[0]; if (!x) return;
+  var s = sugerirCuando(x.objetivo); if (!s.km && !s.horas) s = sugerirCuando(x.descripcion);
+  var general = x.tipo === 'Mantención', its = ((S.inicio.listas || {}).items_mantencion || []);
+  abrirHoja('¿Cuándo toca?', '<button class="btn ghost" type="button" data-act="ma-abrir" style="margin-bottom:12px">← Volver a la lista</button><p style="margin:0 0 4px"><b>' + esc(x.vehiculo) + '</b> · ' + esc(x.cliente) + '</p><p class="s" style="margin:0 0 10px">' + esc(x.descripcion) + (x.objetivo ? ' · <b>' + esc(x.objetivo) + '</b>' : '') + '</p>' +
+    '<label class="f"><span>Ítem' + (general ? '' : ' *') + '</span><select class="i" id="mcItem">' + options(its, x.item, general ? 'Mantención general' : 'Elige…') + '</select></label>' +
+    '<div class="row2"><label class="f"><span>A los (km)</span><input class="i" id="mcKm" inputmode="numeric" value="' + esc(s.km) + '"></label><label class="f"><span>O a las (horas de uso)</span><input class="i" id="mcHoras" inputmode="decimal" value="' + esc(s.horas) + '"></label></div><label class="f"><span>O en fecha</span><input class="i" id="mcFecha" type="date"></label>' +
+    (s.km || s.horas ? '<p class="s" style="margin:0 0 8px">El número salió del texto: revisa que esté bien.</p>' : '') + '<p class="s" style="margin:0 0 8px;color:var(--acero)">También sale como "próxima" en el resumen de mantención que ve el cliente.</p><button class="btn big go" type="button" data-act="ma-cuando-ok" data-id="' + esc(id) + '">Guardar</button>', null, true);
+}
+function guardarMantCuando(id, btn){
+  var x = MA.d.falta_cuando.filter(function(y){ return y.id === id; })[0], km = leerLectura('mcKm'), hr = km === null ? null : leerLectura('mcHoras', true), fe = $('mcFecha').value, it = $('mcItem').value;
+  if (km === null || hr === null) return;
+  if (!km && !hr && !fe) { toast('Escribe los km, las horas o la fecha.', 'err'); return; }
+  if (!it && x.tipo !== 'Mantención') { toast('Elige el ítem de mantención.', 'err'); return; }
+  var c = {}; if (km) c.objetivo_km = km; if (hr) c.objetivo_horas = hr; if (fe) c.objetivo_fecha = fe; if (it && it !== x.item) c.item_mantencion = it;
+  btn.disabled = true;
+  call('editar', { tabla: 'PENDIENTES', id: id, version: x.version, cambios: c, motivo: 'Cuándo toca la mantención', fuente: 'EG Registro', op_id: opId() }).then(function(){ toast('Guardado.'); porHacer(true); return abrirMantAvisar(); }).catch(function(){ btn.disabled = false; });
 }
 /** Mensaje sin montos ni patentes. Dice de dónde sale el dato, porque el vehículo puede haber andado más. */
 function mensajeMant(g, nombre){
@@ -10687,6 +10718,8 @@ document.addEventListener('click', function(ev){
   else if (a === 'sol-hecho') abrirSolHecho(id);
   else if (a === 'ma-abrir') abrirMantAvisar();
   else if (a === 'ma-mensaje') abrirMantMensaje(id);
+  else if (a === 'ma-cuando') abrirMantCuando(id);
+  else if (a === 'ma-cuando-ok') guardarMantCuando(id, el);
   else if (a === 'ma-copiar') copiarTexto($('maTexto').value, 'Mensaje copiado.');
   else if (a === 'ma-avisado') marcarMantAvisado(el, MA.sel, true);
   else if (a === 'ma-quitar') { var maV = null; MA.d.clientes.forEach(function(g){ g.equipos.forEach(function(v){ v.items.forEach(function(x){ if (x.id === id) maV = x; }); }); }); if (maV) marcarMantAvisado(el, [{ id: maV.id, version: maV.version }], false); }
