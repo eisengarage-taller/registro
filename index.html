@@ -221,6 +221,8 @@ var CONTRACT = {
     tipo_movimiento: ['Entrada', 'Salida', 'Ajuste positivo', 'Ajuste negativo'],
     estado_herramienta: ['Operativa', 'En reparación', 'Baja', 'Por confirmar'],
     estado_presupuesto: ['Borrador', 'Publicado', 'Autorizado', 'Rechazado', 'Retirado'],
+    modo_enlace_directo: ['Temporal', 'Google'],
+    estado_enlace_directo: ['En preparación', 'Enviado', 'Cortado'],
     tipo_cobro: ['Transferencia', 'Efectivo', 'Tarjeta', 'Otro'],
     tipo_captura: ['Nota', 'Audio', 'Foto', 'Video', 'Documento', 'Enlace', 'Otro', 'Factura emitida', 'Factura recibida', 'Cotización recibida', 'Transferencia', 'Diagnóstico'],
     estado_captura: ['Nueva', 'Asignada', 'Procesada', 'Descartada'],
@@ -857,6 +859,29 @@ var CONTRACT = {
         { k: 'notas', t: 'long' },
         { k: 'archivo_id', t: 'text', d: 'Archivo de la Bandeja EG del que vino (vacío si se pegó). Un archivo se aplica una sola vez.' },
         { k: 'huella', t: 'text', d: 'Huella SHA-256 del paquete revisado en la vista previa: lo aplicado es exactamente lo revisado.' }
+      ]
+    },
+
+    ENLACES_DIRECTOS: {
+      file: 'BASE', scope: 'cliente', prefix: 'ED', tecnico: 'ninguno',
+      d: '1.45: enlaces directos para un cliente sin entrar al portal: un presupuesto, su estado de cuenta o ambos, con o sin solicitud de transferencia. Se crean y cambian solo desde "Enlaces directos". Una solicitud no es un cobro ni un pago: no cambia saldos.',
+      columns: [
+        { k: 'cliente_id', t: 'ref', ref: 'CLIENTES', req: true },
+        { k: 'equipo_id', t: 'ref', ref: 'EQUIPOS', d: 'Vehículo que se nombra en la página.' },
+        { k: 'presupuesto_id', t: 'ref', ref: 'PRESUPUESTOS', d: 'Presupuesto incluido (se ve siempre lo último publicado).' },
+        { k: 'para_nombre', t: 'text', req: true, d: 'A quién va dirigido. Se muestra en la página.' },
+        { k: 'modo', t: 'enum', e: 'modo_enlace_directo', req: true, d: 'Temporal = se abre sin cuenta. Google = la primera cuenta que entra queda ligada al enlace.' },
+        { k: 'dias', t: 'int', req: true, d: 'Días que funciona desde que se envía.' },
+        { k: 'incluye_cuenta', t: 'bool', d: 'Incluye una copia del estado de cuenta a la fecha.' },
+        { k: 'nota_cliente', t: 'long', d: 'Mensaje que ve el cliente arriba en la página.' },
+        { k: 'cobro', t: 'text', d: 'Medios de cobro a mostrar (códigos CC-…).' },
+        { k: 'estado', t: 'enum', e: 'estado_enlace_directo', req: true },
+        { k: 'solicitud', t: 'long', calc: true, d: 'Líneas de la solicitud de transferencia (JSON). Vacío = no pide dinero.' },
+        { k: 'saldo_cliente', t: 'int', calc: true, d: 'Saldo del cliente al prepararlo (positivo = debe).' },
+        { k: 'enlace_codigo', t: 'text', calc: true, d: 'Código del enlace. No compartir fuera del enlace.' },
+        { k: 'enviado_en', t: 'datetime', calc: true },
+        { k: 'vence_en', t: 'datetime', calc: true },
+        { k: 'cortado_en', t: 'datetime', calc: true }
       ]
     },
 
@@ -2120,6 +2145,9 @@ var RULES_ = {
     }
   },
 
+  ENLACES_DIRECTOS: {
+    before: function (ctx) { if (ctx._directoAccion !== true) fail_('VALOR_INVALIDO', 'Los enlaces directos se crean y cambian desde Cliente → Enlaces directos.'); }
+  },
   PRESUPUESTOS: {
     before: function (ctx, row, prev, w) {
       var accion = ctx._presupuestoAccion === true;
@@ -3790,7 +3818,15 @@ function presupuestoRespuestaMonto_(ctx, ps, resp) {
   var items = c.items || [], iva = Number(c.iva_pct);
   if (!(iva >= 0)) return null;
   var t = presupuestoTotales_(items, iva, ops).aceptado.total, rs = c.resumen || {};
-  var saldo = rs.saldo_al ? Number(rs.saldo) || 0 : 0, fondo = Number(rs.fondo) || 0, bruto = t + saldo + fondo;
+  var saldo = rs.saldo_al ? Number(rs.saldo) || 0 : 0, fondo = Number(rs.fondo) || 0;
+  // 1.45: por enlace directo, el cliente vio además la solicitud. Si pedía lo ya realizado, reemplaza al saldo del presupuesto (no se suma dos veces).
+  var sd = directoDeRespuesta_(ctx, resp);
+  if (sd) {
+    var hecho = sd.lineas.filter(function (x) { return x.tipo === 'saldo' || x.tipo === 'cobro'; });
+    if (hecho.length) saldo = sumBy_(hecho, 'monto');
+    fondo += sumBy_(sd.lineas.filter(function (x) { return x.tipo === 'repuestos' || x.tipo === 'otro'; }), 'monto');
+  }
+  var bruto = t + saldo + fondo;
   return { total: t, saldo: saldo, fondo: fondo, monto: Math.max(0, bruto), credito: bruto < 0 ? -bruto : 0, iva: iva,
     descartados: items.filter(function (x) { return x.opcional === true && isEmpty_(x.alternativa) && ops.indexOf(String(x.id)) < 0; }).map(function (x) { return String(x.descripcion); }).slice(0, 10) };
 }
@@ -4227,6 +4263,211 @@ function portalVistaPrevia_(ctx, p) {
     cuenta_problema: cuentaProblema_(ctx, c), cuenta_dias_defecto: cfgEntero_(ctx, 'cuenta_vence_dias', 30, 1, 365), cobros_disponibles: cobros,
     solicitud_general: enlaceSitio_(ctx, 'solicitud')
   }, warnings: [] };
+}
+
+/* ───────── 1.45: enlaces directos (sin portal) ─────────
+ * Una página para una persona: un presupuesto, su estado de cuenta o ambos, con o sin solicitud de transferencia.
+ * Tipo de enlace D: solo abre su propio documento (nunca portal, historial, otros presupuestos ni vehículos).
+ *  - Temporal: se abre sin cuenta. Google: la primera cuenta que entra queda ligada al enlace.
+ * Se prepara (administración lo ve igual que el cliente con un pase W de 10 minutos) y recién al enviarlo nace el código.
+ * La solicitud de transferencia es solo un pedido: no crea cobros ni pagos ni cambia saldos.
+ */
+var DIRECTO_TIPO = 'D', DIRECTO_VISTA_TIPO = 'W', DIRECTO_FORMATO = 'EG-DIRECTO-1', DIRECTO_DIAS = 5, DIRECTO_DIAS_MAX = 60, DIRECTO_GRACIA_DIAS = 30;
+var DIRECTO_REPUESTOS = 'Compra de repuestos (anticipo, se rinde con boletas y facturas)';
+
+function directoUno_(ctx, id) { requireAdmin_(ctx); return mustGet_(ctx, 'ENLACES_DIRECTOS', id, 'Enlace directo'); }
+function directoSaldo_(ctx, clienteId) {
+  var t = vistaControlEconomico_(ctx, { cliente_id: clienteId }).data.totales;
+  return t.cobrado_confirmado === null ? null : (t.cobrado_confirmado || 0) - (t.pagado_confirmado || 0);
+}
+/** Cobros confirmados con algo por pagar, con el nombre que ve el cliente. */
+function directoPendientes_(ctx, clienteId) {
+  return (vistaControlEconomico_(ctx, { cliente_id: clienteId }).data.conceptos || []).filter(function (x) { return x.por_cubrir > 0; }).map(function (x) {
+    var c = getRow_(ctx, 'CONCEPTOS', x.concepto_id) || {};
+    return { concepto_id: x.concepto_id, codigo: x.codigo, descripcion: String(c.grupo_cliente || '').trim() || String(x.descripcion || ''), detalle: String(x.descripcion || ''), por_pagar: x.por_cubrir };
+  });
+}
+function directoMonto_(v, nombre) {
+  if (isEmpty_(v)) return 0;
+  var n = Number(v);
+  if (!(n >= 0) || Math.round(n) !== n || n > 1e9) fail_('VALOR_INVALIDO', nombre + ': escribe un monto en pesos, sin decimales ni negativos.');
+  return n;
+}
+/** Líneas de la solicitud (los montos de lo ya realizado los calcula el servidor, no la pantalla). null = no pide dinero. */
+function directoSolicitud_(ctx, c, p) {
+  if (p.pide !== true) return null;
+  var lineas = [], hoy = today_(ctx), ids = Array.isArray(p.pide_cobros) ? p.pide_cobros.map(String) : [];
+  if (p.pide_saldo === true || ids.length) {
+    var prob = cuentaProblema_(ctx, c);
+    if (prob) fail_('CUENTA_NO_CUADRA', 'No se puede pedir lo ya realizado: ' + prob + ' Revísalo en Control económico.');
+  }
+  if (p.pide_saldo === true) {
+    var s = directoSaldo_(ctx, c.id);
+    if (s) lineas.push({ tipo: 'saldo', texto: s > 0 ? 'Saldo pendiente por lo ya realizado' : 'Saldo a tu favor', monto: s, al: hoy });
+  } else if (ids.length) {
+    var pend = directoPendientes_(ctx, c.id), porTexto = {};
+    ids.forEach(function (id, i) {
+      if (ids.indexOf(id) !== i) return;
+      var x = pend.filter(function (y) { return y.concepto_id === id; })[0];
+      if (!x) fail_('VALOR_INVALIDO', 'Uno de los cobros elegidos ya no está pendiente. Vuelve a abrir la hoja.');
+      if (!porTexto[x.descripcion]) { porTexto[x.descripcion] = { tipo: 'cobro', texto: x.descripcion.slice(0, 160), monto: 0 }; lineas.push(porTexto[x.descripcion]); }
+      porTexto[x.descripcion].monto += x.por_pagar;
+    });
+  }
+  var rep = directoMonto_(p.pide_repuestos, 'Compra de repuestos'), otro = directoMonto_(p.pide_otro, 'Otro motivo');
+  if (rep) lineas.push({ tipo: 'repuestos', texto: String(p.pide_repuestos_texto || '').trim().slice(0, 160) || DIRECTO_REPUESTOS, monto: rep });
+  if (otro) {
+    var t = String(p.pide_otro_texto || '').trim().slice(0, 160);
+    if (t.length < 3) fail_('REQUERIDO', 'Escribe por qué motivo se pide ese monto.');
+    lineas.push({ tipo: 'otro', texto: t, monto: otro });
+  }
+  if (!lineas.length) fail_('SIN_MONTO', 'Elegiste solicitar una transferencia, pero no hay ningún monto. Marca qué incluir o elige "No pedir dinero".');
+  return { lineas: lineas };
+}
+function directoContenido_(ctx, ed, sol) {
+  var c = getRow_(ctx, 'CLIENTES', ed.cliente_id);
+  var cuenta = ed.incluye_cuenta === true ? cuentaContenido_(ctx, c, '') : null, cobro = cobroPublico_(ctx, ed.cobro);
+  if (cuenta) cuenta.cobro = [];
+  return { formato: DIRECTO_FORMATO, codigo: ed.codigo, modo: ed.modo, para: ed.para_nombre, fecha: today_(ctx), nota: ed.nota_cliente || '',
+    vehiculo: vehiculoPublico_(getRow_(ctx, 'EQUIPOS', ed.equipo_id)), presupuesto_id: ed.presupuesto_id || '', cuenta: cuenta, solicitud: sol, cobro: cobro, taller: TALLER_PUBLICO, _cliente: ed.cliente_id };
+}
+/** Crea el enlace en preparación, o corrige uno que aún no se envía. No genera código para el cliente. */
+function directoPreparar_(ctx, p) {
+  requireAdmin_(ctx);
+  var pub = historialPublico_(ctx), avisos = [], prev = isEmpty_(p.id) ? null : directoUno_(ctx, p.id);
+  if (prev && prev.estado !== 'En preparación') fail_('VALOR_INVALIDO', 'El enlace ' + prev.codigo + ' ya se envió: córtalo y crea uno nuevo.');
+  var c = mustGet_(ctx, 'CLIENTES', prev ? prev.cliente_id : p.cliente_id, 'Cliente');
+  var para = String(p.para_nombre || '').trim().slice(0, 80);
+  if (para.length < 2) fail_('REQUERIDO', 'Escribe a quién va dirigido el enlace.');
+  if (CONTRACT.enums.modo_enlace_directo.indexOf(p.modo) < 0) fail_('VALOR_INVALIDO', 'Elige si se abre sin cuenta o con Google.');
+  var dias = isEmpty_(p.dias) ? DIRECTO_DIAS : Number(p.dias);
+  if (!(Math.floor(dias) === dias && dias >= 1 && dias <= DIRECTO_DIAS_MAX)) fail_('VALOR_INVALIDO', 'El enlace puede funcionar entre 1 y ' + DIRECTO_DIAS_MAX + ' días.');
+  var ps = null, equipoId = p.equipo_id || '';
+  if (!isEmpty_(p.presupuesto_id)) {
+    ps = presupuestoUno_(ctx, p.presupuesto_id);
+    if (ps.cliente_id !== c.id) fail_('CLIENTE_DISTINTO', 'El presupuesto ' + ps.codigo + ' es de otro cliente.');
+    if (PRESUPUESTO_CERRADOS.indexOf(ps.estado) >= 0) fail_('PRESUPUESTO_CERRADO', 'El presupuesto ' + ps.codigo + ' está ' + ps.estado + '. Si ya se autorizó, sus cobros están en el estado de cuenta: envía la cuenta.');
+    equipoId = ps.equipo_id || equipoId;
+  }
+  if (!isEmpty_(equipoId)) { var e = mustGet_(ctx, 'EQUIPOS', equipoId, 'Vehículo'); if (e.cliente_id !== c.id) fail_('CLIENTE_DISTINTO', 'Ese vehículo es de otro cliente.'); }
+  var conCuenta = p.incluye_cuenta === true;
+  if (conCuenta) { var prob = cuentaProblema_(ctx, c); if (prob) fail_('CUENTA_NO_CUADRA', 'No se puede enviar el estado de cuenta: ' + prob + ' Revísalo en Control económico.'); }
+  var sol = directoSolicitud_(ctx, c, p);
+  if (!ps && !conCuenta && !sol) fail_('SIN_CONTENIDO', 'Elige qué enviar: un presupuesto, el estado de cuenta o una solicitud de transferencia.');
+  if (sol && !ps && sol.lineas.reduce(function (s, x) { return s + x.monto; }, 0) <= 0) fail_('SIN_MONTO', 'Con el saldo a favor no queda nada que transferir.');
+  // El cliente responde a lo publicado: si es borrador o cambió, se publica ahora (misma regla que "Publicar").
+  if (ps && (ps.estado === 'Borrador' || presupuestoSinPublicar_(ctx, ps) || (!isEmpty_(ps.vence_en) && ps.vence_en < today_(ctx)))) {
+    avisos = avisos.concat(presupuestoPublicar_(ctx, { presupuesto_id: ps.id }).warnings || []); ps = getRow_(ctx, 'PRESUPUESTOS', ps.id);
+  }
+  var datos = { equipo_id: equipoId, presupuesto_id: ps ? ps.id : '', para_nombre: para, modo: p.modo, dias: dias, incluye_cuenta: conCuenta, nota_cliente: String(p.nota_cliente || '').trim().slice(0, 1000), cobro: cobroCodigos_(ctx, p.cobro) };
+  var saldo = directoSaldo_(ctx, c.id), ed;
+  ctx._directoAccion = true;
+  try {
+    if (prev) ed = updateRow_(ctx, 'ENLACES_DIRECTOS', prev.id, null, datos, { system: true, skipVersion: true, noRect: true, opId: p.op_id, motivo: 'Enlace directo corregido antes de enviar' }).row;
+    else ed = insertRow_(ctx, 'ENLACES_DIRECTOS', Object.assign({ cliente_id: c.id, estado: 'En preparación' }, datos), { opId: p.op_id }).row;
+    ed = sysUpdate_(ctx, 'ENLACES_DIRECTOS', ed.id, { solicitud: sol ? JSON.stringify(sol) : '', saldo_cliente: saldo === null ? '' : saldo }, 'Contenido del enlace directo');
+  } finally { ctx._directoAccion = false; }
+  contenidoPublicar_(ctx, pub, ed.id, DIRECTO_TIPO, directoContenido_(ctx, ed, sol));
+  if (sol && !cobroPublico_(ctx, ed.cobro).length && !(ps && cobroPublico_(ctx, ps.cobro).length)) avisos.push({ code: 'SIN_MEDIO', message: 'Pides una transferencia sin mostrar a qué cuenta: elige un medio de pago.' });
+  if (sol && ps && Number(ps.fondo) > 0 && sol.lineas.some(function (x) { return x.tipo === 'repuestos'; })) avisos.push({ code: 'FONDO_Y_REPUESTOS', message: 'El presupuesto ya pide un fondo de ' + ps.fondo + ' y además agregaste compra de repuestos: se suman los dos. Revisa que no esté repetido.' });
+  if (conCuenta && activeRows_(ctx, 'EQUIPOS').filter(function (x) { return x.cliente_id === c.id; }).length > 1) avisos.push({ code: 'CUENTA_COMPLETA', message: 'El estado de cuenta incluye todos los vehículos de ' + c.nombre + ', no solo uno.' });
+  return { data: directoFila_(ctx, ed, pub), warnings: avisos };
+}
+function directoFila_(ctx, ed, pub, enls) {
+  var hu = ed.enlace_codigo ? historialHuella_(ed.enlace_codigo) : '', enl = null, ahora = now_(ctx);
+  if (hu && pub) enl = (enls || pub.enlaces()).filter(function (x) { return x.huella === hu && !x.revocado_en; })[0] || null;
+  var ps = ed.presupuesto_id ? getRow_(ctx, 'PRESUPUESTOS', ed.presupuesto_id) : null, e = ed.equipo_id ? getRow_(ctx, 'EQUIPOS', ed.equipo_id) : null, sol = null;
+  try { sol = ed.solicitud ? JSON.parse(ed.solicitud) : null; } catch (x) { sol = null; }
+  var label = ed.estado === 'Enviado' ? (enl && String(ed.vence_en) > ahora ? 'Vigente' : 'Vencido') : ed.estado;
+  return { id: ed.id, codigo: ed.codigo, cliente_id: ed.cliente_id, estado: ed.estado, label: label, para_nombre: ed.para_nombre, modo: ed.modo, dias: ed.dias, incluye_cuenta: ed.incluye_cuenta === true, nota_cliente: ed.nota_cliente || '', cobro: ed.cobro || '',
+    presupuesto_id: ed.presupuesto_id || '', presupuesto: ps ? ps.codigo : '', presupuesto_titulo: ps ? ps.titulo : '', presupuesto_estado: ps ? ps.estado : '', equipo_id: ed.equipo_id || '', equipo: e ? [e.marca, e.modelo].filter(Boolean).join(' ') || e.nombre_corto : '',
+    solicitud: sol, enviado_en: ed.enviado_en || '', vence_en: ed.vence_en || '', cortado_en: ed.cortado_en || '', url: label === 'Vigente' ? enlaceUrl_(ctx, 'documento', ed.enlace_codigo) : '',
+    usos: enl ? Number(enl.usos) || 0 : 0, ultimo_uso: enl ? enl.ultimo_uso || '' : '', cuenta_ligada: !!(enl && enl.usado_por) };
+}
+/** Enlaces directos de un cliente y lo necesario para preparar uno nuevo. Solo lectura. */
+function vistaDirectos_(ctx, p) {
+  requireAdmin_(ctx);
+  var c = mustGet_(ctx, 'CLIENTES', p.cliente_id, 'Cliente'), pub = ctx.publico || null, enls = [], personas = 0;
+  if (pub) { try { enls = pub.enlaces(); } catch (e) { enls = []; } try { personas = accesosLista_(ctx, pub, c.id).filter(function (x) { return x.label === 'Activo'; }).length; } catch (e) { personas = 0; } }
+  var prob = cuentaProblema_(ctx, c), ct = activeRows_(ctx, 'CONTACTOS').filter(function (x) { return x.cliente_id === c.id; })[0];
+  return { data: {
+    cliente: { id: c.id, codigo: c.codigo, nombre: c.nombre }, contacto: ct ? ct.nombre : '', portal_activo: !isEmpty_(c.portal_codigo), portal_personas: personas, dias_defecto: DIRECTO_DIAS, dias_max: DIRECTO_DIAS_MAX,
+    cuenta_problema: prob, saldo: prob ? null : directoSaldo_(ctx, c.id), pendientes: prob ? [] : directoPendientes_(ctx, c.id),
+    equipos: activeRows_(ctx, 'EQUIPOS').filter(function (x) { return x.cliente_id === c.id; }).map(function (x) { return { id: x.id, nombre: x.nombre_corto, patente: x.patente || '' }; }),
+    presupuestos: activeRows_(ctx, 'PRESUPUESTOS').filter(function (x) { return x.cliente_id === c.id && PRESUPUESTO_CERRADOS.indexOf(x.estado) < 0; }).map(function (x) { return { id: x.id, codigo: x.codigo, titulo: x.titulo, estado: x.estado, cobro: x.cobro || '', equipo_id: x.equipo_id || '' }; }),
+    cobros: activeRows_(ctx, 'CUENTAS_COBRO').filter(function (x) { return x.activo === true; }).map(function (x) { return { codigo: x.codigo, nombre: x.nombre }; }),
+    enlaces: activeRows_(ctx, 'ENLACES_DIRECTOS').filter(function (x) { return x.cliente_id === c.id; }).map(function (x) { return directoFila_(ctx, x, pub, enls); }).sort(function (a, b) { return a.codigo < b.codigo ? 1 : -1; })
+  }, warnings: [] };
+}
+/** Pase de 10 minutos para verlo igual que el cliente, también antes de enviarlo. Solo lectura. */
+function directoVerComo_(ctx, p) {
+  var ed = directoUno_(ctx, p.id), pub = historialPublico_(ctx), u = pub.publicacionUltima(ed.id, DIRECTO_TIPO);
+  if (!u || u.retirada === true) fail_('SIN_CONTENIDO', 'El contenido de ' + ed.codigo + ' ya se retiró.');
+  var ahora = now_(ctx), vence = new Date(toMs_(ahora) + VISTA_MIN * 60000).toISOString(), codigo = historialCodigoNuevo_();
+  var base = enlaceSitio_(ctx, 'documento'); if (!base) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
+  pub.enlaceCrear({ huella: historialHuella_(codigo), tipo: DIRECTO_VISTA_TIPO, recurso_id: ed.id, creado_en: ahora, vence_en: vence });
+  return { data: { url: base + '#v=' + codigo, vence_en: vence, minutos: VISTA_MIN }, warnings: [] };
+}
+/** Enviar: recién aquí nace el código del cliente y empiezan a correr los días. */
+function directoEnviar_(ctx, p) {
+  var ed = directoUno_(ctx, p.id), pub = historialPublico_(ctx), ahora = now_(ctx);
+  if (ctx._opRepetida && ed.estado === 'Enviado') return { data: directoFila_(ctx, ed, pub), warnings: [], duplicate: true };
+  if (ed.estado !== 'En preparación') fail_('VALOR_INVALIDO', 'El enlace ' + ed.codigo + ' está ' + ed.estado + '.');
+  if (isEmpty_(enlaceSitio_(ctx, 'documento'))) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
+  if (ed.presupuesto_id) { var ps = mustGet_(ctx, 'PRESUPUESTOS', ed.presupuesto_id, 'Presupuesto'); if (ps.estado !== 'Publicado' || presupuestoSinPublicar_(ctx, ps) || (!isEmpty_(ps.vence_en) && ps.vence_en < today_(ctx))) fail_('CAMBIO_SIN_PUBLICAR', 'El presupuesto ' + ps.codigo + ' cambió o venció desde que preparaste el enlace: ábrelo con "Corregir", revísalo y guarda de nuevo.'); }
+  if ((ed.incluye_cuenta === true || ed.solicitud) && directoCuentaCambio_(ctx, ed)) fail_('CUENTA_CAMBIO', 'La cuenta del cliente cambió desde que preparaste el enlace: ábrelo con "Corregir", revisa los montos y guarda de nuevo.');
+  var codigo = historialCodigoNuevo_(), vence = new Date(toMs_(ahora) + Number(ed.dias) * 86400000).toISOString();
+  pub.enlaceCrear({ huella: historialHuella_(codigo), tipo: DIRECTO_TIPO, recurso_id: ed.id, creado_en: ahora, vence_en: vence });
+  ed = directoSys_(ctx, ed.id, { estado: 'Enviado', enlace_codigo: codigo, enviado_en: ahora, vence_en: vence }, 'Enlace directo enviado');
+  return { data: directoFila_(ctx, ed, pub), warnings: [] };
+}
+function directoSys_(ctx, id, cambios, motivo) { ctx._directoAccion = true; try { return sysUpdate_(ctx, 'ENLACES_DIRECTOS', id, cambios, motivo); } finally { ctx._directoAccion = false; } }
+function directoCuentaCambio_(ctx, ed) {
+  var usa = ed.incluye_cuenta === true; try { usa = usa || JSON.parse(ed.solicitud || '{"lineas":[]}').lineas.some(function (x) { return x.tipo === 'saldo' || x.tipo === 'cobro'; }); } catch (e) { usa = true; }
+  if (!usa) return false;
+  var s = directoSaldo_(ctx, ed.cliente_id); return s === null || isEmpty_(ed.saldo_cliente) || Number(ed.saldo_cliente) !== s;
+}
+function directoCortar_(ctx, p) {
+  var ed = directoUno_(ctx, p.id), pub = historialPublico_(ctx), ahora = now_(ctx);
+  if (ed.estado === 'Cortado') return { data: directoFila_(ctx, ed, pub), warnings: [] };
+  [DIRECTO_TIPO, DIRECTO_VISTA_TIPO].forEach(function (t) { pub.enlacesActivos(ed.id, t).forEach(function (x) { pub.enlaceRevocar(x.huella, ahora); }); });
+  pub.publicacionesRetirar(ed.id, DIRECTO_TIPO);
+  ed = directoSys_(ctx, ed.id, { estado: 'Cortado', cortado_en: ahora, enlace_codigo: '' }, 'Enlace directo cortado' + (isEmpty_(p.motivo) ? '' : ': ' + String(p.motivo).slice(0, 200)));
+  return { data: directoFila_(ctx, ed, pub), warnings: [] };
+}
+/** Renovar: el mismo enlace funciona otros N días desde hoy (la cuenta que lo abrió sigue ligada). */
+function directoRenovar_(ctx, p) {
+  var ed = directoUno_(ctx, p.id), pub = historialPublico_(ctx), dias = isEmpty_(p.dias) ? DIRECTO_DIAS : Number(p.dias), w = [];
+  if (ed.estado !== 'Enviado') fail_('VALOR_INVALIDO', 'Solo se renueva un enlace enviado.');
+  if (!(Math.floor(dias) === dias && dias >= 1 && dias <= DIRECTO_DIAS_MAX)) fail_('VALOR_INVALIDO', 'Entre 1 y ' + DIRECTO_DIAS_MAX + ' días.');
+  var hu = historialHuella_(ed.enlace_codigo), u = pub.publicacionUltima(ed.id, DIRECTO_TIPO);
+  if (!pub.enlaceActivo(hu) || !u || u.retirada === true) fail_('VENCIDO', 'El enlace ' + ed.codigo + ' venció hace más de ' + DIRECTO_GRACIA_DIAS + ' días y su contenido ya se borró: crea uno nuevo.');
+  var vence = new Date(toMs_(now_(ctx)) + dias * 86400000).toISOString();
+  pub.enlaceVencer(hu, vence);
+  if (directoCuentaCambio_(ctx, ed)) w.push({ code: 'CUENTA_CAMBIO', message: 'La cuenta del cliente cambió desde que se preparó: el enlace muestra los montos antiguos. Conviene cortarlo y crear uno nuevo.' });
+  return { data: directoFila_(ctx, directoSys_(ctx, ed.id, { vence_en: vence, dias: dias }, 'Enlace directo renovado'), pub), warnings: w };
+}
+/** Cambiar: código nuevo con el mismo contenido y plazo; el anterior deja de funcionar y se suelta la cuenta ligada. */
+function directoCambiar_(ctx, p) {
+  var ed = directoUno_(ctx, p.id), pub = historialPublico_(ctx), ahora = now_(ctx);
+  if (ctx._opRepetida && ed.estado === 'Enviado') return { data: directoFila_(ctx, ed, pub), warnings: [], duplicate: true };
+  if (ed.estado !== 'Enviado' || !(String(ed.vence_en) > ahora)) fail_('VALOR_INVALIDO', 'Solo se cambia un enlace vigente.');
+  pub.enlacesActivos(ed.id, DIRECTO_TIPO).forEach(function (x) { pub.enlaceRevocar(x.huella, ahora); });
+  var codigo = historialCodigoNuevo_();
+  pub.enlaceCrear({ huella: historialHuella_(codigo), tipo: DIRECTO_TIPO, recurso_id: ed.id, creado_en: ahora, vence_en: ed.vence_en });
+  return { data: directoFila_(ctx, directoSys_(ctx, ed.id, { enlace_codigo: codigo }, 'Enlace directo cambiado por uno nuevo'), pub), warnings: [] };
+}
+/** Solicitud que acompañaba a una respuesta llegada por un enlace directo (para el monto que vio el cliente). */
+function directoDeRespuesta_(ctx, resp) {
+  var m = /^Directo (ED-\d+)$/.exec(String(resp && resp.via || '')); if (!m) return null;
+  var ed = rows_(ctx, 'ENLACES_DIRECTOS').filter(function (x) { return x.codigo === m[1]; })[0];
+  try { return ed && ed.solicitud ? JSON.parse(ed.solicitud) : null; } catch (e) { return null; }
+}
+/** Enlaces directos vencidos hace más de 30 días: se revocan y se borra su contenido de PUBLICO. */
+function directosVencer_(pub, ahoraIso) {
+  var lim = new Date(toMs_(ahoraIso) - DIRECTO_GRACIA_DIAS * 86400000).toISOString(), n = 0;
+  pub.enlacesVencidos(DIRECTO_TIPO, lim).forEach(function (x) { pub.enlaceRevocar(x.huella, ahoraIso); n++; if (!pub.enlacesActivos(x.recurso_id, DIRECTO_TIPO).length) pub.publicacionesRetirar(x.recurso_id, DIRECTO_TIPO); });
+  return n;
 }
 
 /* ── Solicitudes y respuestas web (bandeja "Web") ── */
@@ -5019,7 +5260,7 @@ function revisarIntegridad_(ctx) {
 var PAQUETE_FORMATO = 'EG-PAQUETE-1';
 var PAQUETE_MAX_OPS = 200;
 var PAQUETE_MAX_TEXTO = 40000;
-var PAQUETE_TABLAS_PROHIBIDAS = ['USUARIOS', 'TARIFAS', 'VALORES_TRABAJADOR', 'RECTIFICACIONES', 'PAQUETES', 'CUENTAS_COBRO'];
+var PAQUETE_TABLAS_PROHIBIDAS = ['USUARIOS', 'TARIFAS', 'VALORES_TRABAJADOR', 'RECTIFICACIONES', 'PAQUETES', 'CUENTAS_COBRO', 'ENLACES_DIRECTOS'];
 var PAQUETE_ACCIONES = ['crear', 'sesion_posterior', 'editar'];
 /** Tablas que un paquete no corrige (tienen su propio flujo en la app). */
 var PAQUETE_EDITAR_PROHIBIDAS = ['SESIONES', 'IMPUTACIONES', 'RECEPCIONES', 'MOV_INVENTARIO', 'LISTAS', 'CAPTURAS'];
@@ -5937,7 +6178,7 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'acceso_pedido_resolver', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -6076,6 +6317,7 @@ PublicoDiferido.prototype.enlaces = function () {
   this.ops.forEach(function (o) {
     if (o.m === 'enlaceCrear') l.push(Object.assign({ revocado_en: '', usado_por: '' }, clone_(o.a[0])));
     if (o.m === 'enlaceRevocar') l.forEach(function (x) { if (x.huella === o.a[0] && !x.revocado_en) x.revocado_en = o.a[1]; });
+    if (o.m === 'enlaceVencer') l.forEach(function (x) { if (x.huella === o.a[0] && !x.revocado_en) x.vence_en = o.a[1]; });
   });
   return l;
 };
@@ -6121,7 +6363,7 @@ PublicoDiferido.prototype.publicacionUltima = function (recursoId, tipo) {
   });
   return x;
 };
-['enlaceCrear', 'enlaceRevocar', 'publicacionAgregar', 'publicacionesRetirar', 'solicitudGuardar', 'respuestaGuardar', 'accesoCrear', 'accesoGuardar', 'pedidoAccesoGuardar'].forEach(function (m) {
+['enlaceCrear', 'enlaceRevocar', 'enlaceVencer', 'publicacionAgregar', 'publicacionesRetirar', 'solicitudGuardar', 'respuestaGuardar', 'accesoCrear', 'accesoGuardar', 'pedidoAccesoGuardar'].forEach(function (m) {
   PublicoDiferido.prototype[m] = function () { this.anotar_(m, Array.prototype.slice.call(arguments)); };
 });
 
@@ -6308,6 +6550,13 @@ function handleInner_(ctx, action, p) {
     case 'portal_ver_como': return portalVerComo_(ctx, p);
     case 'portal_acceso_revocar': return portalAccesoRevocar_(ctx, p);
     case 'portal_acceso_rol': return portalAccesoRol_(ctx, p);
+    case 'directos': return vistaDirectos_(ctx, p);
+    case 'directo_preparar': return directoPreparar_(ctx, p);
+    case 'directo_ver_como': return directoVerComo_(ctx, p);
+    case 'directo_enviar': return directoEnviar_(ctx, p);
+    case 'directo_cortar': return directoCortar_(ctx, p);
+    case 'directo_renovar': return directoRenovar_(ctx, p);
+    case 'directo_cambiar': return directoCambiar_(ctx, p);
     case 'acceso_pedido_resolver': return accesoPedidoResolver_(ctx, p);
     case 'web': return vistaWeb_(ctx, p);
     case 'solicitud_estado': return solicitudEstado_(ctx, p);
@@ -6439,6 +6688,8 @@ PublicoMemory.prototype.enlaceActivo = function (huella) {
 PublicoMemory.prototype.enlacesVencidos = function (tipo, ahoraIso) { return this.ENLACES.filter(function (x) { return x.tipo === tipo && !x.revocado_en && x.vence_en && String(x.vence_en) < ahoraIso; }); };
 PublicoMemory.prototype.enlaceCrear = function (r) { this.ENLACES.push({ huella: r.huella, tipo: r.tipo, recurso_id: r.recurso_id, creado_en: r.creado_en, vence_en: r.vence_en || '', revocado_en: '', ultimo_uso: '', usos: 0, usado_por: '' }); };
 PublicoMemory.prototype.enlaceRevocar = function (huella, ahora) { this.ENLACES.forEach(function (x) { if (x.huella === huella && !x.revocado_en) x.revocado_en = ahora; }); };
+/* 1.45: cambia el vencimiento de un enlace vigente (enlaces directos renovados). */
+PublicoMemory.prototype.enlaceVencer = function (huella, vence) { this.ENLACES.forEach(function (x) { if (x.huella === huella && !x.revocado_en) x.vence_en = vence; }); };
 PublicoMemory.prototype.publicacionUltima = function (recursoId, tipo) {
   var l = this.PUBLICACIONES.filter(function (x) { return x.recurso_id === recursoId && x.tipo === tipo; });
   l.sort(function (a, b) { return Number(b.revision) - Number(a.revision); });
@@ -7434,6 +7685,7 @@ function abrirCliente(id){
     return '<li>' + esc(k.nombre) + (k.tipo ? ' · ' + esc(k.tipo) : '') + (k.telefono ? '<br><span style="user-select:all">' + esc(k.telefono) + '</span>' : '') + (k.correo ? '<br><span style="user-select:all">' + esc(k.correo) + '</span>' : '') + '</li>';
   }).join('') + '</ul></div>';
   h += '<div style="display:grid;gap:8px;margin-bottom:14px"><button class="btn big go" type="button" data-act="po-abrir" data-id="' + esc(c.cliente_id) + '">Portal del cliente</button>' +
+    '<button class="btn big" type="button" data-act="ed-lista" data-id="' + esc(c.cliente_id) + '">Enlaces directos (sin portal)</button>' +
     '<button class="btn big ghost" type="button" data-act="ps-lista-cli" data-id="' + esc(c.cliente_id) + '">Presupuestos</button>' +
     '<button class="btn big ghost" type="button" data-act="cli-control" data-id="' + esc(c.cliente_id) + '">Control económico</button>' +
     '<button class="btn big ghost" type="button" data-act="cli-contexto" data-id="' + esc(c.cliente_id) + '">Contexto para IA</button>' +
@@ -7886,13 +8138,13 @@ function contactoCliente(clienteId){
   return cs[0] || null;
 }
 /** Hoja "enlace listo": mensaje editable + WhatsApp + copiar. */
-function hojaEnlace(titulo, intro, texto, url, clienteId){
+function hojaEnlace(titulo, intro, texto, url, clienteId, pie){
   var c = contactoCliente(clienteId), num = waNumero(c && c.telefono);
   S.enlaceUrl = url;
   var h = '<p style="margin:0 0 8px">' + intro + '</p><label class="f"><span>Mensaje</span><textarea class="i" id="enTexto" rows="7">' + esc(texto) + '</textarea></label>' +
     '<div style="display:grid;gap:8px"><a class="btn big go" id="enWa" target="_blank" rel="noopener" style="text-align:center;text-decoration:none" href="https://wa.me/' + num + '?text=' + encodeURIComponent(texto) + '">Enviar por WhatsApp' + (c ? ' a ' + esc(primerNombre(c.nombre)) : '') + '</a>' +
     '<button class="btn big ghost" type="button" data-act="en-copiar">Copiar enlace</button></div>' +
-    '<p class="s" style="color:var(--acero);margin-top:10px">El enlace no cambia al actualizar: el cliente siempre ve lo último publicado.</p>';
+    '<p class="s" style="color:var(--acero);margin-top:10px">' + (pie || 'El enlace no cambia al actualizar: el cliente siempre ve lo último publicado.') + '</p>';
   abrirHoja(titulo, h);
   $('enTexto').addEventListener('input', function(){ $('enWa').href = 'https://wa.me/' + num + '?text=' + encodeURIComponent(this.value); });
 }
@@ -8036,6 +8288,130 @@ function abrirRevocarPortal(){
   abrirHoja('Revocar portal', '<p style="margin:0 0 10px">El enlace deja de funcionar al tiro. Para volver a compartir se crea un enlace distinto.</p><label class="f"><span>Motivo *</span><input class="i" id="prMotivo" placeholder="Ej. lo pidió el cliente"></label><button class="btn big danger" type="button" data-act="po-revocar-ok">Revocar</button>');
 }
 
+/* ───── 1.45: enlaces directos (sin portal): preparar → ver igual que el cliente → enviar ───── */
+var DIR = { d: null, form: null };
+function abrirDirectos(clienteId, luego){
+  return call('directos', { cliente_id: clienteId }).then(function(r){
+    DIR.d = r.data;
+    if (luego) { luego(r.data); return; }
+    var d = r.data;
+    var h = '<p style="margin:0 0 10px">Para enviar un presupuesto, su cuenta o una solicitud de transferencia sin que tenga que entrar al portal.</p>' +
+      (d.portal_personas ? '<div class="block"><b>' + esc(d.cliente.nombre) + ' ya usa su portal</b> (' + d.portal_personas + ' persona' + (d.portal_personas > 1 ? 's' : '') + '). Lo publicado ya lo ve ahí; el enlace directo es solo si quieres mandarle algo aparte.</div>' : '') +
+      '<button class="btn big go" type="button" data-act="ed-nuevo" style="width:100%;margin-bottom:12px">+ Nuevo enlace directo</button>' +
+      (d.enlaces.length ? d.enlaces.map(filaDirecto).join('') : '<div class="empty">Todavía no hay enlaces directos.</div>');
+    abrirHoja('Enlaces directos · ' + d.cliente.nombre, h);
+  });
+}
+function directoIncluye(x){
+  var l = []; if (x.presupuesto) l.push(x.presupuesto); if (x.incluye_cuenta) l.push('estado de cuenta');
+  if (x.solicitud) l.push('pide ' + pesos(Math.max(0, x.solicitud.lineas.reduce(function(s, y){ return s + y.monto; }, 0))) + (x.presupuesto ? ' + lo que elija' : ''));
+  return l.join(' · ');
+}
+function filaDirecto(x){
+  var chip = x.label === 'Vigente' ? 'live' : x.label === 'En preparación' ? 'warn' : '';
+  var b = function(act, txt, cls){ return '<button class="btn ' + (cls || 'ghost') + '" type="button" data-act="' + act + '" data-id="' + esc(x.id) + '">' + txt + '</button>'; };
+  return '<div class="block"><div class="chips" style="margin:0 0 6px"><span class="chip ' + chip + '">' + esc(x.label) + '</span><span class="chip">' + esc(x.codigo) + '</span><span class="chip">' + (x.modo === 'Google' ? 'Con Google' : 'Sin cuenta') + '</span></div>' +
+    '<b>' + esc(x.para_nombre) + '</b>' + (x.equipo ? ' · ' + esc(x.equipo) : '') + '<div class="s">' + esc(directoIncluye(x)) + '</div>' +
+    (x.vence_en && x.estado === 'Enviado' ? '<div class="s">' + (x.label === 'Vigente' ? 'Funciona hasta el ' : 'Venció el ') + esc(fechaHora(x.vence_en)) + (x.usos ? ' · abierto, última vez ' + esc(fechaHora(x.ultimo_uso)) : x.label === 'Vigente' ? ' · aún no lo abre' : '') + '</div>' : '') +
+    (x.modo === 'Google' && x.label === 'Vigente' ? '<div class="s">' + (x.cuenta_ligada ? 'Ligado a la cuenta de Google que lo abrió.' : 'Aún sin cuenta ligada.') + '</div>' : '') +
+    '<div class="inline" style="flex-wrap:wrap;gap:8px;margin-top:8px">' + (x.estado !== 'Cortado' ? b('ed-ver', '👁 Ver como cliente') : '') +
+    (x.estado === 'En preparación' ? b('ed-corregir', 'Corregir') + b('ed-enviar', 'Enviar', 'go') : '') +
+    (x.label === 'Vigente' ? b('ed-mensaje', 'Copiar mensaje') + b('ed-cambiar', 'Cambiar enlace') : '') +
+    (x.estado === 'Enviado' ? b('ed-renovar', 'Renovar') : '') + (x.estado !== 'Cortado' ? b('ed-cortar', x.estado === 'En preparación' ? 'Descartar' : 'Cortar', 'danger') : '') + '</div></div>';
+}
+function directoDe(id){ return DIR.d && DIR.d.enlaces.filter(function(x){ return x.id === id; })[0]; }
+/** Formulario. ini = { presupuesto_id } o una fila que se corrige. */
+function formDirecto(ini){
+  var d = DIR.d, x = ini && ini.codigo ? ini : null, ps = (ini && ini.presupuesto_id) || '', sol = x && x.solicitud ? x.solicitud.lineas : [];
+  var lin = function(t){ return sol.filter(function(y){ return y.tipo === t; })[0]; };
+  var psSel = d.presupuestos.filter(function(y){ return y.id === ps; })[0], cobro = String(x ? x.cobro : psSel ? psSel.cobro : '').split(',').filter(Boolean);
+  if (!x && !cobro.length && d.cobros.length === 1) cobro = [d.cobros[0].codigo];
+  var google = x ? x.modo === 'Google' : d.portal_personas > 0;
+  DIR.form = { id: x ? x.id : '' };
+  var chk = function(id, on, txt){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" id="' + id + '"' + (on ? ' checked' : '') + '> ' + txt + '</label>'; };
+  var rad = function(n, v, on, txt){ return '<label class="inline" style="gap:8px;padding:4px 0;align-items:flex-start"><input type="radio" name="' + n + '" value="' + v + '"' + (on ? ' checked' : '') + '> <span>' + txt + '</span></label>'; };
+  var h = '<div class="block"><h3>¿Para quién?</h3><label class="f"><span>Nombre de la persona *</span><input class="i" id="edPara" maxlength="80" value="' + esc(x ? x.para_nombre : d.contacto || d.cliente.nombre) + '"></label>' +
+    '<label class="f"><span>Vehículo que se nombra</span><select class="i" id="edEq"><option value="">— ninguno —</option>' + d.equipos.map(function(e){ var s = x ? x.equipo_id : psSel ? psSel.equipo_id : d.equipos.length === 1 ? e.id : ''; return '<option value="' + esc(e.id) + '"' + (e.id === s ? ' selected' : '') + '>' + esc(e.nombre + (e.patente ? ' · ' + e.patente : '')) + '</option>'; }).join('') + '</select></label>' +
+    '<div class="f"><span>¿Cómo lo abre?</span>' + rad('edModo', 'Temporal', !google, '<b>Sin cuenta.</b> Para quien no maneja tanta tecnología. Lo ve cualquiera que tenga el enlace.') + rad('edModo', 'Google', google, '<b>Con su cuenta de Google.</b> Más privado: la primera cuenta que lo abre queda como la única.') + '</div>' +
+    '<label class="f"><span>Funciona por (días)</span><input class="i" id="edDias" inputmode="numeric" value="' + esc(x ? x.dias : d.dias_defecto) + '"></label></div>' +
+    '<div class="block"><h3>¿Qué le envías?</h3><label class="f"><span>Presupuesto</span><select class="i" id="edPsSel"><option value="">— sin presupuesto —</option>' + d.presupuestos.map(function(y){ return '<option value="' + esc(y.id) + '"' + (y.id === ps ? ' selected' : '') + '>' + esc(y.codigo + ' · ' + y.titulo + (y.estado === 'Borrador' ? ' (borrador: se publica al guardar)' : '')) + '</option>'; }).join('') + '</select></label>' +
+    (d.portal_personas ? '<p class="s" style="margin:0 0 8px;color:var(--acero)">Al guardar, el presupuesto también queda visible en su portal.</p>' : '') +
+    (d.cuenta_problema ? '<p class="s"><span class="chip warn">Cuenta no disponible</span> ' + esc(d.cuenta_problema) + '</p>' : chk('edCuenta', x && x.incluye_cuenta, 'Estado de cuenta a hoy (' + (d.saldo > 0 ? 'debe ' + pesos(d.saldo) : d.saldo < 0 ? 'a favor ' + pesos(-d.saldo) : 'al día') + ')')) +
+    '<label class="f"><span>Mensaje dentro de la página (opcional)</span><textarea class="i" id="edNota" rows="2" maxlength="1000">' + esc(x ? x.nota_cliente : '') + '</textarea></label></div>' +
+    '<div class="block"><h3>¿Pides una transferencia?</h3>' + rad('edPide', 'no', !sol.length, '<b>No pedir dinero.</b> Solo informa.') + rad('edPide', 'si', !!sol.length, '<b>Solicitar transferencia.</b> No crea cobros ni pagos.') +
+    '<div id="edPideOp"' + (sol.length ? '' : ' hidden') + '>' +
+      (d.cuenta_problema ? '' : '<div class="f"><span>Por lo ya realizado</span>' + rad('edHecho', '', !lin('saldo') && !lin('cobro'), 'No incluir') + (d.saldo > 0 ? rad('edHecho', 'saldo', !!lin('saldo'), 'Todo el saldo pendiente: <b>' + pesos(d.saldo) + '</b>') : '') + (d.pendientes.length ? rad('edHecho', 'cobros', !!lin('cobro'), 'Elegir cobros') : '') +
+        '<div id="edCobros" style="padding-left:26px"' + (lin('cobro') ? '' : ' hidden') + '>' + d.pendientes.map(function(y){ var on = sol.some(function(z){ return z.tipo === 'cobro' && z.texto === y.descripcion; }); return '<label class="inline" style="gap:8px;padding:3px 0"><input type="checkbox" class="edCo" value="' + esc(y.concepto_id) + '"' + (on ? ' checked' : '') + '> ' + esc(y.detalle) + ' · ' + pesos(y.por_pagar) + '</label>'; }).join('') + '</div></div>') +
+      '<div class="row2"><label class="f"><span>Compra de repuestos (monto final)</span><input class="i" id="edRep" inputmode="numeric" value="' + esc(lin('repuestos') ? lin('repuestos').monto : '') + '" placeholder="Vacío = no"></label><label class="f"><span>Detalle</span><input class="i" id="edRepT" maxlength="160" value="' + esc(lin('repuestos') ? lin('repuestos').texto : '') + '" placeholder="Compra de repuestos (anticipo, se rinde…)"></label></div>' +
+      '<div class="row2"><label class="f"><span>Otro motivo (monto final)</span><input class="i" id="edOtro" inputmode="numeric" value="' + esc(lin('otro') ? lin('otro').monto : '') + '" placeholder="Vacío = no"></label><label class="f"><span>¿Por qué?</span><input class="i" id="edOtroT" maxlength="160" value="' + esc(lin('otro') ? lin('otro').texto : '') + '"></label></div>' +
+      '<p class="s" id="edTot" style="font-weight:700"></p></div>' +
+    '<div class="f"><span>Medios de pago a mostrar</span>' + (d.cobros.length ? d.cobros.map(function(c){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="edCc" value="' + esc(c.codigo) + '"' + (cobro.indexOf(c.codigo) >= 0 ? ' checked' : '') + '> ' + esc(c.nombre) + '</label>'; }).join('') : '<p class="s" style="margin:0">No hay medios de cobro. Agrégalos en Web → Medios de cobro.</p>') + '</div></div>' +
+    '<button class="btn big go" type="button" data-act="ed-preparar" style="width:100%">Guardar y revisar</button><p class="s" style="color:var(--acero)">Todavía no se envía nada: primero lo ves igual que el cliente.</p>';
+  abrirHoja(x ? 'Corregir ' + x.codigo : 'Nuevo enlace directo', h);
+  var raiz = $('edPideOp').closest('.block');
+  var upd = function(){
+    var si = val('edPide') === 'si', hecho = val('edHecho'), t = 0; $('edPideOp').hidden = !si; if ($('edCobros')) $('edCobros').hidden = hecho !== 'cobros';
+    if (hecho === 'saldo') t += d.saldo;
+    if (hecho === 'cobros') Array.prototype.forEach.call(document.querySelectorAll('.edCo:checked'), function(c){ t += d.pendientes.filter(function(y){ return y.concepto_id === c.value; })[0].por_pagar; });
+    t += montoEd('edRep') + montoEd('edOtro');
+    $('edTot').textContent = 'Se pide: ' + pesos(t) + ($('edPsSel').value ? ' + lo que elija del presupuesto' : '');
+  };
+  raiz.addEventListener('input', upd); raiz.addEventListener('change', upd); $('edPsSel').addEventListener('change', upd); upd();
+}
+function val(n){ var e = document.querySelector('input[name="' + n + '"]:checked'); return e ? e.value : ''; }
+function montoEd(id){ return Number(String($(id).value || '').replace(/[^\d]/g, '')) || 0; }
+function prepararDirecto(btn){
+  var hecho = val('edHecho'), pide = val('edPide') === 'si';
+  var b = { cliente_id: DIR.d.cliente.id, para_nombre: $('edPara').value.trim(), equipo_id: $('edEq').value, modo: val('edModo'), dias: Number($('edDias').value), presupuesto_id: $('edPsSel').value,
+    incluye_cuenta: !!($('edCuenta') && $('edCuenta').checked), nota_cliente: $('edNota').value.trim(), cobro: Array.prototype.map.call(document.querySelectorAll('.edCc:checked'), function(c){ return c.value; }).join(','),
+    pide: pide, pide_saldo: pide && hecho === 'saldo', pide_cobros: pide && hecho === 'cobros' ? Array.prototype.map.call(document.querySelectorAll('.edCo:checked'), function(c){ return c.value; }) : [],
+    pide_repuestos: pide ? montoEd('edRep') : 0, pide_repuestos_texto: $('edRepT').value.trim(), pide_otro: pide ? montoEd('edOtro') : 0, pide_otro_texto: $('edOtroT').value.trim(), op_id: opId() };
+  if (DIR.form.id) b.id = DIR.form.id;
+  if (!b.para_nombre) { toast('Escribe para quién es.', 'err'); return; }
+  btn.disabled = true;
+  call('directo_preparar', b).then(function(r){
+    var x = r.data; toast(x.codigo + ' preparado. Revísalo antes de enviarlo.');
+    return abrirDirectos(x.cliente_id, function(){
+      abrirHoja('Revisar ' + x.codigo, '<p style="margin-top:0">Aún no se envía. Ábrelo y mira exactamente lo que verá <b>' + esc(x.para_nombre) + '</b>.</p>' +
+        (r.warnings || []).map(function(w){ return '<div class="block" style="border-color:#E9A41B;background:#FFF6DD">⚠ ' + esc(w.message) + '</div>'; }).join('') + filaDirecto(x) +
+        '<button class="btn ghost" type="button" data-act="ed-lista" data-id="' + esc(x.cliente_id) + '">Ver todos los enlaces</button>');
+    });
+  }).catch(function(){ btn.disabled = false; });
+}
+function verDirecto(id, btn){
+  if (DEMO) { toast('En la demo no hay páginas publicadas.', 'err'); return; }
+  var w = null; try { w = window.open('', '_blank'); if (w) w.document.write('<p style="font:16px system-ui;padding:20px">Abriendo…</p>'); } catch (e) { w = null; }
+  btn.disabled = true;
+  call('directo_ver_como', { id: id, op_id: opId() }).then(function(r){
+    btn.disabled = false;
+    if (w && !w.closed) { try { w.opener = null; w.location.replace(r.data.url); return; } catch (e) {} }
+    abrirHoja('Ver como cliente', '<p style="margin-top:0">Pase listo (sirve ' + r.data.minutos + ' minutos, solo para mirar).</p><a class="btn big go" href="' + esc(r.data.url) + '" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none">👁 Abrir</a>');
+  }).catch(function(){ btn.disabled = false; if (w && !w.closed) w.close(); });
+}
+function mensajeDirecto(x){
+  var que = [x.presupuesto ? 'el presupuesto ' + x.presupuesto + (x.presupuesto_titulo ? ' (' + x.presupuesto_titulo + ')' : '') + (x.equipo ? ' de su ' + x.equipo : '') : '', x.incluye_cuenta ? 'su estado de cuenta' : ''].filter(Boolean).join(' y ');
+  var tipos = x.solicitud ? x.solicitud.lineas.map(function(y){ return y.tipo; }) : [];
+  var por = [tipos.indexOf('saldo') >= 0 || tipos.indexOf('cobro') >= 0 ? 'lo ya realizado' : '', tipos.indexOf('repuestos') >= 0 ? 'compra de repuestos' : '', tipos.indexOf('otro') >= 0 ? 'lo que ahí se detalla' : ''].filter(Boolean).join(' y ');
+  // Sin montos: un WhatsApp se reenvía fácil. El detalle está en la página.
+  return 'Hola ' + primerNombre(x.para_nombre) + ', le enviamos ' + (que || 'un detalle de Eisen Garage') + '.' + (por ? ' Incluye una solicitud de transferencia por ' + por + '.' : '') +
+    '\n' + x.url + '\n\nEl enlace es solo para usted y funciona hasta el ' + fmtFecha(x.vence_en) + '.' + (x.modo === 'Google' ? ' Se abre con su cuenta de Google.' : '') + '\n\n' + FIRMA_EG;
+}
+function hojaMensajeDirecto(x){ hojaEnlace('Enlace ' + x.codigo + ' listo', 'Funciona hasta el ' + esc(fechaHora(x.vence_en)) + '. Revisa el mensaje y envíalo.', mensajeDirecto(x), x.url, x.cliente_id, 'Los montos del enlace quedan como están hoy. Si algo cambia, córtalo y crea otro.'); }
+function accionDirecto(a, id, el){
+  var x = directoDe(id), cid = DIR.d && DIR.d.cliente.id;
+  var correr = function(accion, extra, luego){ el.disabled = true; call(accion, Object.assign({ id: id, op_id: opId() }, extra || {})).then(luego).catch(function(){ el.disabled = false; }); };
+  if (a === 'ed-lista') abrirDirectos(id).catch(function(){});
+  else if (a === 'ed-nuevo') formDirecto(null);
+  else if (a === 'ed-corregir') formDirecto(x);
+  else if (a === 'ed-preparar') prepararDirecto(el);
+  else if (a === 'ed-ver') verDirecto(id, el);
+  else if (a === 'ed-enviar') correr('directo_enviar', null, function(r){ hojaMensajeDirecto(r.data); });
+  else if (a === 'ed-mensaje') hojaMensajeDirecto(x);
+  else if (a === 'ed-cambiar') { if (confirm('El enlace actual deja de funcionar al tiro y se crea otro con el mismo contenido. ¿Seguir?')) correr('directo_cambiar', null, function(r){ hojaMensajeDirecto(r.data); }); }
+  else if (a === 'ed-renovar') { var n = prompt('¿Por cuántos días más, desde hoy?', String(DIR.d.dias_defecto)); if (n !== null) correr('directo_renovar', { dias: Number(n) }, function(){ toast('Enlace renovado.'); abrirDirectos(cid); }); }
+  else if (a === 'ed-cortar') { if (confirm(x.estado === 'En preparación' ? '¿Descartar ' + x.codigo + '?' : '¿Cortar ' + x.codigo + '? ' + x.para_nombre + ' deja de verlo al tiro.')) correr('directo_cortar', null, function(){ toast(x.estado === 'En preparación' ? 'Descartado.' : 'Enlace cortado.'); abrirDirectos(cid); }); }
+}
+
 /* ── Presupuestos ── */
 var PSU = { lista:null, filtro:null, cat:null, cobros:null };
 function chipPs(e){ return '<span class="chip' + (e === 'Publicado' ? ' warn' : e === 'Autorizado' ? ' live' : '') + '">' + esc(e) + '</span>'; }
@@ -8124,7 +8500,7 @@ function editorPresupuesto(x){
     '<button class="btn" type="button" data-act="ps-item" style="margin-bottom:10px">+ Agregar ítem</button>' +
     '<div class="block" id="psTot"></div></fieldset>';
   h += '<div style="display:grid;gap:8px">' + (!cerrado ? '<button class="btn big" type="button" data-act="ps-guardar">Guardar</button>' : '') +
-    (p.id && !cerrado ? '<button class="btn big go" type="button" data-act="ps-publicar">' + (p.estado === 'Publicado' ? 'Actualizar y enviar' : 'Publicar y enviar') + '</button>' : '') +
+    (p.id && !cerrado ? '<button class="btn big go" type="button" data-act="ps-directo">Enviar por enlace directo</button><button class="btn big ghost" type="button" data-act="ps-publicar">' + (p.estado === 'Publicado' ? 'Actualizar en su portal' : 'Publicar en su portal') + '</button>' : '') +
     (p.id && !cerrado ? '<button class="btn big ghost" type="button" data-act="ps-confirmar">Registrar respuesta por otro medio</button>' : '') +
     (p.id && p.enlace_codigo ? '<button class="btn big ghost" type="button" data-act="ps-copiar">Copiar enlace</button><button class="btn big danger" type="button" data-act="ps-retirar">Retirar del cliente</button>' : '') + '</div>';
   abrirHoja(p.codigo ? 'Presupuesto ' + p.codigo : 'Nuevo presupuesto', h);
@@ -8210,6 +8586,11 @@ function publicarPresupuesto(btn){
   var p = PSU.actual.presupuesto;
   guardarPresupuesto(btn, true).then(function(x){
     return call('presupuesto_publicar', { presupuesto_id: x.presupuesto.id, op_id: opId() }).then(function(r){
+      return call('directos', { cliente_id: x.presupuesto.cliente_id }).then(function(z){ return { r: r, portal: z.data.portal_personas > 0 }; }, function(){ return { r: r, portal: true }; });
+    }).then(function(y){
+      var r = y.r;
+      // 1.45: si nadie de este cliente entra al portal, el enlace de siempre no le sirve: se ofrece el directo.
+      if (!y.portal) { abrirHoja('Presupuesto publicado', '<p style="margin-top:0">Quedó publicado (versión ' + r.data.revision + '), pero <b>este cliente aún no tiene a nadie con acceso a su portal</b>. Para que lo vea ahora, envíalo por enlace directo.</p><button class="btn big go" type="button" data-act="ps-directo" style="width:100%">Enviar por enlace directo</button>'); return; }
       var c = contactoCliente(x.presupuesto.cliente_id);
       var txt = 'Hola ' + (primerNombre(c && c.nombre) || '') + ', le enviamos el presupuesto ' + x.presupuesto.codigo + ' (' + x.presupuesto.titulo + ') de Eisen Garage. Puede revisarlo y respondernos desde este enlace (válido hasta el ' + fmtFecha(r.data.vence) + '):\n' + r.data.url + '\n\n' + FIRMA_EG;
       hojaEnlace('Presupuesto publicado', r.data.nueva ? 'Publicado (versión ' + r.data.revision + ').' : 'Sin cambios desde la última publicación.', txt.replace('Hola , ', 'Hola, '), r.data.url, x.presupuesto.cliente_id);
@@ -8406,8 +8787,8 @@ function revisarLote(btn){
 
 
 /* ───── pestaña Datos (administración): formularios generados desde el contrato ───── */
-var TABLAS_DATOS = ['CLIENTES','CONTACTOS','EQUIPOS','TRABAJOS','ASIGNACIONES','REFERENCIAS','DETALLE','PENDIENTES','CONCEPTOS','PAGOS','IMPUTACIONES','DOC_VENTA','DOC_CONCEPTOS','PEDIDOS','RECEPCIONES','PROVEEDORES','CATALOGO','PRECIOS','CUENTAS_COBRO','PRESUPUESTOS','PRESUPUESTO_ITEMS','SESIONES','TARIFAS','USUARIOS','LISTAS','INVENTARIO','MOV_INVENTARIO','HERRAMIENTAS','BIBLIOTECA','VALORES_TRABAJADOR','RECTIFICACIONES','PAQUETES','CAPTURAS','GASTOS'];
-var NOMBRES = { CUENTAS_COBRO:'Medios de cobro', PRESUPUESTOS:'Presupuestos', PRESUPUESTO_ITEMS:'Ítems de presupuesto', CLIENTES:'Clientes', CONTACTOS:'Contactos', EQUIPOS:'Vehículos y equipos', TRABAJOS:'Trabajos', ASIGNACIONES:'Asignaciones', REFERENCIAS:'Datos técnicos por equipo', DETALLE:'Detalle técnico', PENDIENTES:'Pendientes', CONCEPTOS:'Cobros', PAGOS:'Pagos recibidos', IMPUTACIONES:'Imputaciones de pagos', DOC_VENTA:'Documentos de venta', DOC_CONCEPTOS:'Cobros por documento', PEDIDOS:'Pedidos', RECEPCIONES:'Recepciones', PROVEEDORES:'Proveedores', CATALOGO:'Catálogo de repuestos', PRECIOS:'Precios de repuestos', SESIONES:'Sesiones de tiempo', TARIFAS:'Tarifas de cobro', USUARIOS:'Usuarios', LISTAS:'Listas', INVENTARIO:'Inventario', MOV_INVENTARIO:'Movimientos de inventario', HERRAMIENTAS:'Herramientas', BIBLIOTECA:'Biblioteca técnica', VALORES_TRABAJADOR:'Pago a trabajadores (valores)', RECTIFICACIONES:'Rectificaciones', PAQUETES:'Paquetes cargados desde IA', CAPTURAS:'Capturas (EG Captura)', GASTOS:'Gastos del taller' };
+var TABLAS_DATOS = ['CLIENTES','CONTACTOS','EQUIPOS','TRABAJOS','ASIGNACIONES','REFERENCIAS','DETALLE','PENDIENTES','CONCEPTOS','PAGOS','IMPUTACIONES','DOC_VENTA','DOC_CONCEPTOS','PEDIDOS','RECEPCIONES','PROVEEDORES','CATALOGO','PRECIOS','CUENTAS_COBRO','PRESUPUESTOS','PRESUPUESTO_ITEMS','ENLACES_DIRECTOS','SESIONES','TARIFAS','USUARIOS','LISTAS','INVENTARIO','MOV_INVENTARIO','HERRAMIENTAS','BIBLIOTECA','VALORES_TRABAJADOR','RECTIFICACIONES','PAQUETES','CAPTURAS','GASTOS'];
+var NOMBRES = { CUENTAS_COBRO:'Medios de cobro', PRESUPUESTOS:'Presupuestos', PRESUPUESTO_ITEMS:'Ítems de presupuesto', ENLACES_DIRECTOS:'Enlaces directos', CLIENTES:'Clientes', CONTACTOS:'Contactos', EQUIPOS:'Vehículos y equipos', TRABAJOS:'Trabajos', ASIGNACIONES:'Asignaciones', REFERENCIAS:'Datos técnicos por equipo', DETALLE:'Detalle técnico', PENDIENTES:'Pendientes', CONCEPTOS:'Cobros', PAGOS:'Pagos recibidos', IMPUTACIONES:'Imputaciones de pagos', DOC_VENTA:'Documentos de venta', DOC_CONCEPTOS:'Cobros por documento', PEDIDOS:'Pedidos', RECEPCIONES:'Recepciones', PROVEEDORES:'Proveedores', CATALOGO:'Catálogo de repuestos', PRECIOS:'Precios de repuestos', SESIONES:'Sesiones de tiempo', TARIFAS:'Tarifas de cobro', USUARIOS:'Usuarios', LISTAS:'Listas', INVENTARIO:'Inventario', MOV_INVENTARIO:'Movimientos de inventario', HERRAMIENTAS:'Herramientas', BIBLIOTECA:'Biblioteca técnica', VALORES_TRABAJADOR:'Pago a trabajadores (valores)', RECTIFICACIONES:'Rectificaciones', PAQUETES:'Paquetes cargados desde IA', CAPTURAS:'Capturas (EG Captura)', GASTOS:'Gastos del taller' };
 var D = { tabla:'TRABAJOS', cliente:'', contrato:{}, filas:[], refs:{} };
 function etiqueta(r){ return (r.codigo ? r.codigo + ' · ' : '') + String(r.nombre || r.nombre_corto || r.descripcion || r.articulo || r.titulo || (r.lista ? r.lista + ': ' + r.valor : '') || r.campo || r.fecha || '').slice(0, 60); }
 function contratoDe(t){ return D.contrato[t] ? Promise.resolve(D.contrato[t]) : call('contrato', { tabla: t }).then(function(r){ D.contrato[t] = r.data.tablas[t]; return D.contrato[t]; }); }
@@ -8809,6 +9190,8 @@ document.addEventListener('click', function(ev){
   else if (a === 'res-revisada') call('respuesta_estado', { id: id, estado: 'Revisada', op_id: opId() }).then(function(){ renderWeb(); }).catch(function(){});
   else if (a === 'po-abrir') asegurarClientes().then(function(){ abrirPortal(id); }).catch(function(){});
   else if (a === 'po-ver') verComoCliente(id, el);
+  else if (a.indexOf('ed-') === 0) accionDirecto(a, id, el);
+  else if (a === 'ps-directo') { var pd = PSU.actual.presupuesto; abrirDirectos(pd.cliente_id, function(){ formDirecto({ presupuesto_id: pd.id }); }).catch(function(){}); }
   else if (a === 'po-copiar') { var u = el.getAttribute('data-url'); (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(u) : Promise.reject()).then(function(){ toast('Enlace copiado.'); }).catch(function(){ prompt('Copia el enlace:', u); }); }
   else if (a === 'po-publicar') publicarPortal(el);
   else if (a === 'acc-aprobar') abrirAprobarAcceso(id);
