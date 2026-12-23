@@ -303,7 +303,9 @@ var CONTRACT = {
         { k: 'portal_compras', t: 'bool', d: '1.48: portal: Sí = muestra sus compras y repuestos (estado y fecha esperada; nunca costo ni proveedor).' },
         { k: 'portal_preparacion_en', t: 'datetime', calc: true, d: '1.48: desde cuándo el portal está en preparación (solo lo ve administración). Vacío = no está en preparación.' },
         { k: 'portal_cambios_en', t: 'datetime', calc: true, d: '1.48: desde cuándo hay cambios que el cliente aún no ve porque nadie los publicó. Vacío = el portal está al día.' },
-        { k: 'portal_revision', t: 'num', calc: true, d: '1.48: última versión del portal publicada a mano (base para armar el mensaje de novedades).' }
+        { k: 'portal_revision', t: 'num', calc: true, d: '1.48: última versión del portal publicada a mano (base para armar el mensaje de novedades).' },
+        { k: 'cobro_avisado_en', t: 'date', calc: true, d: '1.52: último día en que se le escribió por lo que debe ("Ya le escribí"). Lo llena la pantalla Seguimiento.' },
+        { k: 'cobro_avisado_monto', t: 'money', calc: true, d: '1.52: cuánto debía cuando se le escribió. Si la deuda sube, vuelve a la lista.' }
       ]
     },
     CONTACTOS: {
@@ -850,7 +852,8 @@ var CONTRACT = {
         { k: 'incluir_saldo', t: 'bool', d: '1.35: Sí = la página suma el saldo pendiente de las cuentas anteriores del cliente (del control económico al publicar) en el total a transferir.' },
         { k: 'saldo_texto', t: 'text', d: '1.36: nombre de la línea del saldo anterior en el resumen a transferir. Vacío = "Saldo pendiente de cuentas anteriores".' },
         { k: 'resumen_saldo', t: 'money', calc: true, d: 'Saldo de cuentas anteriores al publicar (positivo = debe; negativo = a favor).' },
-        { k: 'resumen_saldo_al', t: 'date', calc: true, d: 'Fecha del saldo publicado.' }
+        { k: 'resumen_saldo_al', t: 'date', calc: true, d: 'Fecha del saldo publicado.' },
+        { k: 'avisado_en', t: 'date', calc: true, d: '1.52: último día en que se le preguntó al cliente por este presupuesto ("Ya le escribí"). Si se vuelve a publicar después, ya no cuenta. Lo llena la pantalla Seguimiento.' }
       ]
     },
     PRESUPUESTO_ITEMS: {
@@ -2710,6 +2713,7 @@ function vistaPorHacer_(ctx, p) {
     por_facturar: c.por_facturar.length, total_por_facturar: c.total_por_facturar, total_por_cobrar: c.total_por_cobrar,
     aportes: aportes, recordatorios_hoy: recordatorios, presupuestos_publicados: publicados, capturas_nuevas: capturas,
     mantenciones_avisar: mantencionesAvisar_(ctx).por_avisar, // 1.50
+    seguimiento: seguimiento_(ctx).por_escribir, // 1.52
     // 1.48: portales con cambios que el cliente todavía no ve.
     portales_por_revisar: activeRows_(ctx, 'CLIENTES').filter(function (x) { return !isEmpty_(x.portal_codigo) && !isEmpty_(x.portal_cambios_en); }).map(function (x) { return { cliente_id: x.id, cliente: x.nombre, desde: x.portal_cambios_en }; }),
     web: (function () { try { return webNovedades_(ctx); } catch (e) { return { respuestas: [], solicitudes: [], accesos: [], error: true }; } })()
@@ -3848,6 +3852,113 @@ function mantencionAvisada_(ctx, p) {
   });
   if (saltados.length) warnings.push({ code: 'SALTADOS', message: saltados.length + ' sin marcar: ' + saltados.map(function (s) { return s.codigo + ' ' + s.motivo; }).join('; ') + '.' });
   return { data: { hechos: hechos, saltados: saltados }, warnings: warnings };
+}
+
+/* ───────── 1.52: seguimiento de plata ─────────
+ * A quién escribirle por lo que debe y por presupuestos sin respuesta. No envía nada ni cambia cobros, pagos o presupuestos:
+ * solo arma la lista (con los cálculos del control económico) y anota qué día se le escribió.
+ * Espera 3 días antes de la primera vez y 7 después de cada mensaje. Ante la duda no propone cobrar: va a "revisar".
+ */
+var SEG_ESPERA_DIAS = 3, SEG_PAUSA_DIAS = 7;
+function segFecha_(v) { return localDate_(v || '') || ''; }
+function segCobros_(ctx, hoy, out) {
+  var porCli = {}, sinConfirmar = {};
+  activeRows_(ctx, 'CONCEPTOS').forEach(function (c) { if (c.aportante === 'Taller' && c.etapa === 'Confirmado') (porCli[c.cliente_id] = porCli[c.cliente_id] || []).push(c); });
+  activeRows_(ctx, 'PAGOS').forEach(function (x) { if (x.confirmado !== true) sinConfirmar[x.cliente_id] = (sinConfirmar[x.cliente_id] || 0) + (Number(x.monto) || 0); });
+  activeRows_(ctx, 'CLIENTES').forEach(function (c) {
+    var cons = porCli[c.id]; if (!cons) return;
+    var ce = vistaControlEconomico_(ctx, { cliente_id: c.id }).data, falta = {};
+    ce.conceptos.forEach(function (x) { if (x.por_cubrir > 0) falta[x.concepto_id] = x.por_cubrir; });
+    var g = { cliente_id: c.id, cliente: c.nombre, empresa: c.tipo === 'Empresa', prueba: c.estado === 'Prueba' };
+    var debe = 0, luego = 0, desde = '', masIva = false, lineas = [], porTexto = {}, motivos = [];
+    var motivo = function (t) { if (motivos.indexOf(t) < 0) motivos.push(t); };
+    cons.forEach(function (x) {
+      var f = falta[x.id]; if (!f) return;
+      var t = isEmpty_(x.trabajo_id) ? null : getRow_(ctx, 'TRABAJOS', x.trabajo_id);
+      if (t && (t.anulado === true || t.estado_comercial === 'Anulado')) motivo('El ' + t.codigo + ' está anulado, pero tiene un cobro sin pagar.');
+      else if (t && (t.estado_pago === 'Pagado' || t.estado_pago === 'No aplica')) motivo('El ' + t.codigo + ' dice "' + t.estado_pago + '", pero tiene un cobro sin pagar.');
+      // Un presupuesto autorizado crea los cobros al tiro: mientras el trabajo no esté ejecutado, no se cobra desde aquí.
+      if (t && t.estado_ejecucion !== 'Ejecutado') { luego += f; return; }
+      debe += f; if (x.iva === 'Más IVA') masIva = true;
+      var dia = segFecha_(t ? t.fecha_fin || t.fecha_inicio || x.creado_en : x.creado_en); if (dia && (!desde || dia < desde)) desde = dia;
+      var e = t ? getRow_(ctx, 'EQUIPOS', t.equipo_id) : null;
+      var txt = String(x.grupo_cliente || '').trim() || sinPatente_(String((t ? t.descripcion : x.descripcion) || ''), e && e.patente);
+      txt = txt.replace(/\s+/g, ' ').slice(0, 90);
+      if (!porTexto['=' + txt]) { porTexto['=' + txt] = { texto: txt, monto: 0 }; lineas.push(porTexto['=' + txt]); }
+      porTexto['=' + txt].monto += f;
+    });
+    if (ce.estado === 'INCOMPLETO') motivo('Hay cobros confirmados sin monto (' + ce.totales.montos_desconocidos.join(', ') + ').');
+    if (!debe && !(ce.estado === 'INCOMPLETO')) { if (luego && !motivos.length) out.en_curso.push(Object.assign(g, { monto: luego })); else if (motivos.length) out.revisar.push(Object.assign(g, { monto: luego, motivos: motivos })); return; }
+    if (ce.estado === 'REVISAR') motivo('Las cuentas no cuadran: ' + ce.errores.slice(0, 2).join('; ') + '.');
+    if (sinConfirmar[c.id]) motivo('Tiene un pago sin confirmar ($' + numTexto_(sinConfirmar[c.id]) + ').');
+    if (ce.totales.pago_sin_imputar > 0) motivo('Tiene $' + numTexto_(ce.totales.pago_sin_imputar) + ' a favor sin asignar a un cobro.');
+    if (motivos.length) { out.revisar.push(Object.assign(g, { monto: ce.estado === 'INCOMPLETO' ? null : debe, motivos: motivos })); return; }
+    var dias = diasEntre_(desde, hoy), av = c.cobro_avisado_en || '', hace = av ? diasEntre_(av, hoy) : null;
+    var subio = !!av && debe > (Number(c.cobro_avisado_monto) || 0);
+    var pausa = !!av && !subio && hace < SEG_PAUSA_DIAS, pronto = !av && dias !== null && dias < SEG_ESPERA_DIAS;
+    out.cobros.push(Object.assign(g, { monto: debe, luego: luego, desde: desde, dias: dias, mas_iva: masIva, lineas: lineas, avisado_en: av, hace: hace, subio: subio, espera: pausa ? 'escrito' : pronto ? 'pronto' : '' }));
+  });
+}
+function segPresupuestos_(ctx, hoy, out) {
+  var pss = activeRows_(ctx, 'PRESUPUESTOS').filter(function (x) { return x.estado === 'Publicado'; }); if (!pss.length) return;
+  var resps = [];
+  if (ctx.publico) { try { resps = ctx.publico.respuestas(); } catch (e) { out.sin_respuestas = true; } }
+  var iva = ivaPct_(ctx);
+  pss.forEach(function (ps) {
+    var t = getRow_(ctx, 'TRABAJOS', ps.trabajo_id), c = getRow_(ctx, 'CLIENTES', ps.cliente_id), e = getRow_(ctx, 'EQUIPOS', ps.equipo_id) || {};
+    if (!c || c.anulado === true || !t || t.anulado === true || t.estado_comercial === 'Anulado') return;
+    var tot = presupuestoTotales_(presupuestoItems_(ctx, ps), iva), pub = segFecha_(ps.publicado_en);
+    var o = { presupuesto_id: ps.id, codigo: ps.codigo, titulo: sinPatente_(String(ps.titulo || ''), e.patente), cliente_id: c.id, cliente: c.nombre, empresa: c.tipo === 'Empresa', prueba: c.estado === 'Prueba',
+      vehiculo: e.nombre_corto || '', para_mensaje: [e.marca, e.modelo].filter(Boolean).join(' ') || sinPatente_(e.nombre_corto || '', e.patente, true),
+      monto: tot.necesario.total || tot.opcional.total, desde_monto: tot.necesario.desde === true || !tot.necesario.total, publicado: pub, dias: diasEntre_(pub, hoy), vence: ps.vence_en || '', vencido: !isEmpty_(ps.vence_en) && ps.vence_en < hoy };
+    // Solo vale lo que respondió a la versión publicada ahora. Una consulta ya revisada cuenta como contacto, no como respuesta.
+    var r = resps.filter(function (x) { return x.recurso_id === ps.id && Number(x.revision) === Number(ps.revision); }).sort(function (a, b) { return a.recibido_en < b.recibido_en ? 1 : -1; })[0], consulta = '';
+    if (r && r.respuesta === 'Consulta' && r.estado !== 'Nueva') consulta = segFecha_(r.estado_en || r.recibido_en);
+    else if (r) { out.respondidos.push(Object.assign(o, { respuesta_id: r.id, respuesta: r.respuesta, respondio: segFecha_(r.recibido_en) })); return; }
+    if (t.estado_ejecucion === 'Ejecutado' || t.estado_comercial === 'Autorizado') o.ojo = 'El ' + t.codigo + ' ya está ' + (t.estado_ejecucion === 'Ejecutado' ? 'ejecutado' : 'autorizado') + ': si lo aceptó por otro medio, confírmalo en el presupuesto.';
+    var av = !isEmpty_(ps.avisado_en) && ps.avisado_en >= pub ? ps.avisado_en : '', ult = consulta > pub ? consulta : pub;
+    o.avisado_en = av; o.hace = av ? diasEntre_(av, hoy) : null;
+    var esc = !!av && av >= ult && o.hace < SEG_PAUSA_DIAS, u = diasEntre_(ult, hoy);
+    o.espera = esc ? 'escrito' : u !== null && u < SEG_ESPERA_DIAS ? 'pronto' : '';
+    out.presupuestos.push(o);
+  });
+}
+/** Terminados sin ningún cobro confirmado: no son deuda todavía, pero hay que decirlo para que la lista no parezca completa. */
+function segSinCobro_(ctx, hoy) {
+  var con = {}, l = [];
+  activeRows_(ctx, 'CONCEPTOS').forEach(function (c) { if (c.aportante === 'Taller' && c.etapa === 'Confirmado') con[c.trabajo_id] = true; });
+  activeRows_(ctx, 'TRABAJOS').forEach(function (t) {
+    if (con[t.id] || t.estado_ejecucion !== 'Ejecutado' || t.estado_comercial === 'Anulado' || ['Por confirmar', 'Pendiente', 'Parcial'].indexOf(t.estado_pago) < 0) return;
+    var c = getRow_(ctx, 'CLIENTES', t.cliente_id), f = segFecha_(t.fecha_fin || t.fecha_inicio); if (!c || c.estado === 'Prueba') return;
+    l.push({ codigo: t.codigo, cliente: c.nombre, descripcion: String(t.descripcion || '').slice(0, 90), fecha: f, dias: diasEntre_(f, hoy) });
+  });
+  l.sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0; });
+  return { total: l.length, ultimos: l.slice(0, 5) };
+}
+function seguimiento_(ctx) {
+  var hoy = today_(ctx), out = { hoy: hoy, espera_dias: SEG_ESPERA_DIAS, pausa_dias: SEG_PAUSA_DIAS, por_escribir: 0, cobros: [], presupuestos: [], respondidos: [], revisar: [], en_curso: [] };
+  segCobros_(ctx, hoy, out); segPresupuestos_(ctx, hoy, out);
+  var orden = function (a, b) { return (b.dias || 0) - (a.dias || 0) || String(a.cliente).localeCompare(String(b.cliente)); };
+  out.cobros.sort(orden); out.presupuestos.sort(orden);
+  out.total = sumBy_(out.cobros.filter(function (x) { return !x.prueba; }), 'monto');
+  out.por_escribir = out.cobros.concat(out.presupuestos).filter(function (x) { return !x.espera && !x.prueba; }).length;
+  return out;
+}
+function vistaSeguimiento_(ctx) { requireAdmin_(ctx); var d = seguimiento_(ctx); d.sin_cobro = segSinCobro_(ctx, d.hoy); return { data: d, warnings: [] }; }
+/** Anota (o quita, escrito: false) que hoy se le escribió. En cobros guarda el monto que se veía: si la deuda sube, vuelve a la lista. */
+function seguimientoMarcar_(ctx, p) {
+  requireAdmin_(ctx);
+  var quitar = p.escrito === false, meta = { opId: p.op_id, allowCalc: true, skipVersion: true, noRect: true, motivo: quitar ? 'Se quitó la marca de seguimiento' : 'Se le escribió al cliente', fuente: 'App · Seguimiento' };
+  if (p.tipo === 'cobro') {
+    var c = mustGet_(ctx, 'CLIENTES', p.id, 'Cliente'), m = Number(p.monto);
+    if (!quitar && !(m > 0 && Math.floor(m) === m)) fail_('VALOR_INVALIDO', 'Falta el monto que se le cobró.');
+    return { data: { codigo: updateRow_(ctx, 'CLIENTES', c.id, null, quitar ? { cobro_avisado_en: '', cobro_avisado_monto: '' } : { cobro_avisado_en: today_(ctx), cobro_avisado_monto: m }, meta).row.codigo }, warnings: [] };
+  }
+  if (p.tipo !== 'presupuesto') fail_('VALOR_INVALIDO', 'Tipo de seguimiento: cobro o presupuesto.');
+  var ps = mustGet_(ctx, 'PRESUPUESTOS', p.id, 'Presupuesto');
+  if (ps.estado !== 'Publicado') fail_('PRESUPUESTO_CERRADO', 'El presupuesto ' + ps.codigo + ' ya está ' + ps.estado + '.');
+  ctx._presupuestoAccion = true;
+  try { return { data: { codigo: updateRow_(ctx, 'PRESUPUESTOS', ps.id, null, { avisado_en: quitar ? '' : today_(ctx) }, meta).row.codigo }, warnings: [] }; } finally { ctx._presupuestoAccion = false; }
 }
 
 function mantencionVistaPrevia_(ctx, p) {
@@ -6974,7 +7085,7 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -7343,6 +7454,8 @@ function handleInner_(ctx, action, p) {
     case 'por_hacer': return vistaPorHacer_(ctx, p);
     case 'mantenciones_avisar': return vistaMantencionesAvisar_(ctx); // 1.50
     case 'mantencion_avisada': return mantencionAvisada_(ctx, p); // 1.50
+    case 'seguimiento': return vistaSeguimiento_(ctx); // 1.52
+    case 'seguimiento_marcar': return seguimientoMarcar_(ctx, p); // 1.52
     case 'limpieza': return vistaLimpieza_(ctx, p);
     case 'limpieza_lote': return limpiezaLote_(ctx, p);
     case 'presupuestos': return vistaPresupuestos_(ctx, p);
@@ -7973,7 +8086,8 @@ function porHacerHtml(){
   var lz = '<button type="button" class="btn ghost" data-act="lz-abrir" style="margin-top:8px">🧹 Limpieza rápida</button>';
   var po = (d.portales_por_revisar || []).map(function(x){ return '<button type="button" class="chip warn" data-act="po-abrir" data-id="' + esc(x.cliente_id) + '" style="cursor:pointer">Portal de ' + esc(x.cliente) + ': cambios por revisar</button>'; }).join(''); // 1.48
   if (d.mantenciones_avisar) po += '<button type="button" class="chip warn" data-act="ma-abrir" style="cursor:pointer">' + d.mantenciones_avisar + ' vehículo' + (d.mantenciones_avisar > 1 ? 's' : '') + ' con mantención por avisar</button>'; // 1.50
-  lz += ' <button type="button" class="btn ghost" data-act="ma-abrir" style="margin-top:8px">🔧 Mantenciones</button>';
+  if (d.seguimiento) po += '<button type="button" class="chip warn" data-act="sg-abrir" style="cursor:pointer">' + d.seguimiento + ' mensaje' + (d.seguimiento > 1 ? 's' : '') + ' por mandar (cobros y presupuestos)</button>'; // 1.52
+  lz += ' <button type="button" class="btn ghost" data-act="ma-abrir" style="margin-top:8px">🔧 Mantenciones</button> <button type="button" class="btn ghost" data-act="sg-abrir" style="margin-top:8px">💬 Seguimiento</button>';
   if (!it.length && !po) return '<div class="block" style="margin-bottom:12px;color:var(--acero)">✅ Por hacer: nada pendiente.<br>' + lz + '</div>';
   return '<div class="block" style="margin-bottom:12px"><div class="t" style="font-weight:700;margin-bottom:6px">📋 Por hacer' + (d.total_por_cobrar ? ' · por cobrar ' + pesos(d.total_por_cobrar) : '') + '</div><div class="chips" style="display:flex;flex-wrap:wrap;gap:6px">' +
     it.map(function(x){ return '<button type="button" class="chip warn" data-act="tab" data-tab="' + x[2] + '" style="cursor:pointer">' + x[0] + ' ' + esc(x[1]) + '</button>'; }).join('') + po + '</div>' + lz + '</div>';
@@ -8367,6 +8481,63 @@ function marcarMantAvisado(btn, items, avisado){
     if (r.data.hechos.length) toast(avisado ? 'Anotado: ya le avisaste.' : 'Marca quitada: vuelve a la lista.');
     porHacer(true); return abrirMantAvisar();
   }).catch(function(){ btn.disabled = false; });
+}
+
+/* ───── 1.52: seguimiento de plata: quién debe, qué presupuestos siguen sin respuesta y el mensaje listo. No envía nada solo. ───── */
+var SG = { d: null };
+function abrirSeguimiento(){
+  return Promise.all([call('seguimiento', {}), asegurarClientes().catch(function(){})]).then(function(r){ SG.d = r[0].data; pintarSeguimiento(); }).catch(function(){});
+}
+function sgHace(n){ return n === null || n === undefined ? '' : n <= 0 ? 'hoy' : n === 1 ? 'ayer' : 'hace ' + n + ' días'; }
+function sgPrueba(x){ return x.prueba ? ' <span class="chip">Prueba</span>' : ''; }
+function sgBoton(act, tipo, id, txt, clase){ return '<button class="btn ' + clase + '" type="button" data-act="' + act + '"' + (tipo ? ' data-tipo="' + tipo + '"' : '') + ' data-id="' + esc(id) + '"' + (clase === 'ghost' ? ' style="padding:4px 10px;min-height:0"' : '') + '>' + txt + '</button>'; }
+function sgCobroHtml(x){
+  return '<div class="block"><h3>' + esc(x.cliente) + ' · ' + pesos(x.monto) + sgPrueba(x) + '</h3><div class="s"><span class="chip ' + (x.dias > 30 ? 'bad' : 'warn') + '">Desde ' + esc(sgHace(x.dias)) + '</span>' + (x.avisado_en ? ' Le escribiste ' + esc(sgHace(x.hace)) + (x.subio ? '; después la deuda subió' : '') + '.' : '') + '</div>' +
+    x.lineas.map(function(l){ return '<div class="s" style="margin-top:4px">' + esc(l.texto) + ' · ' + pesos(l.monto) + '</div>'; }).join('') +
+    (x.mas_iva ? '<div class="s" style="margin-top:4px">Ojo: hay cobros anotados como "Más IVA". Revisa el total antes de escribir.</div>' : '') + (x.luego ? '<div class="s" style="margin-top:4px">Aparte, ' + pesos(x.luego) + ' de trabajos sin terminar.</div>' : '') +
+    '<div class="inline" style="flex-wrap:wrap;gap:8px;margin-top:12px">' + sgBoton('sg-mensaje', 'cobro', x.cliente_id, 'Preparar mensaje', 'go') + sgBoton('cli-control', '', x.cliente_id, 'Ver cuentas', 'ghost') + '</div></div>';
+}
+function sgPsHtml(x){
+  return '<div class="block"><h3>' + esc(x.cliente) + sgPrueba(x) + '</h3><div class="s"><b>' + esc(x.codigo) + '</b> · ' + esc(x.titulo) + (x.vehiculo ? ' · ' + esc(x.vehiculo) : '') + ' · ' + (x.desde_monto ? 'desde ' : '') + pesos(x.monto) + '</div>' +
+    '<div class="s" style="margin-top:4px"><span class="chip ' + (x.vencido ? 'bad' : 'warn') + '">' + (x.vencido ? 'Venció el ' + esc(maFecha(x.vence)) : 'Publicado ' + esc(sgHace(x.dias))) + '</span>' + (x.avisado_en ? ' Le escribiste ' + esc(sgHace(x.hace)) + '.' : '') + '</div>' + (x.ojo ? '<div class="s" style="margin-top:4px">Ojo: ' + esc(x.ojo) + '</div>' : '') +
+    '<div class="inline" style="flex-wrap:wrap;gap:8px;margin-top:12px">' + sgBoton('sg-mensaje', 'presupuesto', x.presupuesto_id, 'Preparar mensaje', 'go') + sgBoton('ps-abrir', '', x.presupuesto_id, 'Abrir presupuesto', 'ghost') + '</div></div>';
+}
+function pintarSeguimiento(){
+  var d = SG.d, libre = function(x){ return !x.espera; }, cob = d.cobros.filter(libre), pss = d.presupuestos.filter(libre), h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">A quién escribirle por plata pendiente. Nada se envía solo.</p>';
+  if (d.sin_respuestas) h += '<div class="block" style="border-left:5px solid var(--ambar,#e8a317)">No se pudo revisar si alguien respondió por la web. Mira la pestaña Web antes de escribir por un presupuesto.</div>';
+  if (!cob.length && !pss.length) h += '<div class="empty">✅ Nadie a quien escribirle hoy.</div>';
+  if (cob.length) h += '<h3 style="margin:14px 0 8px">Te deben</h3>' + cob.map(sgCobroHtml).join('');
+  if (pss.length) h += '<h3 style="margin:14px 0 8px">Presupuestos sin respuesta</h3>' + pss.map(sgPsHtml).join('');
+  if (d.respondidos.length) h += '<div class="block"><h3>Ya respondieron: falta confirmar</h3>' + d.respondidos.map(function(x){ return '<div style="margin-bottom:10px"><b>' + esc(x.cliente) + '</b> · ' + esc(x.codigo) + sgPrueba(x) + '<div class="s">' + (x.respuesta === 'Autorizo' ? 'Autorizó' : x.respuesta === 'No autorizo' ? 'No autorizó' : 'Hizo una consulta') + ' el ' + esc(maFecha(x.respondio)) + '</div>' + '<button class="btn ghost" type="button" data-act="nov-ps" data-id="' + esc(x.presupuesto_id) + '" data-r="' + esc(x.respuesta_id) + '" style="padding:4px 10px;min-height:0">Revisar</button></div>'; }).join('') + '</div>';
+  if (d.sin_cobro && d.sin_cobro.total) h += '<div class="block"><h3>Terminados sin cobro anotado: ' + d.sin_cobro.total + '</h3><p class="s" style="margin:0 0 6px">No salen como deuda hasta que anotes cuánto se cobra.' + (d.sin_cobro.total > d.sin_cobro.ultimos.length ? ' Los más recientes:' : '') + '</p>' + d.sin_cobro.ultimos.map(function(x){ return '<div class="s" style="margin-top:4px"><b>' + esc(x.cliente) + '</b> · ' + esc(x.codigo) + ' · ' + esc(x.descripcion) + (x.dias === null ? '' : ' · ' + esc(sgHace(x.dias))) + '</div>'; }).join('') + '<div style="margin-top:10px">' + sgBoton('sg-cierre', '', '', 'Verlos en Cierre', 'ghost') + '</div></div>';
+  if (d.revisar.length) h += '<div class="block"><h3>Revisar antes de cobrar</h3><p class="s" style="margin:0 0 6px">Hay algo que aclarar primero, para no cobrar de más.</p>' + d.revisar.map(function(x){ return '<div style="margin-bottom:10px"><b>' + esc(x.cliente) + '</b>' + (x.monto ? ' · ' + pesos(x.monto) : '') + sgPrueba(x) + x.motivos.map(function(m){ return '<div class="s">' + esc(m) + '</div>'; }).join('') + sgBoton('cli-control', '', x.cliente_id, 'Ver cuentas', 'ghost') + '</div>'; }).join('') + '</div>';
+  var esp = d.cobros.map(function(x){ return { t: 'cobro', id: x.cliente_id, x: x, que: pesos(x.monto) }; }).concat(d.presupuestos.map(function(x){ return { t: 'presupuesto', id: x.presupuesto_id, x: x, que: x.codigo + ' · ' + x.titulo }; })).filter(function(y){ return y.x.espera; });
+  if (esp.length) h += '<div class="block"><h3>En espera</h3>' + esp.map(function(y){ var x = y.x; return '<div style="margin-bottom:10px"><b>' + esc(x.cliente) + '</b> · ' + esc(y.que) + sgPrueba(x) + (x.espera === 'escrito' ? '<div class="inline" style="flex-wrap:wrap;gap:8px"><span class="chip ok">Le escribiste ' + esc(sgHace(x.hace)) + '</span>' + sgBoton('sg-quitar', y.t, y.id, 'Quitar marca', 'ghost') + '</div>' : '<div class="s">' + (y.t === 'cobro' ? 'Terminado ' : 'Publicado ') + esc(sgHace(x.dias)) + ': todavía es pronto.</div>') + '</div>'; }).join('') + '<p class="s" style="margin:0;color:var(--acero)">Vuelven solos a la lista ' + d.pausa_dias + ' días después de escribirles, o antes si la deuda sube.</p></div>';
+  if (d.en_curso.length) h += '<div class="block"><h3>Todavía no toca cobrar</h3><p class="s" style="margin:0 0 6px">Cobros de trabajos sin terminar.</p>' + d.en_curso.map(function(x){ return '<div class="s" style="margin-top:4px">' + esc(x.cliente) + ' · ' + pesos(x.monto) + sgPrueba(x) + '</div>'; }).join('') + '</div>';
+  abrirHoja('Seguimiento', h, null, true);
+}
+function mensajeCobro(x, nombre){
+  return 'Hola' + (nombre ? ' ' + nombre : '') + ', le escribimos de Eisen Garage. Según nuestro registro queda un saldo pendiente de ' + pesos(x.monto) + ':\n\n' + x.lineas.map(function(l){ return '• ' + l.texto + (x.lineas.length > 1 ? ': ' + pesos(l.monto) : ''); }).join('\n') +
+    '\n\nSi ya lo pagó, envíenos el comprobante y lo dejamos al día. Si necesita los datos para transferir, se los mandamos.\n\n' + FIRMA_EG;
+}
+function mensajePs(x, nombre){
+  return 'Hola' + (nombre ? ' ' + nombre : '') + ', le escribimos de Eisen Garage. ¿Pudo revisar el presupuesto "' + x.titulo + '"' + (x.para_mensaje ? ' de su ' + x.para_mensaje : '') + ', del ' + maFecha(x.publicado) + '?\n\n' +
+    (x.vencido ? 'Venció el ' + maFecha(x.vence) + '. Si todavía le interesa, revisamos los valores y se lo actualizamos.' : (x.vence ? 'Está vigente hasta el ' + maFecha(x.vence) + '. ' : '') + 'Si tiene alguna duda, con gusto la vemos.') + '\n\n' + FIRMA_EG;
+}
+function sgBuscar(tipo, id){ var d = SG.d; return d && (tipo === 'cobro' ? d.cobros.filter(function(x){ return x.cliente_id === id; }) : d.presupuestos.filter(function(x){ return x.presupuesto_id === id; }))[0]; }
+function abrirSegMensaje(tipo, id){
+  var x = sgBuscar(tipo, id); if (!x) return;
+  var c = contactoCliente(x.cliente_id), num = waNumero(c && c.telefono), nom = c ? (c.tipo === 'Empresa' ? '' : primerNombre(c.nombre)) : x.empresa ? '' : primerNombre(x.cliente), t = tipo === 'cobro' ? mensajeCobro(x, nom) : mensajePs(x, nom), wa = function(y){ return 'https://wa.me/' + num + '?text=' + encodeURIComponent(y); };
+  abrirHoja('Escribir a ' + x.cliente, sgBoton('sg-abrir', '', '', '← Volver a la lista', 'ghost') + '<label class="f" style="margin-top:12px"><span>Mensaje (puedes corregirlo)</span><textarea class="i" id="sgTexto" rows="12">' + esc(t) + '</textarea></label>' +
+    '<div style="display:grid;gap:8px"><button class="btn big go" type="button" data-act="sg-copiar">Copiar mensaje</button><a class="btn big ghost" id="sgWa" target="_blank" rel="noopener" style="text-align:center;text-decoration:none" href="' + esc(wa(t)) + '">Abrir WhatsApp con el mensaje</a>' +
+    '<button class="btn big" type="button" data-act="sg-escrito" data-tipo="' + tipo + '" data-id="' + esc(id) + '">Ya le escribí</button></div><p class="s" style="color:var(--acero);margin-top:10px">Cuando lo hayas enviado, toca "Ya le escribí": sale de la lista por ' + SG.d.pausa_dias + ' días.' + (tipo === 'cobro' ? ' No marca nada como pagado.' : '') + '</p>', null, true);
+  $('sgTexto').addEventListener('input', function(){ $('sgWa').href = wa(this.value); });
+}
+function marcarSeg(btn, tipo, id, escrito){
+  var x = sgBuscar(tipo, id); if (!x) return;
+  btn.disabled = true;
+  var p = { tipo: tipo, id: id, escrito: escrito, op_id: opId() }; if (tipo === 'cobro' && escrito) p.monto = x.monto;
+  call('seguimiento_marcar', p).then(function(){ toast(escrito ? 'Anotado: ya le escribiste.' : 'Marca quitada: vuelve a la lista.'); porHacer(true); return abrirSeguimiento(); }).catch(function(){ btn.disabled = false; });
 }
 
 /* ───── 1.38: Limpieza rápida: todo lo atrasado en una lista, con casillas y acciones en lote ───── */
@@ -10740,6 +10911,12 @@ document.addEventListener('click', function(ev){
   else if (a === 'sol-vehiculo-ok') crearSolVehiculo(id, el);
   else if (a === 'sol-hecho') abrirSolHecho(id);
   else if (a === 'ma-abrir') abrirMantAvisar();
+  else if (a === 'sg-abrir') abrirSeguimiento();
+  else if (a === 'sg-cierre') { cerrarHoja(); document.querySelector('#tabsIn [data-tab="cierre"]').click(); }
+  else if (a === 'sg-mensaje') abrirSegMensaje(el.getAttribute('data-tipo'), id);
+  else if (a === 'sg-copiar') copiarTexto($('sgTexto').value, 'Mensaje copiado.');
+  else if (a === 'sg-escrito') marcarSeg(el, el.getAttribute('data-tipo'), id, true);
+  else if (a === 'sg-quitar') marcarSeg(el, el.getAttribute('data-tipo'), id, false);
   else if (a === 'ma-mensaje') abrirMantMensaje(id);
   else if (a === 'ma-cuando') abrirMantCuando(id);
   else if (a === 'ma-cuando-ok') guardarMantCuando(id, el);
