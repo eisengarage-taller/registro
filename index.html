@@ -3860,6 +3860,12 @@ function mantencionAvisada_(ctx, p) {
  * Espera 3 días antes de la primera vez y 7 después de cada mensaje. Ante la duda no propone cobrar: va a "revisar".
  */
 var SEG_ESPERA_DIAS = 3, SEG_PAUSA_DIAS = 7;
+/** 1.52.1: acorta sin partir una palabra (lo lee el cliente en el mensaje). */
+function segCorto_(txt, max) {
+  var s = String(txt || '').replace(/\s+/g, ' ').trim(); if (s.length <= max) return s;
+  var c = s.slice(0, max), e = s.charAt(max) === ' ' ? max : c.lastIndexOf(' ');
+  return (e > max / 2 ? c.slice(0, e) : c).replace(/[\s,;:.·(\-]+$/, '') + '…';
+}
 function segFecha_(v) { return localDate_(v || '') || ''; }
 function segCobros_(ctx, hoy, out) {
   var porCli = {}, sinConfirmar = {};
@@ -3883,8 +3889,8 @@ function segCobros_(ctx, hoy, out) {
       var dia = segFecha_(t ? t.fecha_fin || t.fecha_inicio || x.creado_en : x.creado_en); if (dia && (!desde || dia < desde)) desde = dia;
       var e = t ? getRow_(ctx, 'EQUIPOS', t.equipo_id) : null;
       var txt = String(x.grupo_cliente || '').trim() || sinPatente_(String((t ? t.descripcion : x.descripcion) || ''), e && e.patente);
-      txt = txt.replace(/\s+/g, ' ').slice(0, 90);
-      if (!porTexto['=' + txt]) { porTexto['=' + txt] = { texto: txt, monto: 0 }; lineas.push(porTexto['=' + txt]); }
+      txt = txt.replace(/\s+/g, ' ').trim();
+      if (!porTexto['=' + txt]) { porTexto['=' + txt] = { texto: segCorto_(txt, 140), monto: 0 }; lineas.push(porTexto['=' + txt]); }
       porTexto['=' + txt].monto += f;
     });
     if (ce.estado === 'INCOMPLETO') motivo('Hay cobros confirmados sin monto (' + ce.totales.montos_desconocidos.join(', ') + ').');
@@ -3896,7 +3902,7 @@ function segCobros_(ctx, hoy, out) {
     var dias = diasEntre_(desde, hoy), av = c.cobro_avisado_en || '', hace = av ? diasEntre_(av, hoy) : null;
     var subio = !!av && debe > (Number(c.cobro_avisado_monto) || 0);
     var pausa = !!av && !subio && hace < SEG_PAUSA_DIAS, pronto = !av && dias !== null && dias < SEG_ESPERA_DIAS;
-    out.cobros.push(Object.assign(g, { monto: debe, luego: luego, desde: desde, dias: dias, mas_iva: masIva, lineas: lineas, avisado_en: av, hace: hace, subio: subio, espera: pausa ? 'escrito' : pronto ? 'pronto' : '' }));
+    out.cobros.push(Object.assign(g, { monto: debe, luego: luego, desde: desde, dias: dias, mas_iva: masIva, lineas: lineas, avisado_en: av, hace: hace, subio: subio, sin_marca: dias !== null && dias < SEG_ESPERA_DIAS ? 'pronto' : '', espera: pausa ? 'escrito' : pronto ? 'pronto' : '' }));
   });
 }
 function segPresupuestos_(ctx, hoy, out) {
@@ -3919,7 +3925,8 @@ function segPresupuestos_(ctx, hoy, out) {
     var av = !isEmpty_(ps.avisado_en) && ps.avisado_en >= pub ? ps.avisado_en : '', ult = consulta > pub ? consulta : pub;
     o.avisado_en = av; o.hace = av ? diasEntre_(av, hoy) : null;
     var esc = !!av && av >= ult && o.hace < SEG_PAUSA_DIAS, u = diasEntre_(ult, hoy);
-    o.espera = esc ? 'escrito' : u !== null && u < SEG_ESPERA_DIAS ? 'pronto' : '';
+    o.sin_marca = u !== null && u < SEG_ESPERA_DIAS ? 'pronto' : ''; // 1.52.1: cómo queda si se quita la marca
+    o.espera = esc ? 'escrito' : o.sin_marca;
     out.presupuestos.push(o);
   });
 }
@@ -3930,7 +3937,7 @@ function segSinCobro_(ctx, hoy) {
   activeRows_(ctx, 'TRABAJOS').forEach(function (t) {
     if (con[t.id] || t.estado_ejecucion !== 'Ejecutado' || t.estado_comercial === 'Anulado' || ['Por confirmar', 'Pendiente', 'Parcial'].indexOf(t.estado_pago) < 0) return;
     var c = getRow_(ctx, 'CLIENTES', t.cliente_id), f = segFecha_(t.fecha_fin || t.fecha_inicio); if (!c || c.estado === 'Prueba') return;
-    l.push({ codigo: t.codigo, cliente: c.nombre, descripcion: String(t.descripcion || '').slice(0, 90), fecha: f, dias: diasEntre_(f, hoy) });
+    l.push({ codigo: t.codigo, cliente: c.nombre, descripcion: segCorto_(t.descripcion, 90), fecha: f, dias: diasEntre_(f, hoy) });
   });
   l.sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0; });
   return { total: l.length, ultimos: l.slice(0, 5) };
@@ -8486,7 +8493,12 @@ function marcarMantAvisado(btn, items, avisado){
 /* ───── 1.52: seguimiento de plata: quién debe, qué presupuestos siguen sin respuesta y el mensaje listo. No envía nada solo. ───── */
 var SG = { d: null };
 function abrirSeguimiento(){
-  return Promise.all([call('seguimiento', {}), asegurarClientes().catch(function(){})]).then(function(r){ SG.d = r[0].data; pintarSeguimiento(); }).catch(function(){});
+  return Promise.all([call('seguimiento', {}), asegurarClientes().catch(function(){})]).then(function(r){ SG.d = r[0].data; sgContar(); pintarSeguimiento(); }).catch(function(){});
+}
+/** 1.52.1: el aviso de Por hacer sigue a la lista, sin otra consulta. */
+function sgContar(){
+  var d = SG.d; d.por_escribir = d.cobros.concat(d.presupuestos).filter(function(x){ return !x.espera && !x.prueba; }).length;
+  if (PORHACER.d) { PORHACER.d.seguimiento = d.por_escribir; var el = $('porHacer'); if (el) el.innerHTML = porHacerHtml(); }
 }
 function sgHace(n){ return n === null || n === undefined ? '' : n <= 0 ? 'hoy' : n === 1 ? 'ayer' : 'hace ' + n + ' días'; }
 function sgPrueba(x){ return x.prueba ? ' <span class="chip">Prueba</span>' : ''; }
@@ -8535,9 +8547,14 @@ function abrirSegMensaje(tipo, id){
 }
 function marcarSeg(btn, tipo, id, escrito){
   var x = sgBuscar(tipo, id); if (!x) return;
-  btn.disabled = true;
+  btn.disabled = true; var hojaN = HOJA_N;
   var p = { tipo: tipo, id: id, escrito: escrito, op_id: opId() }; if (tipo === 'cobro' && escrito) p.monto = x.monto;
-  call('seguimiento_marcar', p).then(function(){ toast(escrito ? 'Anotado: ya le escribiste.' : 'Marca quitada: vuelve a la lista.'); porHacer(true); return abrirSeguimiento(); }).catch(function(){ btn.disabled = false; });
+  call('seguimiento_marcar', p).then(function(){ toast(escrito ? 'Anotado: ya le escribiste.' : 'Marca quitada: vuelve a la lista.'); 
+    // 1.52.1: ya guardado, se actualiza la fila en pantalla en vez de pedir todo de nuevo. Si la persona cerró o abrió otra hoja, no se la cambia.
+    x = sgBuscar(tipo, id);
+    if (x) { x.avisado_en = escrito ? SG.d.hoy : ''; x.hace = escrito ? 0 : null; x.espera = escrito ? 'escrito' : x.sin_marca || ''; if (tipo === 'cobro') x.subio = false; sgContar(); }
+    if (HOJA_N === hojaN) pintarSeguimiento();
+  }).catch(function(){ btn.disabled = false; });
 }
 
 /* ───── 1.38: Limpieza rápida: todo lo atrasado en una lista, con casillas y acciones en lote ───── */
