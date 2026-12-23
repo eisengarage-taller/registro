@@ -286,7 +286,11 @@ var CONTRACT = {
         { k: 'portal_codigo', t: 'text', calc: true, d: 'Código del enlace del portal. Lo genera el sistema; se borra al revocar. No compartir fuera del enlace.' },
         { k: 'portal_publicado_en', t: 'datetime', calc: true, d: 'Última publicación del portal.' },
         { k: 'historial_autoriza', t: 'text', d: '1.44: autorización general del historial (todos sus vehículos y equipos, también los que se agreguen). Quién y cómo (ej. "Claudio Núñez · portal con Google · términos TH-2026-12-v1"). La llena la app al aprobar lo que el titular aceptó en el portal; se borra si la retira.' },
-        { k: 'historial_autoriza_fecha', t: 'date', d: '1.44: fecha de la autorización general del historial.' }
+        { k: 'historial_autoriza_fecha', t: 'date', d: '1.44: fecha de la autorización general del historial.' },
+        { k: 'portal_compras', t: 'bool', d: '1.48: portal: Sí = muestra sus compras y repuestos (estado y fecha esperada; nunca costo ni proveedor).' },
+        { k: 'portal_preparacion_en', t: 'datetime', calc: true, d: '1.48: desde cuándo el portal está en preparación (solo lo ve administración). Vacío = no está en preparación.' },
+        { k: 'portal_cambios_en', t: 'datetime', calc: true, d: '1.48: desde cuándo hay cambios que el cliente aún no ve porque nadie los publicó. Vacío = el portal está al día.' },
+        { k: 'portal_revision', t: 'num', calc: true, d: '1.48: última versión del portal publicada a mano (base para armar el mensaje de novedades).' }
       ]
     },
     CONTACTOS: {
@@ -2686,6 +2690,8 @@ function vistaPorHacer_(ctx, p) {
     pedidos_atrasados: c.pedidos_atrasados.length, repuestos_por_devolver: c.repuestos_por_devolver.length, repuestos_sin_confirmar: c.repuestos_sin_confirmar.length,
     por_facturar: c.por_facturar.length, total_por_facturar: c.total_por_facturar, total_por_cobrar: c.total_por_cobrar,
     aportes: aportes, recordatorios_hoy: recordatorios, presupuestos_publicados: publicados, capturas_nuevas: capturas,
+    // 1.48: portales con cambios que el cliente todavía no ve.
+    portales_por_revisar: activeRows_(ctx, 'CLIENTES').filter(function (x) { return !isEmpty_(x.portal_codigo) && !isEmpty_(x.portal_cambios_en); }).map(function (x) { return { cliente_id: x.id, cliente: x.nombre, desde: x.portal_cambios_en }; }),
     web: (function () { try { return webNovedades_(ctx); } catch (e) { return { respuestas: [], solicitudes: [], accesos: [], error: true }; } })()
   }, warnings: [] };
 }
@@ -2995,6 +3001,7 @@ function vistaClientes_(ctx, p) {
       cliente_id: c.id, codigo: c.codigo, nombre: c.nombre, tipo: c.tipo, estado: c.estado,
       historial_autoriza: c.historial_autoriza || '', historial_autoriza_fecha: c.historial_autoriza_fecha || '', // 1.44
       portal_url: isEmpty_(c.portal_codigo) || isEmpty_(ctx.config && ctx.config.publico_url_base) ? '' : enlaceUrl_(ctx, 'portal', c.portal_codigo), // 1.36.5
+      portal_estado: portalEstado_(c), portal_cambios_en: c.portal_cambios_en || '', // 1.48
       ultima_fecha: top ? top.ultima_fecha : '', en_curso: vs.reduce(function (s, v) { return s + v.en_curso; }, 0),
       pendientes_vigentes: vs.reduce(function (s, v) { return s + v.pendientes_vigentes; }, 0),
       contactos: contactos.filter(function (k) { return k.cliente_id === c.id; }).map(function (k) { return { nombre: k.nombre, tipo: k.tipo, telefono: k.telefono, correo: k.correo }; }),
@@ -4358,7 +4365,7 @@ function portalContenido_(ctx, c) {
     return x.cliente_id === c.id && !isEmpty_(x.enlace_codigo) && (x.estado === 'Publicado' || (PRESUPUESTO_CERRADOS.indexOf(x.estado) >= 0 && localDate_(x.cerrado_en) >= hace30));
   });
   var cuentaOk = c.portal_cuenta === true && !isEmpty_(c.portal_cuenta_vence) && c.portal_cuenta_vence >= hoy && !cuentaProblema_(ctx, c);
-  return {
+  var cont = {
     formato: PORTAL_FORMATO, cliente: { nombre: String(c.nombre_publico || '').trim() },
     equipos: eqs.map(function (e) { return { id: e.id, nombre: sinPatente_(e.nombre_corto || '', e.patente, true), patente: patenteMascara_(e.patente), tipo: e.tipo_vehiculo || '', marca: e.marca || '', modelo: e.modelo || '', anio: isEmpty_(e.anio) ? null : Number(e.anio) }; }),
     historial_ids: eqs.filter(function (e) { return historialAutorizado_(ctx, e).ok && !isEmpty_(e.historial_codigo); }).map(function (e) { return e.id; }),
@@ -4370,14 +4377,120 @@ function portalContenido_(ctx, c) {
     cuenta: cuentaOk ? cuentaContenido_(ctx, c, c.portal_cuenta_vence) : null,
     taller: TALLER_PUBLICO
   };
+  if (c.portal_compras === true) cont.compras = portalCompras_(ctx, c); // 1.48
+  return cont;
 }
-function portalCliente_(ctx, p) { requireAdmin_(ctx); return mustGet_(ctx, 'CLIENTES', p.cliente_id, 'Cliente'); }
-/** Publica (o actualiza) el portal con las opciones elegidas y devuelve el enlace. */
-function portalPublicar_(ctx, p) {
-  var c = portalCliente_(ctx, p);
-  if (isEmpty_(ctx.config && ctx.config.publico_url_base)) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
-  var pub = historialPublico_(ctx), ahora = now_(ctx), hoy = today_(ctx);
-  var cambios = { portal_solicitudes: p.solicitudes === true, portal_cuenta: p.cuenta === true };
+
+/* ───────── 1.48: portal en preparación, cambios por revisar y mensaje de novedades ─────────
+ * En preparación: no hay enlace ni publicación P, así que nadie entra ni pide acceso. Administración ve un borrador (PB) con
+ * un pase de 10 minutos (VB).
+ * Publicado: lo que alguien publica a mano (presupuestos, historial, mantención) se ve al tiro, y lo que hay que SACAR también
+ * (vehículo de otro dueño, cuenta que no cuadra, medio de cobro dado de baja). Lo que antes entraba solo (estado de cuenta,
+ * compras y vehículos nuevos) espera a que administración lo revise y publique.
+ */
+var PORTAL_BORRADOR_TIPO = 'PB', VISTA_BORRADOR_TIPO = 'VB', PORTAL_COMPRAS_DIAS = 90;
+function portalEstado_(c) { return !isEmpty_(c.portal_codigo) ? 'Listo' : !isEmpty_(c.portal_preparacion_en) ? 'En preparación' : 'Sin portal'; }
+/** Compras del cliente: lista CERRADA de campos. Nunca costo, precio, proveedor, códigos, enlaces de compra ni notas. */
+function portalCompras_(ctx, c) {
+  var desde = sumarDias_(today_(ctx), -PORTAL_COMPRAS_DIAS), rec = {};
+  activeRows_(ctx, 'RECEPCIONES').forEach(function (r) {
+    if (r.cliente_id !== c.id || r.estado !== 'Confirmada') return;
+    var x = rec[r.pedido_id] || (rec[r.pedido_id] = { n: 0, fecha: '' }), f = localDate_(r.fecha || r.creado_en || '');
+    x.n += Number(r.cantidad) || 0; if (f > x.fecha) x.fecha = f;
+  });
+  return activeRows_(ctx, 'PEDIDOS').filter(function (x) {
+    // Lo cancelado, lo que no calzó y las devoluciones al proveedor son asunto interno.
+    return x.cliente_id === c.id && x.estado !== 'Cancelado' && ['Sobrante', 'No corresponde', 'Defectuoso'].indexOf(x.resultado) < 0 && (isEmpty_(x.devolucion) || x.devolucion === 'No aplica');
+  }).map(function (x) {
+    var r = rec[x.id], eid = pedidoEquipo_(ctx, x), e = eid ? getRow_(ctx, 'EQUIPOS', eid) : null, cant = isEmpty_(x.cantidad) ? null : Number(x.cantidad);
+    if (e && e.cliente_id !== c.id) e = null;
+    var estado = x.resultado === 'Instalado' ? 'Instalado' : r ? (cant !== null && r.n < cant ? 'Llegó una parte' : 'Llegó al taller') : x.estado === 'Pedido' ? 'Comprado' : 'Por comprar';
+    var o = { id: x.id, articulo: e ? sinPatente_(x.articulo, e.patente) : String(x.articulo || ''), cantidad: cant, unidad: x.unidad || '', estado: estado, fecha: localDate_(x.fecha_pedido || x.creado_en || '') };
+    if (e) o.vehiculo = sinPatente_(e.nombre_corto || '', e.patente, true);
+    if (r && r.fecha) o.llegada = r.fecha;
+    else if ((estado === 'Comprado' || estado === 'Por comprar') && !isEmpty_(x.entrega_esperada)) o.esperada = String(x.entrega_esperada).slice(0, 10);
+    return o;
+  }).filter(function (o) { return o.estado === 'Comprado' || o.estado === 'Por comprar' || o.estado === 'Llegó una parte' || (o.llegada || o.fecha) >= desde; })
+    .sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : a.id < b.id ? -1 : 1; });
+}
+/** Contenido de una publicación, o null si se retiró o no se puede leer. */
+function portalLeer_(u) { if (!u || u.retirada === true || !u.contenido) return null; try { return JSON.parse(u.contenido); } catch (e) { return null; } }
+/** Para comparar dos versiones: sin número de versión ni la fecha "al" de la cuenta (cambia todos los días). */
+function portalClave_(cont) { var x = clone_(cont); delete x.revision; if (x.cuenta) delete x.cuenta.al; return stableJson_(x); }
+/** Lo que se puede mostrar sin revisión: lo publicado a mano y lo que hay que sacar. El resto queda como estaba. */
+function portalInmediato_(prev, next) {
+  var o = clone_(next), tenia = {};
+  (prev.equipos || []).forEach(function (e) { tenia[e.id] = true; });
+  (next.historial_ids || []).concat(next.mantencion_ids || []).forEach(function (id) { tenia[id] = true; });
+  o.equipos = o.equipos.filter(function (e) { return tenia[e.id]; });
+  if (next.cuenta) {
+    o.cuenta = prev.cuenta ? clone_(prev.cuenta) : null;
+    if (o.cuenta) { o.cuenta.cobro = clone_(next.cuenta.cobro || []); o.cuenta.vence = next.cuenta.vence; }
+  }
+  if (next.compras) { if (prev.compras) o.compras = clone_(prev.compras); else delete o.compras; }
+  return o;
+}
+/**
+ * Qué cambió entre dos versiones, en palabras para el cliente y sin montos. Con "desde" suma lo publicado a mano después de
+ * esa fecha (presupuestos, historial y mantención). interno = solo para administración (no va en el mensaje).
+ */
+function portalNovedades_(ctx, base, next, desde) {
+  var out = [], add = function (texto, interno) { if (!out.some(function (x) { return x.texto === texto; })) out.push({ texto: texto, interno: interno === true }); };
+  if (!base) return out;
+  var ids = function (l) { var m = {}; (l || []).forEach(function (x) { m[typeof x === 'string' ? x : x.id] = x; }); return m; };
+  var nom = function (e) { return e.nombre || [e.marca, e.modelo].filter(Boolean).join(' ') || 'tu vehículo'; };
+  var bE = ids(base.equipos), nE = ids(next.equipos);
+  next.equipos.forEach(function (e) { if (!bE[e.id]) add('Agregamos ' + nom(e) + ' a tus vehículos.'); });
+  (base.equipos || []).forEach(function (e) { if (!nE[e.id]) add('Ya no se muestra ' + nom(e) + '.', true); });
+  var bP = ids(base.presupuesto_ids);
+  (next.presupuesto_ids || []).forEach(function (id) {
+    var ps = getRow_(ctx, 'PRESUPUESTOS', id); if (!ps) return;
+    var e = ps.equipo_id ? getRow_(ctx, 'EQUIPOS', ps.equipo_id) : null, t = '"' + sinPatente_(ps.titulo || ps.codigo, e && e.patente) + '"';
+    if (ps.estado === 'Autorizado') { if (desde && String(ps.cerrado_en || '') > desde) add('El presupuesto ' + t + ' quedó autorizado.'); }
+    else if (ps.estado === 'Publicado') { if (!bP[id]) add('Nuevo presupuesto: ' + t + '.'); else if (desde && String(ps.publicado_en || '') > desde) add('Actualizamos el presupuesto ' + t + '.'); }
+  });
+  [['historial_ids', 'historial_publicado_en', 'el historial de '], ['mantencion_ids', 'mantencion_publicado_en', 'la mantención de ']].forEach(function (k) {
+    var b = ids(base[k[0]]);
+    (next[k[0]] || []).forEach(function (id) {
+      var e = getRow_(ctx, 'EQUIPOS', id); if (!e || !nE[id]) return;
+      if (!b[id] || (desde && String(e[k[1]] || '') > desde)) add('Actualizamos ' + k[2] + nom(nE[id]) + '.');
+    });
+  });
+  var bC = ids(base.compras), dia = function (f) { return f.slice(8, 10) + '-' + f.slice(5, 7) + '-' + f.slice(0, 4); };
+  (next.compras || []).forEach(function (x) {
+    var y = bC[x.id];
+    if (!y) add((x.estado === 'Por comprar' ? 'Compra pendiente: ' : x.estado === 'Comprado' ? 'Compramos: ' : x.estado + ': ') + x.articulo + (x.esperada ? ' (llega aprox. el ' + dia(x.esperada) + ')' : '') + '.');
+    else if (y.estado !== x.estado) add((x.estado === 'Comprado' ? 'Compramos: ' : x.estado + ': ') + x.articulo + (x.esperada ? ' (llega aprox. el ' + dia(x.esperada) + ')' : '') + '.');
+    else if (x.esperada && x.esperada !== y.esperada) add('Nueva fecha estimada de ' + x.articulo + ': ' + dia(x.esperada) + '.');
+  });
+  if (base.compras && !next.compras) add('Las compras dejan de mostrarse.', true);
+  if (next.cuenta && !base.cuenta) add('Ya puedes ver tu estado de cuenta.');
+  else if (base.cuenta && !next.cuenta) add('El estado de cuenta deja de mostrarse.', true);
+  else if (next.cuenta) {
+    // Cuántos elementos de b no estaban en a (contando repetidos).
+    var nuevos = function (a, b) { var m = {}, n = 0; a.forEach(function (k) { m[k] = (m[k] || 0) + 1; }); b.forEach(function (k) { if (m[k]) m[k]--; else n++; }); return n; };
+    var pag = function (c) { return (c.pagos || []).map(function (x) { return [x.fecha, x.monto, x.medio].join('|'); }); };
+    var cob = function (c) { var l = []; (c.trabajos || []).forEach(function (t) { (t.cobros || []).forEach(function (x) { l.push(x.descripcion + '|' + x.monto); }); }); return l; };
+    var doc = function (c) { return (c.documentos || []).map(function (x) { return x.tipo + '|' + x.folio; }); };
+    var np = nuevos(pag(base.cuenta), pag(next.cuenta)), nc = nuevos(cob(base.cuenta), cob(next.cuenta)), nd = nuevos(doc(base.cuenta), doc(next.cuenta));
+    if (np) add(np === 1 ? 'Registramos tu pago.' : 'Registramos ' + np + ' pagos.');
+    if (nc) add('Actualizamos los trabajos y cobros de tu estado de cuenta.');
+    if (nd) add(nd === 1 ? 'Agregamos una boleta o factura.' : 'Agregamos ' + nd + ' boletas o facturas.');
+    var sin = function (c) { var x = clone_(c); delete x.al; delete x.vence; return stableJson_(x); };
+    if (!np && !nc && !nd && sin(base.cuenta) !== sin(next.cuenta)) add('Actualizamos tu estado de cuenta.');
+  }
+  if (next.solicitar && !base.solicitar) add('Ahora puedes pedirnos trabajos desde tu portal.');
+  return out;
+}
+/** Retira el borrador y sus pases (ya se publicó, se pausó o se revocó). */
+function portalBorradorRetirar_(pub, clienteId, ahora) {
+  pub.enlacesActivos(clienteId, VISTA_BORRADOR_TIPO).forEach(function (x) { pub.enlaceRevocar(x.huella, ahora); });
+  var u = pub.publicacionUltima(clienteId, PORTAL_BORRADOR_TIPO); if (u && u.retirada !== true) pub.publicacionesRetirar(clienteId, PORTAL_BORRADOR_TIPO);
+}
+/** Opciones del portal que eligió administración, validadas (no guarda nada). */
+function portalOpciones_(ctx, c, p) {
+  var hoy = today_(ctx), cambios = { portal_solicitudes: p.solicitudes === true, portal_cuenta: p.cuenta === true };
+  if (p.compras !== undefined) cambios.portal_compras = p.compras === true;
   if (p.nombre_publico !== undefined) cambios.nombre_publico = String(p.nombre_publico || '').trim().slice(0, 60); // 1.19: apodo elegido (vacío = sin nombre)
   if (p.cuenta === true) {
     var dias = isEmpty_(p.cuenta_dias) ? cfgEntero_(ctx, 'cuenta_vence_dias', 30, 1, 365) : Number(p.cuenta_dias);
@@ -4387,22 +4500,70 @@ function portalPublicar_(ctx, p) {
     cambios.portal_cuenta_vence = sumarDias_(hoy, Math.floor(dias));
     cambios.portal_cobro = cobroCodigos_(ctx, p.cobro);
   } else { cambios.portal_cuenta_vence = ''; }
+  return cambios;
+}
+function portalGuardar_(ctx, c, cambios, motivo, opId) {
+  return updateRow_(ctx, 'CLIENTES', c.id, null, cambios, { system: true, allowCalc: true, skipVersion: true, noRect: true, opId: opId, motivo: motivo, fuente: 'App · Portal' }).row;
+}
+/** Guarda las opciones y deja el portal en preparación: solo lo ve administración. */
+function portalPreparar_(ctx, p) {
+  var c = portalCliente_(ctx, p);
+  if (!isEmpty_(c.portal_codigo)) fail_('VALOR_INVALIDO', 'El portal de ' + c.nombre + ' ya está publicado. Para cerrarlo usa "Volver a preparación".');
+  c = portalGuardar_(ctx, c, Object.assign(portalOpciones_(ctx, c, p), { portal_preparacion_en: isEmpty_(c.portal_preparacion_en) ? now_(ctx) : c.portal_preparacion_en, portal_cambios_en: '' }), 'Portal en preparación', p.op_id);
+  return { data: { estado: portalEstado_(c) }, warnings: [] };
+}
+/** Vuelve a preparación: el cliente deja de verlo al tiro. Las personas con acceso y las opciones se conservan. */
+function portalPausar_(ctx, p) {
+  var c = portalCliente_(ctx, p), pub = historialPublico_(ctx), ahora = now_(ctx);
+  if (isEmpty_(c.portal_codigo)) {
+    if (!isEmpty_(c.portal_preparacion_en)) return { data: { estado: portalEstado_(c) }, warnings: [] };
+    fail_('VALOR_INVALIDO', 'El portal de ' + c.nombre + ' no está publicado.');
+  }
+  pub.enlacesActivos(c.id, PORTAL_TIPO).forEach(function (x) { pub.enlaceRevocar(x.huella, ahora); });
+  pub.publicacionesRetirar(c.id, PORTAL_TIPO);
+  portalBorradorRetirar_(pub, c.id, ahora);
+  c = portalGuardar_(ctx, c, { portal_codigo: '', portal_preparacion_en: ahora, portal_cambios_en: '', portal_revision: '' }, 'Portal de vuelta a preparación', p.op_id);
+  return { data: { estado: portalEstado_(c) }, warnings: [] };
+}
+function portalCliente_(ctx, p) { requireAdmin_(ctx); return mustGet_(ctx, 'CLIENTES', p.cliente_id, 'Cliente'); }
+/** Publica (o actualiza) el portal con las opciones elegidas y devuelve el enlace. */
+function portalPublicar_(ctx, p) {
+  var c = portalCliente_(ctx, p);
+  if (isEmpty_(ctx.config && ctx.config.publico_url_base)) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
+  var pub = historialPublico_(ctx), ahora = now_(ctx);
+  var cambios = portalOpciones_(ctx, c, p);
+  // 1.48: base del mensaje = la última versión publicada a mano (en portales anteriores a la 1.48, la vigente).
+  var desde = String(c.portal_publicado_en || ''), ult = pub.publicacionUltima(c.id, PORTAL_TIPO);
+  var base = isEmpty_(c.portal_codigo) ? null : portalLeer_((isEmpty_(c.portal_revision) ? null : pub.publicacionRevision(c.id, PORTAL_TIPO, c.portal_revision)) || ult);
+  cambios.portal_preparacion_en = ''; cambios.portal_cambios_en = '';
   var codigo = isEmpty_(c.portal_codigo) ? historialCodigoNuevo_() : c.portal_codigo;
   cambios.portal_codigo = codigo; cambios.portal_publicado_en = ahora;
   c = updateRow_(ctx, 'CLIENTES', c.id, null, cambios, { system: true, allowCalc: true, skipVersion: true, noRect: true, opId: p.op_id, motivo: 'Portal del cliente publicado' }).row;
   enlaceAsegurar_(pub, c.id, PORTAL_TIPO, codigo, ahora);
-  var r = contenidoPublicar_(ctx, pub, c.id, PORTAL_TIPO, portalContenido_(ctx, c));
-  return { data: { url: enlaceUrl_(ctx, 'portal', codigo), revision: r.revision, nueva: r.nueva, cuenta_vence: c.portal_cuenta_vence || '' }, warnings: [] };
+  var cont = portalContenido_(ctx, c), novedades = portalNovedades_(ctx, base, cont, desde).filter(function (x) { return !x.interno; }).map(function (x) { return x.texto; });
+  var r = contenidoPublicar_(ctx, pub, c.id, PORTAL_TIPO, cont);
+  if (Number(c.portal_revision) !== Number(r.revision)) c = sysUpdate_(ctx, 'CLIENTES', c.id, { portal_revision: r.revision }, 'Versión del portal publicada');
+  portalBorradorRetirar_(pub, c.id, ahora);
+  var personas = 0; try { personas = accesosLista_(ctx, pub, c.id).filter(function (a) { return a.label === 'Activo'; }).length; } catch (e) { personas = 0; }
+  return { data: { url: enlaceUrl_(ctx, 'portal', codigo), revision: r.revision, nueva: r.nueva, cuenta_vence: c.portal_cuenta_vence || '', primera: !base, novedades: novedades, personas: personas }, warnings: [] };
 }
-/** Si el cliente tiene portal activo, lo vuelve a publicar con lo vigente. Nunca hace fallar la acción que lo llama. */
+/**
+ * Si el cliente tiene portal publicado, lo pone al día SOLO en lo que no necesita revisión (ver portalInmediato_) y, si queda
+ * algo que el cliente aún no ve, lo marca "por revisar" (1.48). Nunca hace fallar la acción que lo llama.
+ */
 function portalRefrescar_(ctx, clienteId) {
   var c = getRow_(ctx, 'CLIENTES', clienteId);
   if (!c || isEmpty_(c.portal_codigo) || !ctx.publico) return [];
   try {
-    var cont = portalContenido_(ctx, c);
-    contenidoPublicar_(ctx, ctx.publico, c.id, PORTAL_TIPO, cont);
-    if (c.portal_cuenta === true && !cont.cuenta && c.portal_cuenta_vence >= today_(ctx)) return [{ code: 'CUENTA_OCULTA', message: 'El estado de cuenta de ' + c.nombre + ' se ocultó del portal porque el control económico no cuadra.' }];
-    return [];
+    var cont = portalContenido_(ctx, c), prev = portalLeer_(ctx.publico.publicacionUltima(c.id, PORTAL_TIPO)), w = [];
+    var visible = prev ? portalInmediato_(prev, cont) : cont, falta = portalClave_(visible) !== portalClave_(cont);
+    if (!prev || portalClave_(prev) !== portalClave_(visible)) contenidoPublicar_(ctx, ctx.publico, c.id, PORTAL_TIPO, visible);
+    if (falta !== !isEmpty_(c.portal_cambios_en)) {
+      sysUpdate_(ctx, 'CLIENTES', c.id, { portal_cambios_en: falta ? now_(ctx) : '' }, falta ? 'Portal con cambios por revisar' : 'Portal al día');
+      if (falta) w.push({ code: 'PORTAL_POR_REVISAR', message: 'El portal de ' + c.nombre + ' tiene cambios por revisar: el cliente los verá cuando los publiques.' });
+    }
+    if (c.portal_cuenta === true && !cont.cuenta && c.portal_cuenta_vence >= today_(ctx)) w.push({ code: 'CUENTA_OCULTA', message: 'El estado de cuenta de ' + c.nombre + ' se ocultó del portal porque el control económico no cuadra.' });
+    return w;
   } catch (e) { return [{ code: 'PORTAL', message: 'No se pudo actualizar el portal de ' + c.nombre + ': ' + (e && e.message) }]; }
 }
 function portalRevocar_(ctx, p) {
@@ -4411,7 +4572,8 @@ function portalRevocar_(ctx, p) {
   var pub = historialPublico_(ctx), ahora = now_(ctx), n = 0;
   pub.enlacesActivos(c.id, PORTAL_TIPO).forEach(function (x) { pub.enlaceRevocar(x.huella, ahora); n++; });
   pub.publicacionesRetirar(c.id, PORTAL_TIPO);
-  updateRow_(ctx, 'CLIENTES', c.id, null, { portal_codigo: '', portal_cuenta: false, portal_cuenta_vence: '' }, { system: true, allowCalc: true, skipVersion: true, noRect: true, opId: p.op_id, motivo: 'Portal revocado: ' + p.motivo, fuente: 'App · Portal' });
+  portalBorradorRetirar_(pub, c.id, ahora);
+  updateRow_(ctx, 'CLIENTES', c.id, null, { portal_codigo: '', portal_cuenta: false, portal_cuenta_vence: '', portal_preparacion_en: '', portal_cambios_en: '', portal_revision: '' }, { system: true, allowCalc: true, skipVersion: true, noRect: true, opId: p.op_id, motivo: 'Portal revocado: ' + p.motivo, fuente: 'App · Portal' });
   return { data: { revocados: n }, warnings: [] };
 }
 /** Lo que verá el cliente (armado igual que el script público) y el estado del portal. No escribe nada. */
@@ -4426,7 +4588,13 @@ function portalVistaPrevia_(ctx, p) {
   cont.mantenciones = mant;
   cont.presupuestos = cont.presupuesto_ids.map(function (id) { return presupuestoContenido_(ctx, getRow_(ctx, 'PRESUPUESTOS', id)); });
   var cobros = activeRows_(ctx, 'CUENTAS_COBRO').filter(function (x) { return x.activo === true; }).map(function (x) { return { codigo: x.codigo, nombre: x.nombre, tipo: x.tipo }; });
+  // 1.48: qué falta por publicar, comparado con lo que el cliente ve ahora.
+  var visto = null; try { visto = !isEmpty_(c.portal_codigo) && ctx.publico ? portalLeer_(ctx.publico.publicacionUltima(c.id, PORTAL_TIPO)) : null; } catch (e) { visto = null; }
+  var compras = portalCompras_(ctx, c), faltan = visto ? portalNovedades_(ctx, visto, cont, '').map(function (x) { return x.texto; }) : [];
+  if (visto && !faltan.length && !isEmpty_(c.portal_cambios_en)) faltan = ['Hay cambios menores sin publicar.'];
   return { data: {
+    estado: portalEstado_(c), cambios: faltan, cambios_en: faltan.length ? c.portal_cambios_en || '' : '', compras: c.portal_compras === true, compras_n: compras.length,
+    avisos: datosSensibles_(ctx, c.id, compras.map(function (x) { return x.articulo; })),
     contenido: cont, enlace_activo: !isEmpty_(c.portal_codigo), url: enlaceUrl_(ctx, 'portal', c.portal_codigo), publicado_en: c.portal_publicado_en || '',
     solicitudes: c.portal_solicitudes === true, cuenta: c.portal_cuenta === true, cuenta_vence: c.portal_cuenta_vence || '', cobro: c.portal_cobro || '', nombre_publico: c.nombre_publico || '',
     cuenta_problema: cuentaProblema_(ctx, c), cuenta_dias_defecto: cfgEntero_(ctx, 'cuenta_vence_dias', 30, 1, 365), cobros_disponibles: cobros,
@@ -4755,13 +4923,22 @@ function portalInvitar_(ctx, p) {
 var VISTA_TIPO = 'V', VISTA_MIN = 10;
 function portalVerComo_(ctx, p) {
   var c = portalCliente_(ctx, p), pub = webPublico_(ctx);
-  if (isEmpty_(c.portal_codigo)) fail_('VALOR_INVALIDO', 'Primero publica el portal de ' + c.nombre + ' (Portal del cliente → Publicar).');
   var base = enlaceSitio_(ctx, 'portal');
+  if (p.borrador === true) return portalVerBorrador_(ctx, c, pub, base, p); // 1.48
+  if (isEmpty_(c.portal_codigo)) fail_('VALOR_INVALIDO', 'El portal de ' + c.nombre + ' no está publicado. Para revisarlo antes, usa "Ver cómo quedará".');
   if (!base) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
   var ahora = now_(ctx), vence = new Date(toMs_(ahora) + VISTA_MIN * 60000).toISOString();
   var codigo = historialCodigoNuevo_();
   pub.enlaceCrear({ huella: historialHuella_(codigo), tipo: VISTA_TIPO, recurso_id: c.id, creado_en: ahora, vence_en: vence });
   return { data: { url: base + '#v=' + codigo, vence_en: vence, minutos: VISTA_MIN }, warnings: [] };
+}
+/** 1.48: "Ver cómo quedará": arma el portal con las opciones elegidas en pantalla, sin guardarlas ni mostrárselo al cliente. */
+function portalVerBorrador_(ctx, c, pub, base, p) {
+  if (!base) fail_('CONFIG', 'Falta CONFIG.publico_url_base.');
+  var ahora = now_(ctx), vence = new Date(toMs_(ahora) + VISTA_MIN * 60000).toISOString(), codigo = historialCodigoNuevo_();
+  contenidoPublicar_(ctx, pub, c.id, PORTAL_BORRADOR_TIPO, portalContenido_(ctx, Object.assign({}, c, portalOpciones_(ctx, c, p))));
+  pub.enlaceCrear({ huella: historialHuella_(codigo), tipo: VISTA_BORRADOR_TIPO, recurso_id: c.id, creado_en: ahora, vence_en: vence });
+  return { data: { url: base + '#b=' + codigo, vence_en: vence, minutos: VISTA_MIN, borrador: true }, warnings: [] };
 }
 function accesoDeCliente_(pub, id) {
   var a = pub.accesos().filter(function (x) { return x.id === id; })[0];
@@ -6420,7 +6597,7 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -6674,7 +6851,8 @@ function handle_(ctx, action, p) {
   var res = handleInner_(c, action, p);
   // P-7: un cambio en cobros, pagos, imputaciones o documentos refresca el portal del cliente (estado de cuenta).
   if (ctx.publico) {
-    var porTabla = { CONCEPTOS: 1, PAGOS: 1, IMPUTACIONES: 1, DOC_VENTA: 1 };
+    // 1.48: también compras (pedidos y recepciones) y vehículos. Lo nuevo queda "por revisar"; lo que hay que sacar sale al tiro.
+    var porTabla = { CONCEPTOS: 1, PAGOS: 1, IMPUTACIONES: 1, DOC_VENTA: 1, PEDIDOS: 1, RECEPCIONES: 1, EQUIPOS: 1 };
     tx.log.forEach(function (e) {
       if (!porTabla[e.table]) return;
       var f = tx.get(e.table, e.id);
@@ -6795,6 +6973,8 @@ function handleInner_(ctx, action, p) {
     case 'presupuesto_retirar': return presupuestoRetirar_(ctx, p);
     case 'portal_vista_previa': return portalVistaPrevia_(ctx, p);
     case 'portal_publicar': return portalPublicar_(ctx, p);
+    case 'portal_preparar': return portalPreparar_(ctx, p);
+    case 'portal_pausar': return portalPausar_(ctx, p);
     case 'portal_revocar': return portalRevocar_(ctx, p);
     case 'portal_accesos': return portalAccesos_(ctx, p);
     case 'portal_invitar': return portalInvitar_(ctx, p);
@@ -7347,9 +7527,10 @@ function porHacerHtml(){
     [d.capturas_nuevas, 'captura(s) nuevas', 'datos']
   ].filter(function(x){ return x[0] > 0; });
   var lz = '<button type="button" class="btn ghost" data-act="lz-abrir" style="margin-top:8px">🧹 Limpieza rápida</button>';
-  if (!it.length) return '<div class="block" style="margin-bottom:12px;color:var(--acero)">✅ Por hacer: nada pendiente.<br>' + lz + '</div>';
+  var po = (d.portales_por_revisar || []).map(function(x){ return '<button type="button" class="chip warn" data-act="po-abrir" data-id="' + esc(x.cliente_id) + '" style="cursor:pointer">Portal de ' + esc(x.cliente) + ': cambios por revisar</button>'; }).join(''); // 1.48
+  if (!it.length && !po) return '<div class="block" style="margin-bottom:12px;color:var(--acero)">✅ Por hacer: nada pendiente.<br>' + lz + '</div>';
   return '<div class="block" style="margin-bottom:12px"><div class="t" style="font-weight:700;margin-bottom:6px">📋 Por hacer' + (d.total_por_cobrar ? ' · por cobrar ' + pesos(d.total_por_cobrar) : '') + '</div><div class="chips" style="display:flex;flex-wrap:wrap;gap:6px">' +
-    it.map(function(x){ return '<button type="button" class="chip warn" data-act="tab" data-tab="' + x[2] + '" style="cursor:pointer">' + x[0] + ' ' + esc(x[1]) + '</button>'; }).join('') + '</div>' + lz + '</div>';
+    it.map(function(x){ return '<button type="button" class="chip warn" data-act="tab" data-tab="' + x[2] + '" style="cursor:pointer">' + x[0] + ' ' + esc(x[1]) + '</button>'; }).join('') + po + '</div>' + lz + '</div>';
 }
 function porHacer(forzar){
   if (DEMO || !isAdmin()) return;
@@ -7451,7 +7632,7 @@ function cargarAccesosPortal(clienteId){
         (a.vigente ? '<div class="inline" style="flex-wrap:wrap;margin-top:6px"><button class="btn ghost" type="button" data-act="acc-rol" data-id="' + esc(a.id) + '" data-rol="' + (a.rol === 'Titular' ? 'Autorizado' : 'Titular') + '">Cambiar a ' + (a.rol === 'Titular' ? 'Autorizado' : 'Titular') + '</button><button class="btn ghost" type="button" data-act="acc-revocar" data-id="' + esc(a.id) + '" data-n="' + esc(a.nombre) + '">Quitar acceso</button></div>' : '') + '</div>';
     }).join('') + '</div>' : '<p class="s" style="margin:0 0 8px">Nadie tiene acceso todavía.</p>';
     h += d.pedidos.map(function(x){ return accesoPedidoHtml(x); }).join('');
-    h += d.portal_activo ? '<button class="btn go" type="button" data-act="acc-invitar" style="margin-top:8px">Invitar a una persona (enlace de ' + d.invitacion_dias + ' días, un solo uso)</button>' : '<p class="s" style="color:var(--acero)">Publica el portal para poder invitar.</p>';
+    h += d.portal_activo ? '<button class="btn go" type="button" data-act="acc-invitar" style="margin-top:8px">Invitar a una persona (enlace de ' + d.invitacion_dias + ' días, un solo uso)</button>' : '<p class="s" style="color:var(--acero)">Cuando el portal esté listo y publicado podrás invitar.</p>';
     el.innerHTML = h;
   }).catch(function(){ var e2 = $('poAcc'); if (e2) e2.innerHTML = '<p class="s">No se pudieron cargar los accesos (¿PUBLICO actualizado con actualizarPublico?).</p>'; });
 }
@@ -7975,7 +8156,7 @@ function abrirCliente(id){
     '<button class="btn big ghost" type="button" data-act="cli-contexto" data-id="' + esc(c.cliente_id) + '">Contexto para IA</button>' +
     // 1.36.5: enlace del portal a mano, sin volver a publicar.
     (c.portal_url ? '<div class="inline" style="gap:8px"><button class="btn ghost" type="button" data-act="po-copiar" data-url="' + esc(c.portal_url) + '" style="flex:1">📋 Copiar enlace del portal</button><a class="btn ghost" href="' + esc(c.portal_url) + '" target="_blank" rel="noopener" style="flex:1;text-align:center;text-decoration:none">↗ Abrir portal</a></div>' +
-      '<button class="btn ghost" type="button" data-act="po-ver" data-id="' + esc(c.cliente_id) + '">👁 Ver como cliente (sin Google)</button>' : '<p class="s" style="margin:0;color:var(--acero)">Portal aún no publicado.</p>') + '</div>';
+      '<button class="btn ghost" type="button" data-act="po-ver" data-id="' + esc(c.cliente_id) + '">👁 Ver como cliente (sin Google)</button>' + (c.portal_cambios_en ? '<p class="s" style="margin:0"><span class="chip warn">Portal con cambios por revisar</span></p>' : '') : '<p class="s" style="margin:0;color:var(--acero)">' + (c.portal_estado === 'En preparación' ? 'Portal en preparación: el cliente todavía no lo ve.' : 'Portal aún no publicado.') + '</p>') + '</div>';
   h += '<div class="block"><h3>Vehículos</h3>' + (c.equipos.length ? '<div class="list">' + c.equipos.map(function(v){
     return '<button class="item" type="button" data-act="ficha" data-id="' + esc(v.equipo_id) + '">' + plate(v.patente) + '<div class="body"><div class="t">' + esc(v.nombre_corto) + '</div>' +
       '<div class="s">' + esc(ultimaTxt(v)) + (v.ultima_descripcion ? ' · ' + esc(v.ultima_descripcion.slice(0, 70)) : '') + '</div>' +
@@ -8533,19 +8714,27 @@ function abrirPortal(clienteId){
   call('portal_vista_previa', { cliente_id: clienteId }).then(function(r){
     var d = r.data, cont = d.contenido; S.portal = { cliente_id: clienteId, d: d, nombre: c ? c.nombre : cont.cliente.nombre };
     var cobro = (d.cobro || '').split(',');
-    var h = '<div class="block"><p style="margin:0 0 6px">' + (d.enlace_activo ? '<b>Enlace activo</b>' + (d.publicado_en ? ' · publicado ' + esc(fmtFecha(d.publicado_en)) : '') : 'Sin enlace todavía.') + '</p>' +
-      '<p class="s" style="margin:0;color:var(--acero)">Un solo enlace para el cliente: sus vehículos con el historial autorizado, sus presupuestos y, si lo eliges, pedir trabajos y ver su estado de cuenta. Sin costos ni notas internas.</p></div>' +
+    // 1.48: tres estados: sin portal, en preparación (solo administración) y listo (con o sin cambios por revisar).
+    var listo = d.estado === 'Listo', prep = d.estado === 'En preparación';
+    var h = '<div class="block"><p style="margin:0 0 6px">' + (listo ? '<span class="chip live">Listo</span> El cliente puede verlo' + (d.publicado_en ? ' · publicado ' + esc(fmtFecha(d.publicado_en)) : '') : prep ? '<span class="chip warn">En preparación</span> Solo lo ven ustedes.' : 'Sin portal todavía.') + '</p>' +
+      '<p class="s" style="margin:0;color:var(--acero)">' + (listo ? 'Los presupuestos y el historial que publicas se ven al tiro. El estado de cuenta, las compras y los vehículos nuevos esperan a que los revises aquí.' : 'Ármalo con calma: míralo con "Ver cómo quedará" y publícalo cuando esté listo. Antes de eso nadie puede entrar ni pedir acceso.') + ' Nunca muestra costos ni notas internas.</p></div>' +
+      (d.cambios.length ? '<div class="block" style="border-left:5px solid var(--ambar,#e8a317)"><h3>Cambios por revisar</h3><ul style="margin:0;padding-left:18px">' + d.cambios.map(function(x){ return '<li>' + esc(x) + '</li>'; }).join('') + '</ul><p class="s" style="margin:8px 0 0;color:var(--acero)">El cliente todavía no los ve.</p></div>' : '') +
       '<div class="block"><h3>Qué incluye</h3><ul style="margin:0 0 8px;padding-left:18px"><li>' + cont.equipos.length + ' vehículo' + (cont.equipos.length === 1 ? '' : 's') + ' · ' + Object.keys(cont.historiales).length + ' con historial publicado</li><li>' + cont.presupuestos.length + ' presupuesto' + (cont.presupuestos.length === 1 ? '' : 's') + ' publicado' + (cont.presupuestos.length === 1 ? '' : 's') + '</li></ul>' +
       '<label class="f"><span>Nombre o apodo que verá el cliente (vacío = solo "Hola")</span><input class="i" id="poApodo" maxlength="60" value="' + esc(d.nombre_publico || '') + '" placeholder="Ej. Don Pedro"></label>' +
       '<label class="f inline" style="gap:8px"><input type="checkbox" id="poSol"' + (d.solicitudes ? ' checked' : '') + '> Puede pedir trabajos desde el enlace</label>' +
+      '<label class="f inline" style="gap:8px"><input type="checkbox" id="poCom"' + (d.compras ? ' checked' : '') + '> Mostrar sus compras y repuestos (' + d.compras_n + ')</label>' +
+      '<p class="s" style="margin:-4px 0 8px;color:var(--acero)">Muestra el nombre del artículo, su estado y la fecha esperada. Nunca el costo ni el proveedor.</p>' +
+      (d.avisos.length ? '<p class="s" style="margin:0 0 8px"><span class="chip warn">Revisa los nombres</span> ' + esc(d.avisos.join(' ')) + '</p>' : '') +
       '<label class="f inline" style="gap:8px"><input type="checkbox" id="poCta"' + (d.cuenta ? ' checked' : '') + '> Mostrar su estado de cuenta</label>' +
       '<div id="poCtaOp"><label class="f"><span>Visible por (días)</span><input class="i" id="poDias" inputmode="numeric" value="' + esc(d.cuenta_dias_defecto) + '"></label>' +
       (d.cuenta_vence ? '<p class="s" style="margin:0 0 8px;color:var(--acero)">Hoy visible hasta el ' + esc(fmtFecha(d.cuenta_vence)) + '.</p>' : '') +
       (d.cuenta_problema ? '<p class="s" style="margin:0 0 8px"><span class="chip warn">No cuadra</span> ' + esc(d.cuenta_problema) + '</p>' : '') +
       '<div class="f"><span>Medios de pago a mostrar</span>' + (d.cobros_disponibles.length ? d.cobros_disponibles.map(function(x){ return '<label class="inline" style="gap:8px;padding:4px 0"><input type="checkbox" class="poCobro" value="' + esc(x.codigo) + '"' + (cobro.indexOf(x.codigo) >= 0 ? ' checked' : '') + '> ' + esc(x.nombre) + '</label>'; }).join('') : '<p class="s" style="margin:0">No hay medios de cobro. Agrégalos en Web → Medios de cobro.</p>') + '</div></div></div>' +
-      '<div style="display:grid;gap:8px"><button class="btn big go" type="button" data-act="po-publicar">' + (d.enlace_activo ? 'Actualizar y enviar' : 'Publicar y enviar') + '</button>' +
+      '<div style="display:grid;gap:8px"><button class="btn big" type="button" data-act="po-borrador" data-id="' + esc(clienteId) + '">👁 Ver cómo quedará</button>' +
+      (listo ? '' : '<button class="btn big ghost" type="button" data-act="po-preparar">' + (prep ? 'Guardar y seguir en preparación' : 'Dejar en preparación') + '</button>') +
+      '<button class="btn big go" type="button" data-act="po-publicar">' + (listo ? 'Publicar cambios' : 'Está listo: publicar') + '</button>' +
       '<button class="btn big ghost" type="button" data-act="ps-lista-cli" data-id="' + esc(clienteId) + '">Presupuestos del cliente</button>' +
-      (d.enlace_activo ? '<button class="btn big ghost" type="button" data-act="po-ver" data-id="' + esc(clienteId) + '">👁 Ver como cliente (sin Google)</button><button class="btn big danger" type="button" data-act="po-revocar">Revocar enlace</button>' : '') + '</div>' +
+      (listo ? '<button class="btn big ghost" type="button" data-act="po-ver" data-id="' + esc(clienteId) + '">👁 Ver como cliente (lo que ve hoy)</button><button class="btn big ghost" type="button" data-act="po-pausar">Volver a preparación</button><button class="btn big danger" type="button" data-act="po-revocar">Revocar enlace</button>' : '') + '</div>' +
       '<div class="block" id="poAcc" style="margin-top:12px">Cargando personas con acceso…</div>';
     abrirHoja('Portal · ' + S.portal.nombre, h);
     cargarAccesosPortal(clienteId);
@@ -8553,24 +8742,47 @@ function abrirPortal(clienteId){
   }).catch(function(){});
 }
 /* 1.43: "Ver como cliente": pase de 10 minutos para abrir el portal publicado tal como lo ve el cliente, sin Google. */
-function verComoCliente(clienteId, btn){
+function verComoCliente(clienteId, btn, opciones){
   if (DEMO) { toast('En la demo no hay portal publicado.', 'err'); return; }
   // La pestaña se abre al tocar (si se abre después de la respuesta, el celular la bloquea).
   var w = null; try { w = window.open('', '_blank'); if (w) w.document.write('<p style="font:16px system-ui;padding:20px">Abriendo el portal…</p>'); } catch (e) { w = null; }
   if (btn) btn.disabled = true;
-  call('portal_ver_como', { cliente_id: clienteId, op_id: opId() }).then(function(r){
+  // 1.48: con opciones = borrador con lo marcado en pantalla (no se guarda ni lo ve el cliente).
+  call('portal_ver_como', Object.assign({ cliente_id: clienteId, op_id: opId() }, opciones || {})).then(function(r){
     if (btn) btn.disabled = false;
     var url = r.data.url;
     if (w && !w.closed) { try { w.opener = null; w.location.replace(url); return; } catch (e) {} }
     abrirHoja('Ver como cliente', '<p style="margin-top:0">Pase listo (sirve ' + r.data.minutos + ' minutos, solo para mirar).</p><a class="btn big go" href="' + esc(url) + '" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none">👁 Abrir el portal</a>');
   }).catch(function(){ if (btn) btn.disabled = false; if (w && !w.closed) w.close(); });
 }
+/* 1.48: lo marcado en la hoja del portal. */
+function opcionesPortal(){
+  var cobro = Array.prototype.map.call(document.querySelectorAll('.poCobro:checked'), function(c){ return c.value; }).join(',');
+  return { solicitudes: $('poSol').checked, compras: $('poCom').checked, cuenta: $('poCta').checked, cuenta_dias: $('poCta').checked ? Number($('poDias').value) : '', cobro: cobro, nombre_publico: $('poApodo').value.trim() };
+}
+/* 1.48: mensaje de novedades, sin montos (WhatsApp se reenvía fácil). Se puede editar antes de enviar. */
+function mensajeNovedades(nombre, novedades, url){
+  return 'Hola' + (nombre ? ' ' + nombre : '') + ', actualizamos tu portal de Eisen Garage' + (novedades.length ? ':\n' + novedades.map(function(x){ return '• ' + x; }).join('\n') : '.') + '\n\nPuedes verlo aquí:\n' + url + '\n\n' + FIRMA_EG;
+}
+function prepararPortal(btn){
+  var P = S.portal; if (!P) return; btn.disabled = true;
+  call('portal_preparar', Object.assign({ cliente_id: P.cliente_id, op_id: opId() }, opcionesPortal())).then(function(){ S.clientes = null; toast('Guardado en preparación. El cliente todavía no lo ve.'); return asegurarClientes(); }).then(function(){ abrirPortal(P.cliente_id); }).catch(function(){ btn.disabled = false; });
+}
+function pausarPortal(btn){
+  var P = S.portal; if (!P) return;
+  if (!confirm('¿Volver el portal a preparación? El cliente deja de verlo al tiro y el enlace actual se corta. Las personas con acceso se conservan: vuelven a entrar cuando lo publiques.')) return;
+  btn.disabled = true;
+  call('portal_pausar', { cliente_id: P.cliente_id, op_id: opId() }).then(function(){ S.clientes = null; toast('Portal en preparación. El cliente ya no lo ve.'); return asegurarClientes(); }).then(function(){ abrirPortal(P.cliente_id); }).catch(function(){ btn.disabled = false; });
+}
 function publicarPortal(btn){
   var P = S.portal; if (!P) return;
-  var cobro = Array.prototype.map.call(document.querySelectorAll('.poCobro:checked'), function(c){ return c.value; }).join(',');
   btn.disabled = true;
-  call('portal_publicar', { cliente_id: P.cliente_id, solicitudes: $('poSol').checked, cuenta: $('poCta').checked, cuenta_dias: $('poCta').checked ? Number($('poDias').value) : '', cobro: cobro, nombre_publico: $('poApodo').value.trim(), op_id: opId() }).then(function(r){
+  call('portal_publicar', Object.assign({ cliente_id: P.cliente_id, op_id: opId() }, opcionesPortal())).then(function(r){
     var c = contactoCliente(P.cliente_id);
+    S.clientes = null; asegurarClientes().catch(function(){}); porHacer(true);
+    // 1.48: nadie entra todavía → invitación de un solo uso. Ya entran → mensaje con las novedades.
+    if (!r.data.personas) { abrirHoja('Portal listo', '<p style="margin-top:0">Quedó publicado, pero <b>todavía nadie puede entrar</b>. Crea la invitación de un solo uso y mándasela al cliente.</p><div style="display:grid;gap:8px"><button class="btn big go" type="button" data-act="acc-invitar">Invitar a una persona</button><button class="btn big ghost" type="button" data-act="po-abrir" data-id="' + esc(P.cliente_id) + '">Volver al portal</button></div>'); return; }
+    if (!r.data.primera) { hojaEnlace('Portal actualizado', r.data.novedades.length ? 'Los cambios ya se ven. Este mensaje es para avisarle: puedes editarlo o no enviarlo.' : 'Publicado. No encontré novedades para contarle.', mensajeNovedades(primerNombre(c && c.nombre), r.data.novedades, r.data.url), r.data.url, P.cliente_id); return; }
     var txt = 'Hola ' + (primerNombre(c && c.nombre) || '') + ', le compartimos su portal de Eisen Garage: ahí puede ver sus vehículos' + ($('poCta').checked ? ', su estado de cuenta' : '') + ' y presupuestos' + ($('poSol').checked ? ', y pedirnos trabajos' : '') + '. Guarde este enlace, es solo para usted:\n' + r.data.url + '\n\n' + FIRMA_EG;
     hojaEnlace('Portal publicado', r.data.nueva ? 'Publicado (versión ' + r.data.revision + ').' : 'Sin cambios desde la última publicación.', txt.replace('Hola , ', 'Hola, '), r.data.url, P.cliente_id);
   }).catch(function(){ btn.disabled = false; });
@@ -9754,6 +9966,9 @@ document.addEventListener('click', function(ev){
   else if (a === 'ps-directo') { var pd = PSU.actual.presupuesto; abrirDirectos(pd.cliente_id, function(){ formDirecto({ presupuesto_id: pd.id }); }).catch(function(){}); }
   else if (a === 'po-copiar') { var u = el.getAttribute('data-url'); (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(u) : Promise.reject()).then(function(){ toast('Enlace copiado.'); }).catch(function(){ prompt('Copia el enlace:', u); }); }
   else if (a === 'po-publicar') publicarPortal(el);
+  else if (a === 'po-borrador') verComoCliente(id, el, Object.assign({ borrador: true }, opcionesPortal())); // 1.48
+  else if (a === 'po-preparar') prepararPortal(el);
+  else if (a === 'po-pausar') pausarPortal(el);
   else if (a === 'acc-aprobar') abrirAprobarAcceso(id);
   else if (a === 'acc-aprobar-ok') { var aaN = $('aaNombre'), aaR = $('aaRol'); resolverAcceso(id, 'aprobar', aaN ? { nombre: aaN.value.trim(), rol: aaR.value } : {}, el); }
   else if (a === 'acc-rechazar') abrirHoja('Rechazar pedido de acceso', '<p style="margin:0 0 8px">La persona no podrá entrar. Su nombre y mensaje se borran al tiro.</p><label class="f"><span>Motivo</span><input class="i" id="arMotivo" placeholder="Ej. no la conozco"></label><button class="btn big danger" type="button" data-act="acc-rechazar-ok" data-id="' + esc(id) + '">Rechazar</button>');
