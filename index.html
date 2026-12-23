@@ -1593,7 +1593,9 @@ var RULES_ = {
       // P-1: si el vehículo pasa a otro cliente, la autorización del historial y su enlace quedan anulados
       // (los dio el dueño anterior). El nuevo dueño debe autorizar de nuevo.
       if (prev && prev.cliente_id !== row.cliente_id) {
-        if (prev.historial_publicable === true || !isEmpty_(prev.historial_codigo) || !isEmpty_(prev.historial_autoriza)) {
+        if (prev.historial_publicable === true || !isEmpty_(prev.historial_codigo) || !isEmpty_(prev.historial_autoriza) || !isEmpty_(prev.mantencion_codigo)) {
+          // 1.44C (H02): también el código del resumen de mantención; el dueño nuevo recibe siempre un enlace nuevo.
+          row.mantencion_codigo = '';
           row.historial_publicable = false; row.historial_autoriza = ''; row.historial_autoriza_fecha = ''; row.historial_codigo = '';
           w.push({ code: 'HISTORIAL_ANULADO', message: 'El vehículo cambió de cliente: se anuló la autorización y el enlace del historial. El nuevo dueño debe autorizar de nuevo.' });
         }
@@ -1670,6 +1672,8 @@ var RULES_ = {
       if (prev && !isEmpty_(prev.concepto_id) && row.concepto_id !== prev.concepto_id && !libera) fail_('DOBLE_COBRO', 'Esta sesión ya respalda el cobro ' + prev.concepto_id + '. No se puede asignar a otro.');
       if (prev && !isEmpty_(prev.concepto_id) && !libera && (row.min_facturables !== prev.min_facturables || row.tarifa_valor !== prev.tarifa_valor)) fail_('DOBLE_COBRO', 'La sesión ya está cobrada: corrige el cobro, no la sesión.');
       if (row.estado === 'Anulada') return;
+      // 1.44C (H04): los minutos a cobrar no pueden ser negativos (descontarían de otras sesiones). 0 = no se cobra.
+      if (!isEmpty_(row.min_facturables) && Number(row.min_facturables) < 0) fail_('VALOR_INVALIDO', 'Los minutos facturables no pueden ser negativos (usa 0 si no se cobra).');
       var trabajo = mustGet_(ctx, 'TRABAJOS', row.trabajo_id, 'Trabajo');
       if (row.estado === 'Abierta') {
         if (isEmpty_(row.inicio)) fail_('REQUERIDO', 'Una sesión abierta necesita hora de inicio.');
@@ -2304,6 +2308,7 @@ function conceptoDesdeSesiones_(ctx, p) {
     if (s.estado !== 'Cerrada' || s.anulado === true) fail_('VALOR_INVALIDO', s.codigo + ' no está cerrada.');
     if (!isEmpty_(s.concepto_id) && !(existente && s.concepto_id === existente.id)) fail_('DOBLE_COBRO', s.codigo + ' ya respalda otro cobro.');
     if (isEmpty_(s.min_facturables) && !p.usar_trabajados) fail_('REQUERIDO', s.codigo + ' no tiene minutos facturables. Defínelos o usa los trabajados.');
+    if (Number(s.min_facturables) < 0 || (isEmpty_(s.min_facturables) && Number(s.duracion_min) < 0)) fail_('VALOR_INVALIDO', s.codigo + ' tiene minutos negativos: corrige la sesión antes de cobrar.');
     if (isEmpty_(s.tarifa_valor)) fail_('SIN_TARIFA', s.codigo + ' no tiene tarifa vigente.');
   });
   if (!existente) {
@@ -3214,9 +3219,18 @@ function historialUrl_(ctx, codigo) {
   return base.replace(/#.*$/, '') + '#k=' + codigo;
 }
 
+/**
+ * 1.44C (H01): lo que se muestra a un cliente es solo lo hecho siendo él el dueño. Cada trabajo y pendiente guarda su cliente:
+ * al transferir el vehículo, lo del dueño anterior queda en el registro interno y no se publica al nuevo.
+ */
+function delDueno_(e, x) { return x.equipo_id === e.id && x.cliente_id === e.cliente_id; }
+/** Trabajos ejecutados del vehículo hechos con otro dueño (para avisar en la vista previa interna). */
+function trabajosOtroDueno_(ctx, e) {
+  return activeRows_(ctx, 'TRABAJOS').filter(function (t) { return t.equipo_id === e.id && t.cliente_id !== e.cliente_id && t.estado_comercial !== 'Anulado' && t.estado_ejecucion === 'Ejecutado'; }).map(function (t) { return t.codigo; });
+}
 function historialContenido_(ctx, e) {
   var trabajos = activeRows_(ctx, 'TRABAJOS').filter(function (t) {
-    return t.equipo_id === e.id && t.estado_comercial !== 'Anulado' && t.estado_ejecucion === 'Ejecutado' && t.publicable === true && !isEmpty_(t.resumen_cliente);
+    return delDueno_(e, t) && t.estado_comercial !== 'Anulado' && t.estado_ejecucion === 'Ejecutado' && t.publicable === true && !isEmpty_(t.resumen_cliente);
   }).map(function (t) {
     var o = { fecha: localDate_(t.fecha_fin || t.fecha_inicio || ''), km: isEmpty_(t.km) ? null : Number(t.km), horas: isEmpty_(t.horas_equipo) ? null : Number(t.horas_equipo), tipo: t.tipo_trabajo || '', resumen: sinPatente_(String(t.resumen_cliente), e.patente) };
     if (t.fecha_aproximada === true) o.aprox = true;
@@ -3256,7 +3270,7 @@ function historialVistaPrevia_(ctx, p) {
     autorizado: au.ok, autoriza: au.texto || '', autoriza_fecha: au.fecha || '', autoriza_por: au.por,
     contenido: c, enlace_activo: !isEmpty_(e.historial_codigo) && !historialVencido_(ctx, e), url: historialVencido_(ctx, e) ? '' : historialUrl_(ctx, e.historial_codigo), publicado_en: e.historial_publicado_en || '',
     vence: e.historial_vence || '', vencido: historialVencido_(ctx, e), dias_defecto: cfgEntero_(ctx, 'historial_vence_dias', 30, 1, 365),
-    avisos: datosSensibles_(ctx, e.cliente_id, c.trabajos.map(function (t) { return t.resumen; }))
+    avisos: datosSensibles_(ctx, e.cliente_id, c.trabajos.map(function (t) { return t.resumen; })), otro_dueno: trabajosOtroDueno_(ctx, e)
   }, warnings: [] };
 }
 
@@ -3453,7 +3467,7 @@ function mantencionContenido_(ctx, e) {
   var enListas = ctx.store.list('LISTAS').some(function (l) { return l.lista === 'items_mantencion'; });
   var orden = (enListas ? (listasActivas_(ctx).items_mantencion || []) : (CONTRACT.listas.items_mantencion || [])).filter(function (x) { return x !== 'Otro'; });
   var trab = {};
-  activeRows_(ctx, 'TRABAJOS').forEach(function (t) { if (t.equipo_id === e.id && t.estado_comercial !== 'Anulado' && t.estado_ejecucion === 'Ejecutado') trab[t.id] = t; });
+  activeRows_(ctx, 'TRABAJOS').forEach(function (t) { if (delDueno_(e, t) && t.estado_comercial !== 'Anulado' && t.estado_ejecucion === 'Ejecutado') trab[t.id] = t; }); // 1.44C (H01)
   var ult = {}, ultimo = null;
   Object.keys(trab).forEach(function (id) {
     var t = trab[id], f = localDate_(t.fecha_fin || t.fecha_inicio || ''), km = isEmpty_(t.km) ? null : Number(t.km);
@@ -3469,7 +3483,7 @@ function mantencionContenido_(ctx, e) {
     if (!a || o.fecha > a.fecha || (o.fecha === a.fecha && (o.km || 0) > (a.km || 0))) ult[o.item] = o;
   });
   var proximas = activeRows_(ctx, 'PENDIENTES').filter(function (p) {
-    return p.equipo_id === e.id && p.estado_aporte === 'Aprobado' && ['Abierto', 'Programado', 'En curso'].indexOf(p.estado) >= 0 &&
+    return delDueno_(e, p) && p.estado_aporte === 'Aprobado' && ['Abierto', 'Programado', 'En curso'].indexOf(p.estado) >= 0 &&
       (isEmpty_(p.item_mantencion) ? p.tipo === 'Mantención' : orden.indexOf(p.item_mantencion) >= 0) && (!isEmpty_(p.objetivo_km) || !isEmpty_(p.objetivo_fecha));
   }).map(function (p) { return { item: p.item_mantencion || 'Mantención', km: isEmpty_(p.objetivo_km) ? null : Number(p.objetivo_km), fecha: p.objetivo_fecha || '' }; })
     .sort(function (a, b) { return (a.km || 9e9) - (b.km || 9e9) || String(a.fecha).localeCompare(String(b.fecha)); });
@@ -3484,10 +3498,10 @@ function mantencionContenido_(ctx, e) {
 }
 function mantencionVistaPrevia_(ctx, p) {
   var e = historialEquipo_(ctx, p), c = mantencionContenido_(ctx, e);
-  var sinKm = activeRows_(ctx, 'TRABAJOS').filter(function (t) { return t.equipo_id === e.id && t.estado_comercial !== 'Anulado' && t.estado_ejecucion === 'Ejecutado' && esMantencion_(t.tipo_trabajo) && isEmpty_(t.km) && isEmpty_(t.horas_equipo); }).map(function (t) { return t.codigo; });
+  var sinKm = activeRows_(ctx, 'TRABAJOS').filter(function (t) { return delDueno_(e, t) && t.estado_comercial !== 'Anulado' && t.estado_ejecucion === 'Ejecutado' && esMantencion_(t.tipo_trabajo) && isEmpty_(t.km) && isEmpty_(t.horas_equipo); }).map(function (t) { return t.codigo; });
   return { data: {
     contenido: c, autorizado: historialAutorizado_(ctx, e).ok, enlace_activo: !isEmpty_(e.mantencion_codigo),
-    url: enlaceUrl_(ctx, 'mantencion', e.mantencion_codigo), publicado_en: e.mantencion_publicado_en || '', sin_km: sinKm
+    url: enlaceUrl_(ctx, 'mantencion', e.mantencion_codigo), publicado_en: e.mantencion_publicado_en || '', sin_km: sinKm, otro_dueno: trabajosOtroDueno_(ctx, e)
   }, warnings: [] };
 }
 function mantencionPublicar_(ctx, p) {
@@ -3497,6 +3511,8 @@ function mantencionPublicar_(ctx, p) {
   var pub = historialPublico_(ctx), c = mantencionContenido_(ctx, e);
   if (!c.items.length && !c.proximas.length) fail_('SIN_CONTENIDO', 'No hay datos de mantención: marca el ítem (aceite, filtros…) en el detalle de los trabajos ejecutados o agrega una próxima mantención.');
   var ahora = now_(ctx), codigo = e.mantencion_codigo;
+  // 1.44C (H02): un código cuyo enlace ya se revocó no se vuelve a activar (vehículos transferidos antes de esta versión).
+  if (!isEmpty_(codigo)) { var hm = historialHuella_(codigo); if (!pub.enlaceActivo(hm) && pub.enlaces().some(function (x) { return x.huella === hm && !isEmpty_(x.revocado_en); })) codigo = ''; }
   if (isEmpty_(codigo)) {
     codigo = historialCodigoNuevo_();
     e = updateRow_(ctx, 'EQUIPOS', e.id, null, { mantencion_codigo: codigo }, { system: true, allowCalc: true, skipVersion: true, noRect: true, opId: p.op_id, motivo: 'Enlace del resumen de mantención creado' }).row;
@@ -3797,6 +3813,8 @@ function presupuestoSinPublicar_(ctx, ps) {
   if (!pubC) return false;
   return presupuestoHuellaCliente_(pubC) !== presupuestoHuellaCliente_(presupuestoContenido_(ctx, ps));
 }
+/** 1.44C (H03): huella de lo que administración está revisando (contenido para el cliente + IVA). Viaja en la vista y vuelve al confirmar. */
+function presupuestoHuellaRevision_(ctx, ps) { return historialSha_(presupuestoHuellaCliente_(presupuestoContenido_(ctx, ps)) + '|iva' + ivaPct_(ctx)); }
 function presupuestoUno_(ctx, id) { requireAdmin_(ctx); return mustGet_(ctx, 'PRESUPUESTOS', id, 'Presupuesto'); }
 /** Respuestas del cliente guardadas en PUBLICO para este presupuesto (las más nuevas primero). */
 function presupuestoRespuestas_(ctx, ps) {
@@ -3820,7 +3838,7 @@ function vistaPresupuestos_(ctx, p) {
     return {
       presupuesto: ps, trabajo: { id: tr.id, codigo: tr.codigo, descripcion: tr.descripcion, estado_comercial: tr.estado_comercial },
       items: items.map(function (x) { var o = clone_(x); o.catalogo = catCod[x.catalogo_id] || ''; return o; }),
-      iva_pct: iva, totales: presupuestoTotales_(items, iva), costo_neto: Math.round(costo),
+      iva_pct: iva, totales: presupuestoTotales_(items, iva), costo_neto: Math.round(costo), huella: presupuestoHuellaRevision_(ctx, ps),
       url: enlaceUrl_(ctx, 'presupuesto', ps.enlace_codigo), respuestas: presupuestoRespuestas_(ctx, ps),
       sin_publicar: (function () { try { return presupuestoSinPublicar_(ctx, ps); } catch (e) { return false; } })()
     };
@@ -3901,6 +3919,19 @@ function presupuestoPublicar_(ctx, p) {
   return { data: { url: enlaceUrl_(ctx, 'presupuesto', codigo), revision: r.revision, nueva: r.nueva, vence: ps.vence_en }, warnings: w };
 }
 /**
+ * 1.44C (H10): reparte la diferencia de redondeo del IVA desde la última línea con monto hacia arriba, sin dejar negativos
+ * ni cobrar las líneas en $0. Deja los montos sumando exactamente el total.
+ */
+function montosCuadrar_(montos, total) {
+  var dif = total - montos.reduce(function (s, m) { return s + m; }, 0);
+  for (var i = montos.length - 1; i >= 0 && dif !== 0; i--) {
+    if (!(montos[i] > 0)) continue;
+    var aj = Math.max(dif, -montos[i]);
+    montos[i] += aj; dif -= aj;
+  }
+  return montos;
+}
+/**
  * Víctor confirma: Autorizado (crea los cobros de lo necesario + los opcionales aceptados y deja el trabajo Autorizado)
  * o Rechazado. Puede venir de una respuesta web (respuesta_id) o de una autorización por otro medio (WhatsApp, en persona).
  */
@@ -3913,6 +3944,9 @@ function presupuestoCerrar_(ctx, p) {
   }
   if (ps.estado !== 'Borrador' && ps.estado !== 'Publicado') fail_('PRESUPUESTO_CERRADO', 'El presupuesto ' + ps.codigo + ' ya está ' + ps.estado + '.');
   if (p.decision !== 'Autorizado' && p.decision !== 'Rechazado') fail_('VALOR_INVALIDO', 'Decisión: Autorizado o Rechazado.');
+  // 1.44C (H03): se confirma exactamente lo que está en la pantalla de quien confirma. Si otra persona lo cambió, no se crea nada.
+  if (isEmpty_(p.huella)) fail_('PANTALLA_ANTIGUA', 'Tu EG Registro es de una versión anterior: recarga la página y vuelve a confirmar.');
+  if (String(p.huella) !== presupuestoHuellaRevision_(ctx, ps)) fail_('CAMBIO_REVISADO', 'El presupuesto ' + ps.codigo + ' cambió mientras lo revisabas (otra persona o pestaña lo guardó, o cambió el IVA). No se confirmó nada: revisa lo actual y confirma de nuevo.');
   var ops = Array.isArray(p.opcionales) ? p.opcionales : [];
   ops = ops.map(String);
   if (ops.some(function (id) { return !items.some(function (x) { return x.id === id && presupuestoElegible_(x); }); })) fail_('VALOR_INVALIDO', 'Un opcional aceptado no es de este presupuesto.');
@@ -3951,7 +3985,7 @@ function presupuestoCerrar_(ctx, p) {
         if (visto.total !== totalCon) fail_('CAMBIO_SIN_PUBLICAR', 'Lo que se cobraría (' + totalCon + ') no coincide con lo que el cliente vio y aceptó (' + visto.total + '), por ejemplo por un cambio de precio o de IVA. Publica de nuevo y pide una nueva respuesta, o confírmalo "por otro medio".');
       }
       var montos = ok.map(function (x) { return Math.round((Number(x.total) || 0) * (1 + iva / 100)); });
-      if (montos.length) montos[montos.length - 1] += totalCon - montos.reduce(function (s, m) { return s + m; }, 0);
+      montosCuadrar_(montos, totalCon);
       ok.forEach(function (x, i) {
         var cant = Number(x.cantidad) || 1;
         var desc = x.descripcion + (cant !== 1 ? ' × ' + String(cant).replace('.', ',') + (x.unidad ? ' ' + x.unidad : '') : '');
@@ -7697,6 +7731,7 @@ function vistaPreviaMantencion(){
     var d = r.data, c = d.contenido;
     var h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">Así lo verá el cliente. Sale del "Ítem de mantención" marcado en el detalle de los trabajos ejecutados y de los pendientes con ítem y km o fecha.</p>';
     if (d.sin_km && d.sin_km.length) h += '<div class="block" style="border-color:var(--amarillo,#c90)"><b>Mantenciones sin km:</b> ' + esc(d.sin_km.join(', ')) + '. Agrégales el km para que salgan bien.</div>';
+    h += avisoOtroDueno(d);
     h += (c.items.length || c.proximas.length) ? htmlMantencion(c) : '<div class="empty">Todavía no hay datos: marca el ítem de mantención en el detalle de los trabajos.</div>';
     abrirHoja('Vista previa del resumen de mantención', h);
   }).catch(function(){});
@@ -7755,14 +7790,17 @@ function htmlHistorial(c){
   c.trabajos.forEach(function(t){ h += '<div class="block"><div style="font-weight:600;margin-bottom:6px">' + esc(fmtFecha(t.fecha)) + (t.tipo ? ' · ' + esc(t.tipo) : '') + (t.km ? ' · ' + fmtKm(t.km) : '') + '</div><div style="white-space:pre-wrap">' + esc(t.resumen) + '</div></div>'; });
   return h;
 }
+function avisoOtroDueno(d){ return d.otro_dueno && d.otro_dueno.length ? '<div class="block"><b>No se muestran ' + d.otro_dueno.length + ' trabajo' + (d.otro_dueno.length > 1 ? 's' : '') + ' de otro cliente</b> (' + esc(d.otro_dueno.slice(0, 8).join(', ')) + (d.otro_dueno.length > 8 ? '…' : '') + '): se hicieron cuando el vehículo era de otro dueño. Siguen en la ficha interna.</div>' : ''; }
 /* 1.44: vista previa del historial con edición: qué trabajos van y con qué texto, antes de publicar (también sin autorización). */
 function vistaPreviaHistorial(){
   var f = S.ficha;
   call('historial_vista_previa', { equipo_id: f.equipo.id }).then(function(r){
     var d = r.data;
-    var ej = f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion === 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; });
+    // 1.44C (H01): solo los trabajos hechos con el dueño actual; los del anterior quedan en la ficha interna.
+    var ej = f.trabajos.filter(function(tt){ return tt.trabajo.cliente_id === f.equipo.cliente_id && tt.trabajo.estado_ejecucion === 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; });
     var h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">Así lo verá el cliente: sin nombre, teléfono ni montos, y la patente en parte. Nada se publica desde aquí.' + (d.autorizado ? '' : ' <b>Falta la autorización del dueño para publicar (en este vehículo o el titular desde su portal).</b>') + '</p>';
     if (d.avisos && d.avisos.length) h += '<div class="block" style="border-color:var(--amarillo,#c90)"><b>Revisa antes de publicar:</b><ul style="margin:6px 0 0;padding-left:18px">' + d.avisos.map(function(a){ return '<li>' + esc(a) + '</li>'; }).join('') + '</ul></div>';
+    h += avisoOtroDueno(d);
     h += d.contenido.trabajos.length ? htmlHistorial(d.contenido) : '<div class="empty">Todavía no hay trabajos marcados para el historial.</div>';
     h += '<h3 style="margin:16px 0 6px">Editar qué va y el texto</h3>';
     h += ej.length ? ej.map(function(tt, i){
@@ -8119,7 +8157,7 @@ function pintarItemsPs(){
 }
 function totalesPs(){
   leerItemsPs();
-  var iva = (PSU.actual && PSU.actual.iva_pct) || 19, nec = 0, opc = 0, costo = 0, ventaC = 0, grupos = {}, desde = false, avisoG = [], etapasPs = {}, etapasOrden = [];
+  var iva = PSU.actual && PSU.actual.iva_pct !== '' && PSU.actual.iva_pct != null ? Number(PSU.actual.iva_pct) : 19, nec = 0, opc = 0, costo = 0, ventaC = 0, grupos = {}, desde = false, avisoG = [], etapasPs = {}, etapasOrden = [];
   Array.prototype.forEach.call(document.querySelectorAll('.psItem'), function(el){
     var it = PSU.items[+el.getAttribute('data-i')], c = calcItemPs(it);
     el.querySelector('.piCalc').textContent = c.total == null ? 'Falta precio' : pesos(c.precio) + ' c/u · total ' + pesos(c.total) + ' neto';
@@ -8200,14 +8238,17 @@ function abrirConfirmarPs(respId){
 }
 function confirmarPresupuesto(btn){
   var x = PSU.actual, respId = btn.getAttribute('data-id');
-  var body = { presupuesto_id: x.presupuesto.id, decision: $('pcDec').value, opcionales: $('pcDec').value === 'Autorizado' ? Array.prototype.map.call(document.querySelectorAll('.pcOpc:checked'), function(c){ return c.value; }).filter(Boolean) : [], op_id: opId() };
+  var body = { presupuesto_id: x.presupuesto.id, huella: x.huella, decision: $('pcDec').value, opcionales: $('pcDec').value === 'Autorizado' ? Array.prototype.map.call(document.querySelectorAll('.pcOpc:checked'), function(c){ return c.value; }).filter(Boolean) : [], op_id: opId() };
   if (respId) body.respuesta_id = respId; else body.detalle = ($('pcDet').value || '').trim();
   btn.disabled = true;
   call('presupuesto_cerrar', body).then(function(r){
     porHacer(true);
     toast('Presupuesto ' + r.data.estado.toLowerCase() + (r.data.cobros.length ? ': ' + r.data.cobros.length + ' cobro' + (r.data.cobros.length > 1 ? 's' : '') + ' creado' + (r.data.cobros.length > 1 ? 's' : '') : '') + '.');
     abrirPresupuesto(x.presupuesto.id);
-  }).catch(function(){ btn.disabled = false; });
+  }).catch(function(e){
+    btn.disabled = false;
+    if (e && e.code === 'CAMBIO_REVISADO') abrirPresupuesto(x.presupuesto.id); // 1.44C (H03): muestra lo actual para revisarlo de nuevo
+  });
 }
 function abrirRetirarPs(){
   abrirHoja('Retirar presupuesto', '<p style="margin:0 0 10px">El enlace deja de funcionar y sale del portal. Lo ya autorizado o rechazado no cambia.</p><label class="f"><span>Motivo *</span><input class="i" id="psrMotivo" placeholder="Ej. se reemplaza por otro, trabajo terminado"></label><button class="btn big danger" type="button" data-act="ps-retirar-ok">Retirar</button>');
