@@ -83,6 +83,15 @@ nav.tabs button[aria-current="page"]{color:var(--asfalto);border-top-color:var(-
 .sheet .head h2{flex:1;margin:0;font:600 22px/1.1 'Barlow Condensed',sans-serif}
 .sheet .head .x{background:none;border:0;font-size:26px;line-height:1;cursor:pointer;padding:4px 8px}
 .sheet .content{padding:16px}
+.dlg-back{position:fixed;inset:0;z-index:66;background:rgba(31,42,48,.6);display:none;align-items:center;justify-content:center;padding:16px}
+.dlg-back.on{display:flex}
+.dlg{background:var(--chapa);border-radius:16px;padding:18px;width:100%;max-width:440px;max-height:86vh;overflow:auto;box-shadow:0 12px 40px rgba(0,0,0,.4)}
+.dlg h2{margin:0 0 8px;font:600 22px/1.2 'Barlow Condensed',sans-serif}
+.dlg p{margin:0 0 12px;white-space:pre-line;overflow-wrap:anywhere}
+.dlg .err{color:var(--freno);font-weight:600}
+.dlg p:empty{display:none}
+.dlg .acts{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px}
+.dlg .acts .btn{flex:1 1 140px}
 .block{background:var(--chapa);border:1px solid var(--linea);border-radius:var(--radio);padding:14px;margin-bottom:12px}
 .block h3{font:600 18px 'Barlow Condensed',sans-serif;margin:0 0 8px}
 .kv{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;font-size:15px}
@@ -147,6 +156,10 @@ table.h td.n,table.h th.n{text-align:right;font-variant-numeric:tabular-nums;whi
   <div class="head"><h2 id="sheetTitle"></h2><button class="x" type="button" data-act="cerrar-hoja" aria-label="Cerrar">×</button></div>
   <div class="content" id="sheetBody"></div>
 </section>
+<div class="dlg-back" id="dlgBack"><section class="dlg" id="dlgCaja" role="alertdialog" aria-modal="true" aria-labelledby="dlgTitulo" aria-describedby="dlgTexto">
+  <h2 id="dlgTitulo"></h2><p id="dlgTexto"></p><div id="dlgCampo"></div><p class="err" id="dlgError" role="alert"></p>
+  <div class="acts"><button class="btn ghost" type="button" id="dlgNo">Cancelar</button><button class="btn go" type="button" id="dlgSi" data-sin-ocupado>Sí, seguir</button></div>
+</section></div>
 <div class="toast" id="toast" role="status"></div>
 <div id="sync" hidden style="position:fixed;right:10px;bottom:10px;z-index:60;background:#1F2A30;color:#fff;font:600 12px Barlow,sans-serif;padding:4px 10px;border-radius:12px;opacity:.85">actualizando…</div>
 
@@ -491,7 +504,9 @@ var CONTRACT = {
         { k: 'objetivo_horas', t: 'num', tec: 'w', d: '1.49: horas de uso en que toca (equipos con horómetro; para el resumen del cliente).' },
         { k: 'cierre_cliente', t: 'bool', d: '1.49: Sí = lo hizo el cliente por su cuenta y lo informó desde el portal (no es un trabajo del taller).' },
         { k: 'cierre_km', t: 'int', d: '1.49: km que informó el cliente al hacerlo.' },
-        { k: 'cierre_horas', t: 'num', d: '1.49: horas de uso que informó el cliente al hacerlo.' }
+        { k: 'cierre_horas', t: 'num', d: '1.49: horas de uso que informó el cliente al hacerlo.' },
+        { k: 'avisado_en', t: 'date', calc: true, d: '1.50: día en que se le avisó al cliente que toca esta mantención ("Ya le avisé"). Lo llena la pantalla Mantenciones por avisar.' },
+        { k: 'avisado_sobre', t: 'text', calc: true, d: '1.50: de qué se avisó (dueño, vehículo, ítem, km, horas y fecha). Si algo de eso cambia, el aviso deja de valer y vuelve a la lista.' }
       ]
     },
     CONCEPTOS: {
@@ -2694,6 +2709,7 @@ function vistaPorHacer_(ctx, p) {
     pedidos_atrasados: c.pedidos_atrasados.length, repuestos_por_devolver: c.repuestos_por_devolver.length, repuestos_sin_confirmar: c.repuestos_sin_confirmar.length,
     por_facturar: c.por_facturar.length, total_por_facturar: c.total_por_facturar, total_por_cobrar: c.total_por_cobrar,
     aportes: aportes, recordatorios_hoy: recordatorios, presupuestos_publicados: publicados, capturas_nuevas: capturas,
+    mantenciones_avisar: mantencionesAvisar_(ctx).por_avisar, // 1.50
     // 1.48: portales con cambios que el cliente todavía no ve.
     portales_por_revisar: activeRows_(ctx, 'CLIENTES').filter(function (x) { return !isEmpty_(x.portal_codigo) && !isEmpty_(x.portal_cambios_en); }).map(function (x) { return { cliente_id: x.id, cliente: x.nombre, desde: x.portal_cambios_en }; }),
     web: (function () { try { return webNovedades_(ctx); } catch (e) { return { respuestas: [], solicitudes: [], accesos: [], error: true }; } })()
@@ -3725,6 +3741,108 @@ function mantencionContenido_(ctx, e) {
     tabla: filas, uso: uso, unidad: e.unidad_uso || 'km' // 1.49
   };
 }
+/* ───────── 1.50: mantenciones por avisar ─────────
+ * Próximas mantenciones vencidas o por vencer, por cliente, para escribirle por WhatsApp. No envía nada: solo arma la lista
+ * y anota a quién ya se le avisó. Mismos límites que el semáforo del cliente (EG.mantEstado en eg.js): 30 días, 1.000 km, 25 horas.
+ */
+var MANT_AVISO_MAX = 100;
+/** p = { km, horas, fecha } · uso = última lectura conocida. nivel: 2 vencida · 1 pronto · 0 al día · -1 no se puede saber. */
+function mantEstado_(p, uso, hoy) {
+  var niv = -1, f = [], sin = [];
+  if (!isEmpty_(p.fecha)) {
+    var dias = diasEntre_(hoy, p.fecha);
+    if (dias !== null) {
+      niv = dias < 0 ? 2 : dias <= 30 ? 1 : 0;
+      f.push(dias < 0 ? 'venció hace ' + numTexto_(-dias) + (dias === -1 ? ' día' : ' días') : dias === 0 ? 'toca hoy' : 'falta' + (dias === 1 ? ' 1 día' : 'n ' + numTexto_(dias) + ' días'));
+    }
+  }
+  [['km', 1000, ' km'], ['horas', 25, ' horas']].forEach(function (k) {
+    if (isEmpty_(p[k[0]])) return;
+    if (!uso || !uso[k[0]]) { sin.push(k[0]); return; }
+    var r = Math.round((Number(p[k[0]]) - Number(uso[k[0]].n)) * 10) / 10;
+    niv = Math.max(niv, r <= 0 ? 2 : r <= k[1] ? 1 : 0);
+    f.push(r < 0 ? 'pasada por ' + numTexto_(-r) + k[2] : r === 0 ? 'toca ahora' : 'faltan ' + numTexto_(r) + k[2]);
+  });
+  if (sin.length) {
+    if (niv < 1) return { nivel: -1, estado: 'Falta lectura de ' + sin.join(' y '), falta: f.join(' · ') };
+    f.push('falta lectura de ' + sin.join(' y '));
+  }
+  return { nivel: niv, estado: niv < 0 ? 'Sin fecha, km ni horas' : ['Al día', 'Pronto', 'Vencida'][niv], falta: f.join(' · ') };
+}
+/** De qué se avisó. Si cambia el dueño, el vehículo, el ítem o cuándo toca, ese aviso ya no cuenta. */
+function mantAvisoClave_(r) {
+  var n = function (v) { return isEmpty_(v) ? '' : String(Number(v)); };
+  return [r.cliente_id, r.equipo_id, r.item_mantencion || '', n(r.objetivo_km), n(r.objetivo_horas), r.objetivo_fecha || ''].join('|');
+}
+function mantAvisado_(r) { return !isEmpty_(r.avisado_en) && r.avisado_sobre === mantAvisoClave_(r); }
+/** Solo lo Abierto: Programado o En curso ya está conversado con el cliente. */
+function mantPorAvisar_(r) {
+  return r.anulado !== true && r.estado === 'Abierto' && r.estado_aporte === 'Aprobado' && (!isEmpty_(r.item_mantencion) || r.tipo === 'Mantención') &&
+    (!isEmpty_(r.objetivo_km) || !isEmpty_(r.objetivo_horas) || !isEmpty_(r.objetivo_fecha));
+}
+function mantencionesAvisar_(ctx) {
+  var hoy = today_(ctx), porEq = {}, trabajos = {}, clientes = {}, grupos = {}, orden = [], sin = [], solo = [], n = 0;
+  activeRows_(ctx, 'PENDIENTES').forEach(function (r) { if (mantPorAvisar_(r)) (porEq[r.equipo_id] = porEq[r.equipo_id] || []).push(r); });
+  activeRows_(ctx, 'TRABAJOS').forEach(function (t) { if (t.estado_comercial !== 'Anulado') (trabajos[t.equipo_id] = trabajos[t.equipo_id] || []).push(t); });
+  activeRows_(ctx, 'CLIENTES').forEach(function (c) { if (c.estado !== 'Inactivo') clientes[c.id] = c; });
+  // Vehículos con alguna próxima vigente (aunque ya esté programada): no se repite lo que dice el último trabajo.
+  var conProxima = {};
+  activeRows_(ctx, 'PENDIENTES').forEach(function (r) { if (pendienteVigente_(r) && (!isEmpty_(r.item_mantencion) || r.tipo === 'Mantención')) conProxima[r.equipo_id + '|' + r.cliente_id] = true; });
+  activeRows_(ctx, 'EQUIPOS').forEach(function (e) {
+    var c = clientes[e.cliente_id]; if (!c) return;
+    var ps = (porEq[e.id] || []).filter(function (r) { return delDueno_(e, r); });
+    var tr = (trabajos[e.id] || []).filter(function (t) { return delDueno_(e, t); });
+    var u = conProxima[e.id + '|' + e.cliente_id] ? null : ultimaEjecucion_(tr), px = u && { km: u.proxima_km, horas: u.proxima_horas, fecha: u.proxima_fecha };
+    if (px && isEmpty_(px.km) && isEmpty_(px.horas) && isEmpty_(px.fecha)) px = null;
+    if (!ps.length && !px) return;
+    var uso = mantencionContenido_(ctx, e).uso;
+    var veh = { equipo_id: e.id, nombre: e.nombre_corto, patente: e.patente || '', para_mensaje: [e.marca, e.modelo].filter(Boolean).join(' ') || sinPatente_(e.nombre_corto || '', e.patente, true), uso: uso };
+    if (px) { var ex = mantEstado_(px, uso, hoy); if (ex.nivel >= 1) solo.push({ equipo_id: e.id, vehiculo: e.nombre_corto, cliente: c.nombre, trabajo: u.codigo, estado: ex.estado, falta: ex.falta }); }
+    var abierto = tr.filter(function (t) { return t.estado_ejecucion !== 'Ejecutado'; })[0], items = [];
+    ps.forEach(function (r) {
+      var o = { km: isEmpty_(r.objetivo_km) ? null : Number(r.objetivo_km), horas: isEmpty_(r.objetivo_horas) ? null : Number(r.objetivo_horas), fecha: r.objetivo_fecha || '' };
+      var s = mantEstado_(o, uso, hoy);
+      if (s.nivel === 0) return;
+      if (s.nivel < 0) { sin.push({ equipo_id: e.id, vehiculo: e.nombre_corto, cliente: c.nombre, item: pendienteItem_(r), estado: s.estado }); return; }
+      items.push({ id: r.id, version: r.version, codigo: r.codigo, item: pendienteItem_(r), descripcion: String(r.descripcion || '').slice(0, 120), km: o.km, horas: o.horas, fecha: o.fecha,
+        nivel: s.nivel, estado: s.estado, falta: s.falta, avisado_en: mantAvisado_(r) ? r.avisado_en : '' });
+    });
+    if (!items.length) return;
+    items.sort(function (a, b) { return b.nivel - a.nivel || a.item.localeCompare(b.item); });
+    // Un "activo" sin llenar se guarda como No: no se esconde el vehículo, solo se dice.
+    veh.items = items; veh.no_activo = e.activo === false; veh.trabajo_abierto = abierto ? abierto.codigo : '';
+    var g = grupos[c.id];
+    if (!g) { g = grupos[c.id] = { cliente_id: c.id, codigo: c.codigo, cliente: c.nombre, empresa: c.tipo === 'Empresa', prueba: c.estado === 'Prueba', nivel: 0, por_avisar: 0, equipos: [] }; orden.push(g); }
+    g.equipos.push(veh);
+    var pend = items.filter(function (x) { return !x.avisado_en; });
+    pend.forEach(function (x) { g.nivel = Math.max(g.nivel, x.nivel); });
+    if (pend.length) { g.por_avisar++; if (!g.prueba) n++; }
+  });
+  orden.sort(function (a, b) { return b.nivel - a.nivel || String(a.cliente).localeCompare(String(b.cliente)); });
+  return { hoy: hoy, por_avisar: n, clientes: orden, sin_lectura: sin, solo_trabajo: solo };
+}
+function vistaMantencionesAvisar_(ctx) { requireAdmin_(ctx); return { data: mantencionesAvisar_(ctx), warnings: [] }; }
+/** Marca (o desmarca, avisado: false) lo que ya se le avisó al cliente. No envía nada. */
+function mantencionAvisada_(ctx, p) {
+  requireAdmin_(ctx);
+  var items = Array.isArray(p.items) ? p.items : [], quitar = p.avisado === false;
+  if (!items.length) fail_('REQUERIDO', 'Falta indicar qué mantenciones se avisaron.');
+  if (items.length > MANT_AVISO_MAX) fail_('VALOR_INVALIDO', 'Máximo ' + MANT_AVISO_MAX + ' por vez.');
+  var hechos = [], saltados = [], warnings = [];
+  items.forEach(function (it) {
+    var r = mustGet_(ctx, 'PENDIENTES', it && it.id, 'La mantención');
+    if (r.ultima_op === p.op_id) { hechos.push(r.codigo); return; } // reintento de la misma solicitud
+    if (!mantPorAvisar_(r)) { saltados.push({ codigo: r.codigo, motivo: 'ya no está abierta' }); return; }
+    // Lo que se avisó es lo que se veía: si cambió entremedio, hay que mirarlo de nuevo.
+    if (Number(it.version) !== Number(r.version)) { saltados.push({ codigo: r.codigo, motivo: 'cambió mientras lo revisabas' }); return; }
+    var res = updateRow_(ctx, 'PENDIENTES', r.id, it.version, quitar ? { avisado_en: '', avisado_sobre: '' } : { avisado_en: today_(ctx), avisado_sobre: mantAvisoClave_(r) },
+      { opId: p.op_id, allowCalc: true, noRect: true, motivo: quitar ? 'Se quitó la marca de avisado' : 'Se le avisó al cliente', fuente: 'App · Mantenciones por avisar' });
+    hechos.push(r.codigo); warnings = warnings.concat(res.warnings || []);
+  });
+  if (saltados.length) warnings.push({ code: 'SALTADOS', message: saltados.length + ' sin marcar: ' + saltados.map(function (s) { return s.codigo + ' ' + s.motivo; }).join('; ') + '.' });
+  return { data: { hechos: hechos, saltados: saltados }, warnings: warnings };
+}
+
 function mantencionVistaPrevia_(ctx, p) {
   var e = historialEquipo_(ctx, p), c = mantencionContenido_(ctx, e);
   var sinKm = activeRows_(ctx, 'TRABAJOS').filter(function (t) { return delDueno_(e, t) && t.estado_comercial !== 'Anulado' && t.estado_ejecucion === 'Ejecutado' && esMantencion_(t.tipo_trabajo) && isEmpty_(t.km) && isEmpty_(t.horas_equipo); }).map(function (t) { return t.codigo; });
@@ -6849,7 +6967,7 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -7216,6 +7334,8 @@ function handleInner_(ctx, action, p) {
     case 'pendientes_descartar_lote': return pendientesDescartarLote_(ctx, p);
     case 'pedidos_lote': return pedidosLote_(ctx, p);
     case 'por_hacer': return vistaPorHacer_(ctx, p);
+    case 'mantenciones_avisar': return vistaMantencionesAvisar_(ctx); // 1.50
+    case 'mantencion_avisada': return mantencionAvisada_(ctx, p); // 1.50
     case 'limpieza': return vistaLimpieza_(ctx, p);
     case 'limpieza_lote': return limpiezaLote_(ctx, p);
     case 'presupuestos': return vistaPresupuestos_(ctx, p);
@@ -7403,7 +7523,7 @@ var S = { token:null, acceso:null, inicio:null, tab:'trabajos', tickTimer:null, 
 var ACCESO_KEY = 'eg_registro_acceso';
 function leerAcceso(){ try { var v = localStorage.getItem(ACCESO_KEY); return /^[0-9a-f]{64}$/.test(v || '') ? v : null; } catch (e) { return null; } }
 function guardarAcceso(v){ GEN.s++; memoBorrar(); S.acceso = v; try { localStorage.setItem(ACCESO_KEY, v); } catch (e) {} }
-function borrarAcceso(){ GEN.s++; memoBorrar(); copiasBorrar(); S.acceso = null; if (typeof franjaLimpiar === 'function') franjaLimpiar(); try { localStorage.removeItem(ACCESO_KEY); localStorage.removeItem('eg_captura_clientes'); localStorage.removeItem('eg_captura_usuario'); } catch (e) {} }
+function borrarAcceso(){ GEN.s++; if (typeof dlgCerrar === 'function') dlgCerrar(null); memoBorrar(); copiasBorrar(); S.acceso = null; if (typeof franjaLimpiar === 'function') franjaLimpiar(); try { localStorage.removeItem(ACCESO_KEY); localStorage.removeItem('eg_captura_clientes'); localStorage.removeItem('eg_captura_usuario'); } catch (e) {} }
 function nombreEquipo(){ var u = navigator.userAgent || ''; return /iPhone|iPad/.test(u) ? 'iPhone/iPad' : /Android/.test(u) ? 'Android' : /Windows/.test(u) ? 'Windows' : /Mac/.test(u) ? 'Mac' : 'Navegador'; }
 if (!DEMO) S.acceso = leerAcceso();
 
@@ -7438,6 +7558,53 @@ document.addEventListener('click', function(ev){ var b = ev.target && ev.target.
     } });
   } catch (e) {}
 })();
+/* ───── 1.50: preguntas propias (reemplazan las ventanas del navegador) ─────
+ * Salen encima de la hoja abierta, sin tocar lo que está escrito. preguntar → true/false · pedirDato → texto o null · avisar → solo Entendido.
+ * Una a la vez: si se abre otra, la anterior cuenta como cancelada. */
+var DLG = null;
+function dlgCerrar(valor){
+  var d = DLG; if (!d) return; DLG = null;
+  $('dlgBack').className = 'dlg-back'; $('dlgCampo').innerHTML = '';
+  // El botón que abrió la pregunta sigue siendo "el recién tocado": al guardar muestra "Guardando…".
+  ULTIMO_CLIC = { b: d.clic, f: Date.now() };
+  if (d.foco && d.foco.isConnected && d.foco.focus) d.foco.focus({ preventScroll: true });
+  d.resolver(valor);
+}
+function dlgAbrir(o){
+  dlgCerrar(null);
+  return new Promise(function(res){
+    DLG = { resolver: res, foco: document.activeElement, clic: ULTIMO_CLIC.b, desde: Date.now(), campo: !!o.campo, valida: o.campo && o.campo.valida };
+    $('dlgTitulo').textContent = o.titulo; $('dlgTexto').textContent = o.texto || ''; $('dlgError').textContent = '';
+    $('dlgCampo').innerHTML = o.campo ? '<input class="i" id="dlgValor" autocomplete="off" aria-labelledby="dlgTitulo" aria-describedby="dlgError"' + (o.campo.numero ? ' inputmode="numeric"' : '') + (o.campo.soloLeer ? ' readonly' : '') + ' value="' + esc(o.campo.valor == null ? '' : o.campo.valor) + '">' : '';
+    $('dlgSi').textContent = o.si || 'Sí, seguir'; $('dlgSi').className = 'btn ' + (o.peligro ? 'danger' : 'go');
+    $('dlgNo').textContent = o.no || 'Cancelar'; $('dlgNo').style.display = o.solo ? 'none' : '';
+    $('dlgBack').className = 'dlg-back on'; $('dlgCaja').scrollTop = 0;
+    var f = o.campo ? $('dlgValor') : o.peligro ? $('dlgNo') : $('dlgSi'); f.focus({ preventScroll: true }); if (o.campo) f.select();
+  });
+}
+function dlgAceptar(){
+  if (!DLG || Date.now() - DLG.desde < 350) return; // el segundo toque de un doble toque no responde la pregunta
+  if (!DLG.campo) { dlgCerrar(true); return; }
+  var v = $('dlgValor').value, mal = DLG.valida ? DLG.valida(v) : '';
+  if (mal) { $('dlgError').textContent = mal; $('dlgValor').focus(); return; }
+  dlgCerrar(v);
+}
+function preguntar(titulo, texto, o){ return dlgAbrir(Object.assign({ titulo: titulo, texto: texto }, o || {})).then(function(v){ return v === true; }); }
+function avisar(titulo, texto){ return dlgAbrir({ titulo: titulo, texto: texto, si: 'Entendido', solo: true }); }
+function pedirDato(titulo, texto, campo, si){ return dlgAbrir({ titulo: titulo, texto: texto, campo: campo, si: si || 'Aceptar' }); }
+$('dlgSi').addEventListener('click', dlgAceptar);
+$('dlgNo').addEventListener('click', function(){ dlgCerrar(null); });
+$('dlgBack').addEventListener('click', function(e){ if (e.target === this && DLG && !DLG.campo && Date.now() - DLG.desde >= 350) dlgCerrar(null); });
+document.addEventListener('keydown', function(e){
+  if (!DLG) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); dlgCerrar(null); return; }
+  if (e.key === 'Enter' && e.repeat) { e.preventDefault(); return; }
+  if (e.key === 'Enter' && e.target && e.target.id === 'dlgValor') { e.preventDefault(); e.stopImmediatePropagation(); dlgAceptar(); return; }
+  if (e.key !== 'Tab') return;
+  var l = [].slice.call($('dlgCaja').querySelectorAll('input, button')).filter(function(x){ return x.style.display !== 'none'; }), i = l.indexOf(document.activeElement);
+  e.preventDefault(); l[(i + (e.shiftKey ? -1 : 1) + l.length) % l.length].focus();
+}, true);
+
 function showWarnings(ws){ if (ws && ws.length) toast(ws.map(function(w){ return w.message; }).join(' · '), 'warn'); }
 function plate(p, big){
   var txt = String(p || '').toUpperCase().replace(/\s+/g,'').replace(/-/g,'·');
@@ -7784,6 +7951,8 @@ function porHacerHtml(){
   ].filter(function(x){ return x[0] > 0; });
   var lz = '<button type="button" class="btn ghost" data-act="lz-abrir" style="margin-top:8px">🧹 Limpieza rápida</button>';
   var po = (d.portales_por_revisar || []).map(function(x){ return '<button type="button" class="chip warn" data-act="po-abrir" data-id="' + esc(x.cliente_id) + '" style="cursor:pointer">Portal de ' + esc(x.cliente) + ': cambios por revisar</button>'; }).join(''); // 1.48
+  if (d.mantenciones_avisar) po += '<button type="button" class="chip warn" data-act="ma-abrir" style="cursor:pointer">' + d.mantenciones_avisar + ' vehículo' + (d.mantenciones_avisar > 1 ? 's' : '') + ' con mantención por avisar</button>'; // 1.50
+  lz += ' <button type="button" class="btn ghost" data-act="ma-abrir" style="margin-top:8px">🔧 Mantenciones</button>';
   if (!it.length && !po) return '<div class="block" style="margin-bottom:12px;color:var(--acero)">✅ Por hacer: nada pendiente.<br>' + lz + '</div>';
   return '<div class="block" style="margin-bottom:12px"><div class="t" style="font-weight:700;margin-bottom:6px">📋 Por hacer' + (d.total_por_cobrar ? ' · por cobrar ' + pesos(d.total_por_cobrar) : '') + '</div><div class="chips" style="display:flex;flex-wrap:wrap;gap:6px">' +
     it.map(function(x){ return '<button type="button" class="chip warn" data-act="tab" data-tab="' + x[2] + '" style="cursor:pointer">' + x[0] + ' ' + esc(x[1]) + '</button>'; }).join('') + po + '</div>' + lz + '</div>';
@@ -7869,9 +8038,10 @@ function aprobarRegistro(id, btn){
   // 1.49.1 (R49-02): ligar a un cliente que ya existe siempre se confirma, con todo a la vista.
   if (b.cliente_id) {
     var x = ACC.pedidos[id] || {}, co = x.coincide, c = (S.clientes || []).filter(function(y){ return y.cliente_id === b.cliente_id; })[0] || {}, eqs = (c.equipos || []).map(function(e){ return [e.nombre_corto, e.patente].filter(Boolean).join(' '); });
-    if (!confirm('Vas a darle acceso a ' + b.nombre + ' al portal de:\n\n' + (c.codigo ? c.codigo + ' · ' : '') + (c.nombre || '') + (eqs.length ? '\nVehículos: ' + eqs.slice(0, 5).join(', ') + (eqs.length > 5 ? ' y ' + (eqs.length - 5) + ' más' : '') : '') +
+    preguntar('¿Darle acceso a ' + b.nombre + '?', 'Al portal de:\n' + (c.codigo ? c.codigo + ' · ' : '') + (c.nombre || '') + (eqs.length ? '\nVehículos: ' + eqs.slice(0, 5).join(', ') + (eqs.length > 5 ? ' y ' + (eqs.length - 5) + ' más' : '') : '') +
       '\nRol: ' + b.rol + '\nVerá: ' + (b.rol === 'Titular' ? 'Todo' : b.nivel) + (b.crear_vehiculo ? '\nSe agrega: ' + [b.vehiculo.marca, b.vehiculo.modelo, b.vehiculo.patente].filter(Boolean).join(' ') : '') +
-      (co && co.cliente_id !== b.cliente_id ? '\n\nOJO: esa patente está registrada a nombre de OTRO cliente: ' + co.cliente + ' (' + co.codigo + ').' : !co ? '\n\nLa patente no confirma que sea este cliente.' : '') + '\n\n¿Confirmaste que es esa persona?')) return;
+      (co && co.cliente_id !== b.cliente_id ? '\n\nOJO: esa patente está registrada a nombre de OTRO cliente: ' + co.cliente + ' (' + co.codigo + ').' : !co ? '\n\nLa patente no confirma que sea este cliente.' : '') + '\n\n¿Confirmaste que es esa persona?', { si: 'Sí, dar acceso', peligro: true }).then(function(si){ if (si) resolverAcceso(id, 'aprobar', b, btn); });
+    return;
   }
   resolverAcceso(id, 'aprobar', b, btn);
 }
@@ -8084,12 +8254,73 @@ function descartarPendientesLote(btn){
   var sel = Object.keys(S.plSel || {}).map(function(i){ return S.pl[i]; }), mot = String(($('plMotivo') || {}).value || '').trim();
   if (!sel.length) return;
   if (!mot) { toast('Escribe el motivo.', 'err'); return; }
-  if (!confirm('¿Descartar ' + sel.length + ' pendiente' + (sel.length > 1 ? 's' : '') + '? Motivo: ' + mot)) return;
+  preguntar('¿Descartar ' + sel.length + ' pendiente' + (sel.length > 1 ? 's' : '') + '?', 'Motivo: ' + mot, { si: 'Descartar', peligro: true }).then(function(si){ if (!si) return null;
   btn.disabled = true;
-  call('pendientes_descartar_lote', { items: sel.map(function(x){ return { id: x.id, version: x.version }; }), motivo: mot, op_id: opId() }).then(function(r){
+  return call('pendientes_descartar_lote', { items: sel.map(function(x){ return { id: x.id, version: x.version }; }), motivo: mot, op_id: opId() }); }).then(function(r){ if (!r) return;
     var n = r.data.hechos.length, s = r.data.saltados.length;
     toast('Descartados: ' + n + (s ? ' · ' + s + ' sin cambiar (ya cerrados o modificados)' : '') + '.');
     abrirPendientesLote();
+  }).catch(function(){ btn.disabled = false; });
+}
+
+/* ───── 1.50: mantenciones por avisar: quién tiene algo vencido o pronto, el mensaje listo y a quién ya se le avisó. No envía nada solo. ───── */
+var MA = { d: null, sel: null };
+function abrirMantAvisar(){
+  return Promise.all([call('mantenciones_avisar', {}), asegurarClientes().catch(function(){})]).then(function(r){ MA.d = r[0].data; pintarMantAvisar(); }).catch(function(){});
+}
+function maFecha(f){ return String(f || '').split('-').reverse().join('-'); }
+function maNum(n){ return Number(n).toLocaleString('es-CL', { useGrouping: 'always' }); }
+function maDias(f){ var n = Math.round((Date.parse(MA.d.hoy + 'T12:00:00Z') - Date.parse(f + 'T12:00:00Z')) / 864e5); return n <= 0 ? 'hoy' : n === 1 ? 'ayer' : 'hace ' + n + ' días'; }
+function maItemHtml(x){ return '<div class="s" style="margin-top:4px"><span class="chip ' + (x.nivel === 2 ? 'bad' : 'warn') + '">' + esc(x.estado) + '</span> <b>' + esc(x.item) + '</b> · ' + esc(x.falta) + (x.item === 'Mantención' || x.item === 'Otro' ? '<br>' + esc(x.descripcion) : '') + '</div>'; }
+function maVehHtml(v, items){
+  return '<div style="margin-top:8px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(v.equipo_id) + '" style="cursor:pointer">' + esc(v.nombre) + (v.patente ? ' · ' + esc(String(v.patente).toUpperCase()) : '') + '</button>' +
+    (v.no_activo ? ' <span class="s">No está marcado como activo.</span>' : '') + (v.trabajo_abierto ? ' <span class="s">Ojo: tiene abierto el ' + esc(v.trabajo_abierto) + '</span>' : '') + items.map(maItemHtml).join('') + '</div>';
+}
+function pintarMantAvisar(){
+  var d = MA.d, pend = d.clientes.filter(function(g){ return g.por_avisar; }), ya = d.clientes.filter(function(g){ return g.equipos.some(function(v){ return v.items.some(function(x){ return x.avisado_en; }); }); });
+  var h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">Mantenciones vencidas o que tocan pronto (30 días, 1.000 km o 25 horas), según la última lectura que tenemos. Nada se envía solo.</p>';
+  h += pend.length ? pend.map(function(g){
+    return '<div class="block"><h3>' + esc(g.cliente) + (g.prueba ? ' <span class="chip">Prueba</span>' : '') + '</h3>' + g.equipos.map(function(v){ var it = v.items.filter(function(x){ return !x.avisado_en; }); return it.length ? maVehHtml(v, it) : ''; }).join('') +
+      '<button class="btn go" type="button" data-act="ma-mensaje" data-id="' + esc(g.cliente_id) + '" style="margin-top:12px">Preparar mensaje</button></div>';
+  }).join('') : '<div class="empty">✅ Nadie por avisar.</div>';
+  if (ya.length) h += '<div class="block"><h3>Ya avisados</h3>' + ya.map(function(g){
+    return g.equipos.map(function(v){ return v.items.filter(function(x){ return x.avisado_en; }).map(function(x){
+      return '<div style="margin-bottom:10px"><b>' + esc(g.cliente) + '</b> · ' + esc(v.nombre) + '<div class="s">' + esc(x.item) + ' · ' + esc(x.estado.toLowerCase()) + ', ' + esc(x.falta) + '</div><div class="inline" style="flex-wrap:wrap;gap:8px"><span class="chip ok">Avisado ' + esc(maDias(x.avisado_en)) + ' (' + esc(maFecha(x.avisado_en)) + ')</span><button class="btn ghost" type="button" data-act="ma-quitar" data-id="' + esc(x.id) + '" style="padding:4px 10px;min-height:0">Quitar marca</button></div></div>';
+    }).join(''); }).join('');
+  }).join('') + '<p class="s" style="margin:0;color:var(--acero)">Salen de aquí al resolver el pendiente. Si le cambias los km, las horas o la fecha, vuelven a la lista de por avisar.</p></div>';
+  if (d.sin_lectura.length) h += '<div class="block"><h3>No se puede saber</h3><p class="s" style="margin:0 0 6px">Falta anotar los km o las horas en algún trabajo del vehículo.</p>' + d.sin_lectura.map(function(x){ return '<div class="s" style="margin-top:4px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(x.equipo_id) + '" style="cursor:pointer">' + esc(x.vehiculo) + '</button> ' + esc(x.cliente) + ' · ' + esc(x.item) + ' · ' + esc(x.estado.toLowerCase()) + '</div>'; }).join('') + '</div>';
+  if (d.solo_trabajo.length) h += '<div class="block"><h3>Anotadas solo en el trabajo</h3><p class="s" style="margin:0 0 6px">La próxima está en el último trabajo, pero no como pendiente de mantención. Créalo en el vehículo para poder avisar y marcar desde aquí.</p>' + d.solo_trabajo.map(function(x){ return '<div class="s" style="margin-top:4px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(x.equipo_id) + '" style="cursor:pointer">' + esc(x.vehiculo) + '</button> ' + esc(x.cliente) + ' · ' + esc(x.trabajo) + ' · ' + esc(x.estado.toLowerCase()) + ', ' + esc(x.falta) + '</div>'; }).join('') + '</div>';
+  abrirHoja('Mantenciones por avisar', h, null, true);
+}
+/** Mensaje sin montos ni patentes. Dice de dónde sale el dato, porque el vehículo puede haber andado más. */
+function mensajeMant(g, nombre){
+  var vs = g.equipos.map(function(v){ return { v: v, it: v.items.filter(function(x){ return !x.avisado_en; }) }; }).filter(function(x){ return x.it.length; });
+  var linea = function(x){
+    var c = [x.km == null ? '' : 'a los ' + maNum(x.km) + ' km', x.horas == null ? '' : 'a las ' + maNum(x.horas) + ' horas', x.fecha ? 'el ' + maFecha(x.fecha) : ''].filter(Boolean);
+    return '• ' + (x.item === 'Otro' ? 'Mantención' : x.item) + ': ' + (x.nivel === 2 ? 'tocaba ' : 'toca ') + c.join(' o ') + (c.length > 1 ? ', lo que ocurra primero' : '') + '.';
+  };
+  var lectura = function(y){
+    var l = [['km', ' km'], ['horas', ' horas']].filter(function(k){ return y.v.uso[k[0]] && y.it.some(function(x){ return x[k[0]] != null; }); }).map(function(k){ var u = y.v.uso[k[0]]; return maNum(u.n) + k[1] + (u.aprox ? '' : ' el ' + maFecha(u.fecha)); });
+    return l.length ? '\n(Última lectura que tenemos: ' + l.join(' y ') + '.)' : '';
+  };
+  return 'Hola' + (nombre ? ' ' + nombre : '') + ', le escribimos de Eisen Garage. Según nuestro registro, ' + (vs.length > 1 ? 'sus vehículos tienen mantención por hacer' : 'a su ' + (vs[0].v.para_mensaje || 'vehículo') + ' le toca mantención') + ':\n\n' +
+    vs.map(function(y){ return (vs.length > 1 ? (y.v.para_mensaje || 'Vehículo') + '\n' : '') + y.it.map(linea).join('\n') + lectura(y); }).join('\n\n') + '\n\n¿Le acomoda que le agendemos una hora?\n\n' + FIRMA_EG;
+}
+function abrirMantMensaje(clienteId){
+  var g = MA.d && MA.d.clientes.filter(function(x){ return x.cliente_id === clienteId; })[0]; if (!g) return;
+  var c = contactoCliente(clienteId), num = waNumero(c && c.telefono), t = mensajeMant(g, c ? (c.tipo === 'Empresa' ? '' : primerNombre(c.nombre)) : g.empresa ? '' : primerNombre(g.cliente)), wa = function(x){ return 'https://wa.me/' + num + '?text=' + encodeURIComponent(x); };
+  MA.sel = []; g.equipos.forEach(function(v){ v.items.forEach(function(x){ if (!x.avisado_en) MA.sel.push({ id: x.id, version: x.version }); }); });
+  abrirHoja('Avisar a ' + g.cliente, '<button class="btn ghost" type="button" data-act="ma-abrir" style="margin-bottom:12px">← Volver a la lista</button><label class="f"><span>Mensaje (puedes corregirlo)</span><textarea class="i" id="maTexto" rows="12">' + esc(t) + '</textarea></label>' +
+    '<div style="display:grid;gap:8px"><button class="btn big go" type="button" data-act="ma-copiar">Copiar mensaje</button><a class="btn big ghost" id="maWa" target="_blank" rel="noopener" style="text-align:center;text-decoration:none" href="' + esc(wa(t)) + '">Abrir WhatsApp con el mensaje</a>' +
+    '<button class="btn big" type="button" data-act="ma-avisado">Ya le avisé</button></div><p class="s" style="color:var(--acero);margin-top:10px">Cuando lo hayas enviado, toca "Ya le avisé" y no vuelve a salir por avisar.</p>', null, true);
+  $('maTexto').addEventListener('input', function(){ $('maWa').href = wa(this.value); });
+}
+function marcarMantAvisado(btn, items, avisado){
+  if (!items || !items.length) return;
+  btn.disabled = true;
+  call('mantencion_avisada', { items: items, avisado: avisado, op_id: opId() }).then(function(r){
+    if (r.data.hechos.length) toast(avisado ? 'Anotado: ya le avisaste.' : 'Marca quitada: vuelve a la lista.');
+    porHacer(true); return abrirMantAvisar();
   }).catch(function(){ btn.disabled = false; });
 }
 
@@ -8165,10 +8396,10 @@ function limpiezaAccion(accion, btn){
   var porTipo = {}; noVan.forEach(function(x){ porTipo[x.tipo] = (porTipo[x.tipo] || 0) + 1; });
   var nota = noVan.length ? '\n\n' + noVan.length + ' no admite' + (noVan.length > 1 ? 'n' : '') + ' esta acción y quedará' + (noVan.length > 1 ? 'n' : '') + ' igual (' + Object.keys(porTipo).map(function(t){ return porTipo[t] + ' ' + t; }).join(', ') + ').' +
     (accion === 'hecho' && porTipo['Captura'] ? '\nLas capturas se procesan con un paquete de IA; si no sirven, descártalas.' : '') + (accion === 'hecho' && porTipo['Pedido'] ? '\nLos pedidos se marcan en Cierre.' : '') : '';
-  if (noVan.length === sel.length) { alert((sel.length === 1 ? 'La línea marcada no admite esta acción' : 'Ninguna de las ' + sel.length + ' marcadas admite esta acción') + nota.replace(/^\n\n[^(]*/, ' ')); return; }
-  if (!confirm(txt + ' ' + (sel.length - noVan.length) + ' línea' + (sel.length - noVan.length > 1 ? 's' : '') + '?' + nota)) return;
+  if (noVan.length === sel.length) { avisar('No se puede', (sel.length === 1 ? 'La línea marcada no admite esta acción' : 'Ninguna de las ' + sel.length + ' marcadas admite esta acción') + nota.replace(/^\n\n[^(]*/, ' ')); return; }
+  preguntar('¿' + txt + ' ' + (sel.length - noVan.length) + ' línea' + (sel.length - noVan.length > 1 ? 's' : '') + '?', nota.trim(), { si: { hecho: 'Marcar hecho', descartar: 'Descartar', posponer: 'Posponer', asignar: 'Asignar' }[accion], peligro: accion === 'descartar' }).then(function(si){ if (!si) return null;
   btn.disabled = true;
-  call('limpieza_lote', body).then(function(r){
+  return call('limpieza_lote', body); }).then(function(r){ if (!r) return;
     var n = r.data.hechos.length, k = r.data.saltados.length;
     toast('Listo: ' + n + (k ? ' · ' + k + ' sin cambiar (ver aviso)' : '') + '.');
     LZ.sel = {}; porHacer(true);
@@ -9207,7 +9438,9 @@ function prepararPortal(btn){
 }
 function pausarPortal(btn){
   var P = S.portal; if (!P) return;
-  if (!confirm('¿Volver el portal a preparación? El cliente deja de verlo al tiro y el enlace actual se corta. Las personas con acceso se conservan: vuelven a entrar cuando lo publiques.')) return;
+  preguntar('¿Volver el portal a preparación?', 'El cliente deja de verlo al tiro y el enlace actual se corta. Las personas con acceso se conservan: vuelven a entrar cuando lo publiques.', { si: 'Volver a preparación', peligro: true }).then(function(si){ if (si) pausarPortalYa(btn, P); });
+}
+function pausarPortalYa(btn, P){
   btn.disabled = true;
   call('portal_pausar', { cliente_id: P.cliente_id, op_id: opId() }).then(function(){ S.clientes = null; toast('Portal en preparación. El cliente ya no lo ve.'); return asegurarClientes(); }).then(function(){ abrirPortal(P.cliente_id); }).catch(function(){ btn.disabled = false; });
 }
@@ -9353,9 +9586,9 @@ function accionDirecto(a, id, el){
   else if (a === 'ed-ver') verDirecto(id, el);
   else if (a === 'ed-enviar') correr('directo_enviar', null, function(r){ hojaMensajeDirecto(r.data); });
   else if (a === 'ed-mensaje') hojaMensajeDirecto(x);
-  else if (a === 'ed-cambiar') { if (confirm('El enlace actual deja de funcionar al tiro y se crea otro con el mismo contenido. ¿Seguir?')) correr('directo_cambiar', null, function(r){ hojaMensajeDirecto(r.data); }); }
-  else if (a === 'ed-renovar') { var n = prompt('¿Por cuántos días más, desde hoy?', String(DIR.d.dias_defecto)); if (n !== null) correr('directo_renovar', { dias: Number(n) }, function(){ toast('Enlace renovado.'); abrirDirectos(cid); }); }
-  else if (a === 'ed-cortar') { if (confirm(x.estado === 'En preparación' ? '¿Descartar ' + x.codigo + '?' : '¿Cortar ' + x.codigo + '? ' + x.para_nombre + ' deja de verlo al tiro.')) correr('directo_cortar', null, function(){ toast(x.estado === 'En preparación' ? 'Descartado.' : 'Enlace cortado.'); abrirDirectos(cid); }); }
+  else if (a === 'ed-cambiar') preguntar('¿Cambiar el enlace?', 'El enlace actual deja de funcionar al tiro y se crea otro con el mismo contenido.', { si: 'Cambiar enlace', peligro: true }).then(function(si){ if (si) correr('directo_cambiar', null, function(r){ hojaMensajeDirecto(r.data); }); });
+  else if (a === 'ed-renovar') pedirDato('¿Por cuántos días más?', 'Se cuentan desde hoy.', { valor: DIR.d.dias_defecto, numero: true, valida: function(v){ return /^\s*[1-9]\d{0,3}\s*$/.test(v) ? '' : 'Escribe solo los días, ej. 7.'; } }, 'Renovar').then(function(n){ if (n !== null) correr('directo_renovar', { dias: Number(n) }, function(){ toast('Enlace renovado.'); abrirDirectos(cid); }); });
+  else if (a === 'ed-cortar') preguntar(x.estado === 'En preparación' ? '¿Descartar ' + x.codigo + '?' : '¿Cortar ' + x.codigo + '?', x.estado === 'En preparación' ? 'Todavía no se había enviado.' : x.para_nombre + ' deja de verlo al tiro.', { si: x.estado === 'En preparación' ? 'Descartar' : 'Cortar', peligro: true }).then(function(si){ if (si) correr('directo_cortar', null, function(){ toast(x.estado === 'En preparación' ? 'Descartado.' : 'Enlace cortado.'); abrirDirectos(cid); }); });
 }
 
 /* ── Presupuestos ── */
@@ -9391,7 +9624,7 @@ function nuevoPresupuesto(titulo){
     var este = PSU.actual;
     // 1.47: el tiempo parte solo al crear uno nuevo. Si ya corría para este trabajo, sigue el mismo; lo contado antes sin presupuesto se suma.
     var mia = miTiempoPs();
-    if (mia && !mia.presupuesto_id) { ponerTiempoPs(mia); pintarTiempoPs(); } else if (puedoContarPs()) iniciarTiempoPs(null, true);
+    if (mia && !mia.presupuesto_id) { ponerTiempoPs(mia); pintarTiempoPs(); } else puedoContarPs().then(function(si){ if (si && PSU.actual === este) iniciarTiempoPs(null, true); });
     call('listar', { tabla: 'SESIONES', filtro: { trabajo_id: tid, actividad: ACT_PRESUPUESTO, presupuesto_id: '' } }).then(function(r){
       if (PSU.actual !== este) return;
       r.data.filter(function(s){ return s.estado === 'Cerrada'; }).forEach(function(s){ if (s.usuario_id !== S.inicio.usuario.id) s.persona = 'Otra persona'; ponerTiempoPs(s); });
@@ -9610,15 +9843,15 @@ function pintarCobrarT(){
   var ya = PSU.items.some(esItemTiempo), t = totalTiempoPs();
   c.innerHTML = ya ? '<span class="s">✓ El tiempo ya está cobrado como ítem. Si cambian los minutos, corrige ese ítem.</span>' : t.minutos ? '<button class="btn" type="button" data-act="pt-cobrar">Cobrar este tiempo</button>' : '';
 }
-/** Un solo reloj por persona: si hay otro corriendo, se pregunta antes de pausarlo. */
+/** Un solo reloj por persona: si hay otro corriendo, se pregunta antes de pausarlo. Devuelve una promesa (1.50). */
 function puedoContarPs(){
   var s = S.inicio.sesion_abierta;
-  if (!s || miTiempoPs()) return true;
-  return confirm('Tienes corriendo el tiempo de: ' + trabajoInfo(s.trabajo_id) + (s.actividad ? ' (' + s.actividad + ')' : '') + '.\n\n¿Lo pauso y empiezo a contar este presupuesto?');
+  if (!s || miTiempoPs()) return Promise.resolve(true);
+  return preguntar('¿Pausar el otro tiempo?', 'Tienes corriendo: ' + trabajoInfo(s.trabajo_id) + (s.actividad ? ' (' + s.actividad + ')' : '') + '.\n\nSe pausa y empieza a contar este presupuesto.', { si: 'Pausar y contar', no: 'Dejarlo como está' });
 }
 function iniciarTiempoPs(btn, yaPregunte){
   var x = PSU.actual, p = x && x.presupuesto; if (!p) return Promise.resolve();
-  if (!yaPregunte && !puedoContarPs()) return Promise.resolve();
+  if (!yaPregunte) return puedoContarPs().then(function(si){ return si && PSU.actual === x ? iniciarTiempoPs(btn, true) : undefined; });
   if (btn) btn.disabled = true;
   var d = { trabajo_id: p.trabajo_id, actividad: ACT_PRESUPUESTO, dispositivo: dispositivo(), cerrar_abierta: !!S.inicio.sesion_abierta, op_id: opId() };
   if (p.id) d.presupuesto_id = p.id;
@@ -9648,8 +9881,12 @@ function detenerTiempoPs(termina, btn){
 function minutosDe(txt){ var v = String(txt == null ? '' : txt).trim(); return /^\d{1,4}$/.test(v) ? Number(v) : null; }
 function corregirTiempoPs(id){
   var s = PSU.tiempo.filter(function(x){ return x.id === id; })[0]; if (!s) return;
-  var v = prompt('¿Cuántos minutos fueron en realidad? (0 = no contar)', String(Number(s.duracion_min) || 0)); if (v === null) return;
-  var m = minutosDe(v); if (m === null) { toast('Escribe solo los minutos, ej. 45.', 'err'); return; }
+  pedirDato('¿Cuántos minutos fueron en realidad?', '0 = no contar.', { valor: Number(s.duracion_min) || 0, numero: true, valida: function(v){
+    var m = minutosDe(v); if (m === null) return 'Escribe solo los minutos, ej. 45.';
+    return s.inicio && Date.parse(s.inicio) + m * 60000 > Date.now() ? 'Con esos minutos terminaría en el futuro. Si empezaste antes, usa «Agregar minutos a mano».' : '';
+  } }, 'Corregir').then(function(v){ if (v !== null) guardarTiempoPs(s, minutosDe(v)); });
+}
+function guardarTiempoPs(s, m){
   if (m === Number(s.duracion_min)) return;
   var c = {};
   if (s.inicio) {
@@ -9662,8 +9899,10 @@ function corregirTiempoPs(id){
     .then(function(r){ ponerTiempoPs(r.data); pintarTiempoPs(); toast('Corregido: ' + fmtMin(r.data.duracion_min) + '.'); }).catch(function(){});
 }
 function agregarTiempoPs(){
-  var p = PSU.actual.presupuesto, v = prompt('¿Cuántos minutos agrego a este presupuesto?', ''); if (v === null) return;
-  var m = minutosDe(v); if (!m) { toast('Escribe solo los minutos, ej. 45.', 'err'); return; }
+  var p = PSU.actual.presupuesto;
+  pedirDato('¿Cuántos minutos agrego?', 'Se suman al tiempo de este presupuesto.', { valor: '', numero: true, valida: function(v){ return minutosDe(v) ? '' : 'Escribe solo los minutos, ej. 45.'; } }, 'Agregar').then(function(v){ if (v !== null) sumarTiempoPs(p, minutosDe(v)); });
+}
+function sumarTiempoPs(p, m){
   call('sesion_posterior', { trabajo_id: p.trabajo_id, presupuesto_id: p.id, actividad: ACT_PRESUPUESTO, duracion_min: m, fecha: hoyLocal(), precision: 'Estimada', op_id: opId() })
     .then(function(r){ ponerTiempoPs(r.data); pintarTiempoPs(); toast('Agregado: ' + fmtMin(m) + '.'); }).catch(function(){});
 }
@@ -9941,11 +10180,12 @@ function cierrePedidosLote(peds){
   $('ciPedTodos').addEventListener('change', function(){ var v = this.checked; cbs.forEach(function(c){ c.checked = v; }); act(); });
   btns.forEach(function(b){ b.addEventListener('click', function(){
     var lista = sel(), accion = b.getAttribute('data-pl'); if (!lista.length) return;
-    var txt = { instalado: 'marcar como recibidos e instalados / entregados', recibido: 'marcar como recibidos (quedan en inventario)', cancelar: 'cancelar' }[accion];
     if (lista.length > 100) { toast('Máximo 100 pedidos por vez: marcaste ' + lista.length + '. Desmarca algunos.', 'err'); return; } // 1.43 (I3)
-    if (!confirm('¿' + txt.charAt(0).toUpperCase() + txt.slice(1) + ' ' + lista.length + ' pedido(s)?\n' + lista.map(function(x){ return x.codigo + ' · ' + x.articulo; }).slice(0, 12).join('\n'))) return;
+    var quePed = lista.length + (lista.length > 1 ? ' pedidos' : ' pedido');
+    preguntar({ instalado: '¿Marcar ' + quePed + ' como instalado' + (lista.length > 1 ? 's' : '') + ' o entregado' + (lista.length > 1 ? 's' : '') + '?', recibido: '¿Marcar ' + quePed + ' como recibido' + (lista.length > 1 ? 's' : '') + '? Queda' + (lista.length > 1 ? 'n' : '') + ' en inventario.', cancelar: '¿Cancelar ' + quePed + '?' }[accion],
+      lista.map(function(x){ return x.codigo + ' · ' + x.articulo; }).slice(0, 12).join('\n') + (lista.length > 12 ? '\n… y ' + (lista.length - 12) + ' más' : ''), { si: accion === 'cancelar' ? 'Cancelar pedidos' : 'Marcar', no: accion === 'cancelar' ? 'No, volver' : 'Cancelar', peligro: accion === 'cancelar' }).then(function(si){ if (!si) return null;
     btns.forEach(function(x){ x.disabled = true; }); b.textContent = 'Guardando…';
-    call('pedidos_lote', { accion: accion, items: lista.map(function(x){ return { id: x.pedido_id, version: x.version }; }), op_id: opId() }).then(function(r){
+    return call('pedidos_lote', { accion: accion, items: lista.map(function(x){ return { id: x.pedido_id, version: x.version }; }), op_id: opId() }); }).then(function(r){ if (!r) return;
       toast(r.data.hechos.length + ' pedido(s) listos.' + (r.data.saltados.length ? ' ' + r.data.saltados.length + ' saltado(s).' : ''));
       PORHACER.f = 0; renderCierre();
     }).catch(function(){ renderCierre(); });
@@ -9987,7 +10227,10 @@ function renderRevisar(){
 function revisarLote(btn){
   var d = btn.getAttribute('data-d'), sel = Object.keys(S.revSel || {}).map(function(i){ return S.rev[i]; });
   if (!sel.length) return;
-  if (d === 'Rechazado' && !confirm('¿Rechazar ' + sel.length + ' aporte' + (sel.length > 1 ? 's' : '') + '? Quedan guardados como rechazados y no se usan.')) return;
+  if (d !== 'Rechazado') { revisarLoteYa(d, sel); return; }
+  preguntar('¿Rechazar ' + sel.length + ' aporte' + (sel.length > 1 ? 's' : '') + '?', 'Quedan guardados como rechazados y no se usan.', { si: 'Rechazar', peligro: true }).then(function(si){ if (si) revisarLoteYa(d, sel); });
+}
+function revisarLoteYa(d, sel){
   document.querySelectorAll('[data-act="rev-lote"]').forEach(function(b){ b.disabled = true; });
   call('aporte_revisar_lote', { decision: d, items: sel.map(function(x){ return { tabla: x.tabla, id: x.id, version: x.version }; }), op_id: opId() }).then(function(r){
     var n = r.data.hechos.length, s = r.data.saltados.length;
@@ -10418,7 +10661,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'po-ver') verComoCliente(id, el);
   else if (a.indexOf('ed-') === 0) accionDirecto(a, id, el);
   else if (a === 'ps-directo') { var pd = PSU.actual.presupuesto; abrirDirectos(pd.cliente_id, function(){ formDirecto({ presupuesto_id: pd.id }); }).catch(function(){}); }
-  else if (a === 'po-copiar') { var u = el.getAttribute('data-url'); (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(u) : Promise.reject()).then(function(){ toast('Enlace copiado.'); }).catch(function(){ prompt('Copia el enlace:', u); }); }
+  else if (a === 'po-copiar') { var u = el.getAttribute('data-url'); (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(u) : Promise.reject()).then(function(){ toast('Enlace copiado.'); }).catch(function(){ dlgAbrir({ titulo: 'Copia el enlace', texto: 'El navegador no dejó copiarlo solo. Mantén apretado el texto y elige Copiar.', campo: { valor: u, soloLeer: true }, si: 'Listo', solo: true }); }); }
   else if (a === 'po-publicar') publicarPortal(el);
   else if (a === 'po-borrador') verComoCliente(id, el, Object.assign({ borrador: true }, opcionesPortal())); // 1.48
   else if (a === 'po-preparar') prepararPortal(el);
@@ -10437,11 +10680,16 @@ document.addEventListener('click', function(ev){
   else if (a === 'po-editar') abrirEditorPortal();
   else if (a === 'pe-volver') { var pev = PE; quitarEditorPortal(); if (pev) abrirPortal(pev.cliente_id, pev.opc); }
   else if (a === 'pe-refrescar') refrescarEditor();
-  else if (a === 'pe-publicar') { if (PE && confirm('¿Publicar el portal como lo ves aquí? El cliente lo verá al tiro.')) publicarPortal(el, PE.opc); }
+  else if (a === 'pe-publicar') { if (PE) { var peP = PE; preguntar('¿Publicar el portal como lo ves aquí?', 'El cliente lo verá al tiro.', { si: 'Publicar' }).then(function(si){ if (si && PE === peP) publicarPortal(el, peP.opc); }); } }
   else if (a === 'pe-guardar') guardarDesdePortal(el);
   else if (a === 'sol-vehiculo') abrirSolVehiculo(id);
   else if (a === 'sol-vehiculo-ok') crearSolVehiculo(id, el);
   else if (a === 'sol-hecho') abrirSolHecho(id);
+  else if (a === 'ma-abrir') abrirMantAvisar();
+  else if (a === 'ma-mensaje') abrirMantMensaje(id);
+  else if (a === 'ma-copiar') copiarTexto($('maTexto').value, 'Mensaje copiado.');
+  else if (a === 'ma-avisado') marcarMantAvisado(el, MA.sel, true);
+  else if (a === 'ma-quitar') { var maV = null; MA.d.clientes.forEach(function(g){ g.equipos.forEach(function(v){ v.items.forEach(function(x){ if (x.id === id) maV = x; }); }); }); if (maV) marcarMantAvisado(el, [{ id: maV.id, version: maV.version }], false); }
   else if (a === 'sol-hecho-ok') confirmarSolHecho(id, el);
   else if (a === 'po-revocar') abrirRevocarPortal();
   else if (a === 'po-revocar-ok') { var pm = $('prMotivo').value.trim(); if (!pm) { toast('Indica el motivo.', 'err'); return; } el.disabled = true; call('portal_revocar', { cliente_id: S.portal.cliente_id, motivo: pm, op_id: opId() }).then(function(){ toast('Portal revocado.'); abrirPortal(S.portal.cliente_id); }).catch(function(){ el.disabled = false; }); }
