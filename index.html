@@ -249,6 +249,8 @@ var CONTRACT = {
     estado_recordatorio: ['Pendiente', 'Hecho', 'Descartado'],
     destino_captura: ['Taller', 'Cliente', 'Personal', 'Por definir'],
     tipo_monto: ['A cobrar', 'Costo real', 'Por definir'],
+    movimiento_captura: ['El cliente me pagó', 'Yo pagué', 'Le devolví al cliente', 'Me devolvió el proveedor'],
+    motivo_captura: ['Cotización aprobada', 'Trabajo terminado', 'Abono o anticipo', 'Repuestos por encargo', 'Saldo pendiente', 'Repuestos para un cliente', 'Gasto del taller', 'Servicio externo', 'Otro', 'No sé'],
     pago_familia: ['Yo', 'Mamá'],
     documento_gasto: ['Factura', 'Boleta', 'Sin documento', 'Otro'],
     categoria_gasto: ['Insumos', 'Herramientas', 'Repuestos para stock', 'Arriendo', 'Servicios básicos', 'Combustible', 'Mantención del local', 'Transporte y envíos', 'Publicidad', 'Honorarios', 'Software y suscripciones', 'Otro'],
@@ -969,7 +971,13 @@ var CONTRACT = {
         { k: 'corte', t: 'bool', calc: true, d: 'Sí = esta fila es un corte de cuentas con mamá (no un movimiento).' },
         { k: 'equipo_id', t: 'ref', ref: 'EQUIPOS', d: '1.39: vehículo o máquina de la captura (sale de la patente del nombre del archivo o del trabajo).' },
         { k: 'archivado_en', t: 'datetime', calc: true, d: '1.39: cuándo se movió el archivo a "Archivo EG" (cuenta consolidada).' },
-        { k: 'archivo_carpeta', t: 'text', calc: true, d: '1.39: carpeta del Archivo EG donde quedó (cliente / vehículo, Facturas, Taller o Personal).' }
+        { k: 'archivo_carpeta', t: 'text', calc: true, d: '1.39: carpeta del Archivo EG donde quedó (cliente / vehículo, Facturas, Taller o Personal).' },
+        { k: 'movimiento', t: 'enum', e: 'movimiento_captura', d: '1.53: transferencia: quién pagó a quién.' },
+        { k: 'motivo', t: 'enum', e: 'motivo_captura', d: '1.53: por qué se pagó o devolvió.' },
+        { k: 'fecha_doc', t: 'date', d: '1.53: fecha del pago o del documento (no la de la captura).' },
+        { k: 'contraparte', t: 'text', d: '1.53: a quién se le pagó o de quién viene (proveedor o pagador). Solo el nombre.' },
+        { k: 'folio', t: 'text', d: '1.53: folio de la factura o número de la cotización.' },
+        { k: 'pago_id', t: 'ref', ref: 'PAGOS', calc: true, d: '1.53: pago (MV) registrado desde esta captura. Lo llena "Registrar este pago"; se borra si ese pago se anula.' }
       ]
     },
 
@@ -1843,6 +1851,8 @@ var RULES_ = {
     },
     anular: function (ctx, row) {
       if (activeRows_(ctx, 'IMPUTACIONES').some(function (i) { return i.pago_id === row.id; })) fail_('IMPUTADO', 'Tiene imputaciones: anúlalas primero.');
+      // 1.53: la captura de donde salió vuelve a quedar pendiente, para registrarla bien.
+      activeRows_(ctx, 'CAPTURAS').forEach(function (c) { if (c.pago_id === row.id) sysUpdate_(ctx, 'CAPTURAS', c.id, { pago_id: '', estado: 'Asignada' }, 'Se anuló su pago ' + row.codigo); });
     }
   },
 
@@ -2030,6 +2040,15 @@ var RULES_ = {
     before: function (ctx, row, prev, w) {
       ['monto', 'monto_mio', 'monto_mama'].forEach(function (k) { if (!isEmpty_(row[k]) && Number(row[k]) < 0) fail_('VALOR_INVALIDO', 'Los montos no pueden ser negativos.'); });
       if (isEmpty_(row.estado)) row.estado = 'Nueva';
+      // 1.53: con su pago ya registrado, la captura no cambia de cliente, estado ni sentido (el pago quedaría sin su comprobante).
+      if (prev && !isEmpty_(prev.pago_id) && row.pago_id === prev.pago_id && ['cliente_id', 'estado', 'movimiento', 'destino'].some(function (k) { return String(prev[k]) !== String(row[k]); })) {
+        var pgC = capturaPagoVigente_(ctx, prev);
+        if (pgC) fail_('PAGO_REGISTRADO', 'De ' + prev.codigo + ' ya se registró el pago ' + pgC.codigo + '. Si está malo, anula ese pago y la captura queda libre.');
+      }
+      if (!isEmpty_(row.movimiento)) {
+        if (row.destino === 'Personal') fail_('VALOR_INVALIDO', 'Lo personal no lleva "quién pagó a quién" del taller: usa Yo o Mamá.');
+        if ((row.movimiento === CAPTURA_PAGO_RECIBIDO || row.movimiento === 'Le devolví al cliente') && (isEmpty_(row.destino) || row.destino === 'Por definir')) row.destino = 'Cliente';
+      }
       if (row.destino !== 'Personal' && (!isEmpty_(row.pago_por) || !isEmpty_(row.monto_mio) || !isEmpty_(row.monto_mama))) fail_('VALOR_INVALIDO', 'Pagó, monto mío y monto de mamá son solo para destino Personal.');
       if (row.destino === 'Personal' && (!isEmpty_(row.cliente_id) || !isEmpty_(row.trabajo_id) || !isEmpty_(row.equipo_id))) fail_('VALOR_INVALIDO', 'Lo personal no se asigna a un cliente, vehículo ni trabajo.');
       if (!isEmpty_(row.trabajo_id)) {
@@ -2091,6 +2110,8 @@ var RULES_ = {
     },
     anular: function (ctx, row) {
       if (!isEmpty_(row.familia_corte) || row.corte === true) fail_('CORTE_CERRADO', 'Está en un corte de cuentas con mamá: no se anula. Registra un ajuste nuevo.');
+      var pgA = capturaPagoVigente_(ctx, row);
+      if (pgA) fail_('EN_USO', 'Esta captura es el comprobante del pago ' + pgA.codigo + ': anula ese pago antes.');
       var ga = activeRows_(ctx, 'GASTOS').filter(function (g) { return g.captura_id === row.id; })[0];
       if (ga) fail_('EN_USO', 'Esta captura está en el gasto ' + ga.codigo + ': anula ese gasto antes.');
     }
@@ -6267,7 +6288,7 @@ function paqueteResolver_(ctx, obj, ids, n) {
 function paqueteBuscar_(ctx, tabla, buscar, n) {
   var cols = colMap_(tabla);
   Object.keys(buscar).forEach(function (k) { if (!cols[k] && k !== 'codigo') fail_('PAQUETE', n + ': ' + tabla + ' no tiene la columna "' + k + '" para buscar.'); });
-  return activeRows_(ctx, tabla).filter(function (r) {
+  var hall = activeRows_(ctx, tabla).filter(function (r) {
     return Object.keys(buscar).every(function (k) {
       var want = buscar[k], have = r[k];
       if (isEmpty_(want)) return isEmpty_(have);
@@ -6278,6 +6299,9 @@ function paqueteBuscar_(ctx, tabla, buscar, n) {
       return normTxt_(have) === normTxt_(want);
     });
   });
+  // 1.53: TR-0001 y EG-TR-0001 son registros distintos: si uno calza exacto, es ese.
+  var exacto = hall.length > 1 && !isEmpty_(buscar.codigo) ? hall.filter(function (r) { return String(r.codigo) === String(buscar.codigo); }) : [];
+  return exacto.length ? exacto : hall;
 }
 
 /** Etiqueta corta para la vista previa. */
@@ -6675,7 +6699,7 @@ function capturaCrear_(ctx, p, archivo) {
   if (!archivo && isEmpty_(c.texto) && isEmpty_(c.url)) fail_('REQUERIDO', 'La captura está vacía: escribe una nota, un enlace o adjunta un archivo.');
   var datos = { fecha: isEmpty_(c.fecha) ? now_(ctx) : c.fecha, tipo: c.tipo, titulo: c.titulo || '', texto: c.texto || '', url: c.url || '', origen: c.origen || '', estado: ctx._notaRapida ? 'Procesada' : 'Nueva', notas: c.notas || '' };
   // 1.13: para qué es (Taller, Cliente, Personal) y montos.
-  ['destino', 'monto', 'monto_tipo', 'pago_por', 'monto_mio', 'monto_mama', 'cliente_id', 'trabajo_id', 'equipo_id'].forEach(function (k) { if (!isEmpty_(c[k])) datos[k] = c[k]; });
+  ['destino', 'monto', 'monto_tipo', 'pago_por', 'monto_mio', 'monto_mama', 'cliente_id', 'trabajo_id', 'equipo_id', 'movimiento', 'motivo', 'fecha_doc', 'contraparte', 'folio'].forEach(function (k) { if (!isEmpty_(c[k])) datos[k] = c[k]; });
   // 1.39: un archivo de Drive se registra una sola vez (lo puede encontrar la revisión de la carpeta y también la app).
   if (archivo) {
     var ya = activeRows_(ctx, 'CAPTURAS').filter(function (x) { return x.archivo_id === archivo.id; })[0];
@@ -6714,11 +6738,11 @@ function capturaYaRegistrada_(ctx, ya, c) {
     if (generico(ya.tipo) && !generico(c.tipo)) cambios.tipo = c.tipo;
     else if (!generico(c.tipo)) choques.push('tipo (' + ya.tipo + ' / ' + c.tipo + ')');
   }
-  ['destino', 'cliente_id', 'equipo_id', 'trabajo_id', 'monto', 'monto_tipo', 'pago_por', 'monto_mio', 'monto_mama', 'titulo', 'texto', 'url'].forEach(function (k) {
+  ['destino', 'cliente_id', 'equipo_id', 'trabajo_id', 'monto', 'monto_tipo', 'pago_por', 'monto_mio', 'monto_mama', 'movimiento', 'motivo', 'fecha_doc', 'folio', 'contraparte', 'titulo', 'texto', 'url'].forEach(function (k) {
     if (isEmpty_(c[k])) return;
     var vacio = isEmpty_(ya[k]) || (k === 'destino' && ya[k] === 'Por definir') || (k === 'titulo' && String(ya[k]) === String(ya.archivo_nombre || ''));
     if (vacio) cambios[k] = c[k];
-    else if (String(ya[k]) !== String(c[k]) && ['titulo', 'texto', 'url'].indexOf(k) < 0) choques.push(k.replace('_id', '').replace('_', ' '));
+    else if (String(ya[k]) !== String(c[k]) && ['titulo', 'texto', 'url', 'contraparte'].indexOf(k) < 0) choques.push(k.replace('_id', '').replace('_', ' '));
   });
   var cap = ya, w = [];
   if (choques.length) {
@@ -6801,7 +6825,7 @@ function capturaEsFactura_(ctx, c) {
 function capturaConsolidadaDesde_(ctx, c) {
   if (c.estado !== 'Procesada') return null;
   if (c.destino === 'Personal' && c.corte !== true && isEmpty_(c.familia_corte)) return null;
-  if (c.destino !== 'Personal' && isEmpty_(c.paquete_id)) return null;
+  if (c.destino !== 'Personal' && isEmpty_(c.paquete_id) && !capturaPagoVigente_(ctx, c)) return null;
   var desde = toMs_(c.editado_en || c.creado_en);
   if (!isEmpty_(c.trabajo_id)) {
     var t = getRow_(ctx, 'TRABAJOS', c.trabajo_id);
@@ -7026,9 +7050,14 @@ function capturasPendientesTexto_(ctx) {
     var cli = c.cliente_id ? getRow_(ctx, 'CLIENTES', c.cliente_id) : null, tr = c.trabajo_id ? getRow_(ctx, 'TRABAJOS', c.trabajo_id) : null;
     L.push('## ' + c.codigo + ' · ' + c.tipo + ' · ' + localDate_(c.fecha) + ' ' + localHM_(c.fecha) + ' (hora de Chile) · ' + c.estado);
     if (c.titulo) L.push('- Título: ' + celda(c.titulo, 200));
-    L.push('- Destino: ' + (c.destino || 'Por definir') + (c.monto !== '' && c.monto !== null && c.monto !== undefined ? ' · monto ' + pesos(c.monto) + ' (' + (c.monto_tipo || 'Por definir') + ')' : ''));
+    L.push('- Destino: ' + (c.destino || 'Por definir') + (c.monto !== '' && c.monto !== null && c.monto !== undefined ? ' · monto ' + pesos(c.monto) + (c.movimiento && !c.monto_tipo ? '' : ' (' + (c.monto_tipo || 'Por definir') + ')') : ''));
+    if (c.movimiento) L.push('- Qué pasó: ' + c.movimiento + (c.motivo ? ' · ' + c.motivo : '') + (c.movimiento === CAPTURA_PAGO_RECIBIDO ? ' → Víctor lo puede registrar con "Registrar este pago" en la app: antes de armar un PAGO, pregúntale.' : ''));
+    if (c.fecha_doc) L.push('- Fecha del pago o documento: ' + c.fecha_doc);
+    if (c.contraparte || c.folio) L.push('- ' + [c.contraparte ? 'Proveedor o pagador: ' + celda(c.contraparte, 100) : '', c.folio ? 'Folio o N°: ' + celda(c.folio, 40) : ''].filter(Boolean).join(' · '));
     if (c.destino === 'Personal') L.push('- Personal (cuentas con mamá): pagó ' + (c.pago_por || '¿?') + ' · mío ' + (pesos(c.monto_mio) || '¿?') + ' · de mamá ' + (pesos(c.monto_mama) || '¿?') + ' → falta completar (paquete "editar" no aplica: pide a Víctor completarlo en la app).');
     if (cli) L.push('- Cliente: ' + cli.codigo + ' ' + celda(cli.nombre, 100));
+    var eqC = c.equipo_id ? getRow_(ctx, 'EQUIPOS', c.equipo_id) : null;
+    if (eqC) L.push('- Vehículo: ' + eqC.codigo + ' ' + celda(eqC.nombre_corto, 60));
     if (tr) L.push('- Trabajo: ' + tr.codigo + ' ' + celda(tr.descripcion, 120));
     if (c.texto) L.push('- Nota: ' + celda(c.texto, 2000));
     if (c.url) L.push('- Enlace: ' + c.url);
@@ -7037,6 +7066,138 @@ function capturasPendientesTexto_(ctx) {
   });
   L.push(ps.length + ' captura(s) pendiente(s).');
   return L.join('\n') + '\n';
+}
+
+/* ───────── 1.53: transferencias desde EG Captura ─────────
+ * EG Captura pregunta quién pagó y por qué. Con el cliente elegido, el servidor le muestra sus vehículos, trabajos y lo que debe
+ * (nada queda guardado en el celular). El pago se registra en EG Registro, después de revisar a qué cobros va.
+ */
+var CAPTURA_PAGO_RECIBIDO = 'El cliente me pagó';
+/** Pago vigente que salió de esta captura (null si no hay o si se anuló). */
+function capturaPagoVigente_(ctx, c) {
+  if (isEmpty_(c.pago_id)) return null;
+  var pg = getRow_(ctx, 'PAGOS', c.pago_id);
+  return pg && pg.anulado !== true ? pg : null;
+}
+/** Cobros del taller con saldo por cubrir (los mismos cálculos del control económico). */
+function cobrosPorCubrir_(ctx, cid) {
+  var ce = vistaControlEconomico_(ctx, { cliente_id: cid }).data, sinMonto = [], l = [];
+  ce.conceptos.forEach(function (x) {
+    if (x.aportante !== 'Taller' || x.etapa === 'Anulado') return;
+    if (x.monto === null) { if (x.cuenta_como_venta) sinMonto.push(x.codigo); return; }
+    if (!(x.monto - x.imputado > 0)) return;
+    var c = getRow_(ctx, 'CONCEPTOS', x.concepto_id), t = isEmpty_(c.trabajo_id) ? null : getRow_(ctx, 'TRABAJOS', c.trabajo_id);
+    l.push({ concepto_id: x.concepto_id, codigo: x.codigo, descripcion: segCorto_(x.descripcion, 90), etapa: x.etapa, confirmado: x.cuenta_como_venta, monto: x.monto, falta: x.monto - x.imputado, mas_iva: c.iva === 'Más IVA', trabajo_id: t ? t.id : '', trabajo: t ? t.codigo + ' · ' + segCorto_(t.descripcion, 70) : '' });
+  });
+  return { cobros: l, sin_monto: sinMonto, estado: ce.estado };
+}
+/** Para EG Captura: vehículos y trabajos del cliente, y lo que tiene pendiente para reconocer a qué corresponde una transferencia. */
+function capturaSugerencias_(ctx, p) {
+  requireAdmin_(ctx);
+  if (isEmpty_(p.cliente_id)) fail_('REQUERIDO', 'Indica el cliente.');
+  var cid = mustGet_(ctx, 'CLIENTES', p.cliente_id, 'Cliente').id, mio = function (x) { return x.cliente_id === cid; };
+  var equipos = activeRows_(ctx, 'EQUIPOS').filter(mio).map(function (e) { return { id: e.id, nombre: (e.nombre_corto || e.codigo) + (e.patente && normPlate_(e.nombre_corto).indexOf(normPlate_(e.patente)) < 0 ? ' · ' + e.patente : '') }; });
+  var trabajos = activeRows_(ctx, 'TRABAJOS').filter(function (t) { return mio(t) && t.estado_comercial !== 'Anulado'; }).map(function (t) {
+    return { id: t.id, codigo: t.codigo, texto: segCorto_(t.descripcion, 60), equipo_id: t.equipo_id || '', fecha: segFecha_(t.fecha_fin || t.fecha_inicio || t.prog_desde || t.creado_en) };
+  }).sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0; }).slice(0, 30);
+  var pss = activeRows_(ctx, 'PRESUPUESTOS').filter(mio), porTr = {}, pend = [], suma = 0, iva = ivaPct_(ctx);
+  cobrosPorCubrir_(ctx, cid).cobros.forEach(function (x) {
+    if (!x.confirmado) return;
+    var g = porTr['=' + x.trabajo_id];
+    if (!g) {
+      var t = x.trabajo_id ? getRow_(ctx, 'TRABAJOS', x.trabajo_id) : null, ps = t ? pss.filter(function (y) { return y.trabajo_id === t.id && y.estado === 'Autorizado'; })[0] : null;
+      g = porTr['=' + x.trabajo_id] = { texto: ps ? ps.codigo + ' · ' + segCorto_(ps.titulo, 60) : x.trabajo || x.descripcion, monto: 0, trabajo_id: x.trabajo_id, equipo_id: t ? t.equipo_id || '' : '', motivo: ps ? 'Cotización aprobada' : t && t.estado_ejecucion === 'Ejecutado' ? 'Trabajo terminado' : '', mas_iva: false };
+      pend.push(g);
+    }
+    g.monto += x.falta; suma += x.falta; if (x.mas_iva) g.mas_iva = true;
+  });
+  if (pend.length > 1) pend.push({ texto: 'Todo lo pendiente', monto: suma, trabajo_id: '', equipo_id: '', motivo: 'Saldo pendiente', mas_iva: pend.some(function (g) { return g.mas_iva; }) });
+  // Publicados sin confirmar: el cliente a veces paga antes de responder.
+  pss.filter(function (y) { return y.estado === 'Publicado'; }).forEach(function (ps) {
+    var tot = presupuestoTotales_(presupuestoItems_(ctx, ps), iva), r = presupuestoResumen_(ps), m = (tot.necesario.total || tot.opcional.total) + (r ? r.fondo + (r.saldo || 0) : 0);
+    if (m > 0) pend.push({ texto: ps.codigo + ' · ' + segCorto_(ps.titulo, 60), monto: m, desde: tot.necesario.desde === true || !tot.necesario.total, trabajo_id: ps.trabajo_id, equipo_id: ps.equipo_id || '', motivo: 'Cotización aprobada', sin_confirmar: true, mas_iva: false });
+  });
+  return { data: { cliente_id: cid, equipos: equipos, trabajos: trabajos, pendientes: pend }, warnings: [] };
+}
+/** Reparto propuesto solo cuando el monto lo deja claro; si hay dos posibilidades, no elige. */
+function repartoSugerido_(cobros, monto, trabajoId) {
+  var con = cobros.filter(function (x) { return x.confirmado; }), falta = function (l) { return sumBy_(l, 'falta'); }, grupos = {};
+  var arma = function (l) { return l.map(function (x) { return { concepto_id: x.concepto_id, monto: x.falta }; }); };
+  if (!con.length || !(monto > 0)) return [];
+  con.forEach(function (x) { (grupos[x.trabajo_id] = grupos[x.trabajo_id] || []).push(x); });
+  if (trabajoId && grupos[trabajoId] && falta(grupos[trabajoId]) === monto) return arma(grupos[trabajoId]);
+  var ig = Object.keys(grupos).filter(function (k) { return falta(grupos[k]) === monto; });
+  if (ig.length === 1) return arma(grupos[ig[0]]);
+  if (ig.length > 1) return [];
+  if (falta(con) <= monto) return arma(con);
+  var uno = con.filter(function (x) { return x.falta === monto; });
+  return uno.length === 1 ? arma(uno) : [];
+}
+function pagosIguales_(ctx, cid, monto) { return activeRows_(ctx, 'PAGOS').filter(function (x) { return x.cliente_id === cid && Number(x.monto) === Number(monto); }); }
+function capturaPagoRevisar_(ctx, p) {
+  var c = mustGet_(ctx, 'CAPTURAS', p.captura_id, 'Captura');
+  if (c.anulado === true) fail_('ANULADO', 'La captura ' + c.codigo + ' está anulada.');
+  var ya = capturaPagoVigente_(ctx, c);
+  if (ya) fail_('PAGO_REGISTRADO', c.codigo + ' ya se registró como el pago ' + ya.codigo + '.');
+  if (c.estado === 'Procesada' || c.estado === 'Descartada') fail_('CAPTURA_CERRADA', 'La captura ' + c.codigo + ' ya está ' + c.estado.toLowerCase() + '.');
+  if (c.movimiento !== CAPTURA_PAGO_RECIBIDO) fail_('VALOR_INVALIDO', 'La captura ' + c.codigo + ' no dice "' + CAPTURA_PAGO_RECIBIDO + '". Corrígela en "Asignar / editar".');
+  if (isEmpty_(c.cliente_id)) fail_('REQUERIDO', 'A la captura ' + c.codigo + ' le falta el cliente. Elígelo en "Asignar / editar".');
+  return c;
+}
+/** Lo que se revisa antes de registrar el pago. No escribe. */
+function capturaPagoDatos_(ctx, p) {
+  requireAdmin_(ctx);
+  var c = capturaPagoRevisar_(ctx, p), cub = cobrosPorCubrir_(ctx, c.cliente_id), monto = Number(c.monto) || 0;
+  // Los del mismo monto se comparan en pantalla con el monto que se escriba: se mandan todos los pagos del cliente (solo código, fecha y monto).
+  var pagos = activeRows_(ctx, 'PAGOS').filter(function (x) { return x.cliente_id === c.cliente_id; }).map(function (x) { return { codigo: x.codigo, fecha: x.fecha, monto: Number(x.monto) }; });
+  return { data: {
+    captura: { id: c.id, codigo: c.codigo, version: c.version, titulo: c.titulo || '', texto: c.texto || '', motivo: c.motivo || '', monto: isEmpty_(c.monto) ? null : monto, fecha: c.fecha_doc || localDate_(c.fecha), fecha_anotada: !isEmpty_(c.fecha_doc), pagador: c.contraparte || '', archivo_url: c.archivo_url || '' },
+    cliente: { id: c.cliente_id, nombre: (getRow_(ctx, 'CLIENTES', c.cliente_id) || {}).nombre || '' },
+    hoy: today_(ctx), cobros: cub.cobros, sin_monto: cub.sin_monto, reparto: repartoSugerido_(cub.cobros, monto, c.trabajo_id), pagos: pagos
+  }, warnings: [] };
+}
+/** Registra el pago, lo reparte y cierra la captura: todo junto o nada. */
+function capturaRegistrarPago_(ctx, p) {
+  requireAdmin_(ctx);
+  var c0 = mustGet_(ctx, 'CAPTURAS', p.captura_id, 'Captura'), ya = capturaPagoVigente_(ctx, c0);
+  if (ya && ya.op_id === p.op_id) return { data: { pago: ya.codigo, captura: c0.codigo, pagados: [], a_favor: 0 }, warnings: [], duplicate: true };
+  var c = capturaPagoRevisar_(ctx, p), monto = p.monto, fecha = String(p.fecha || ''), w = [];
+  if (!(typeof monto === 'number' && monto > 0 && Math.floor(monto) === monto)) fail_('VALOR_INVALIDO', 'El monto debe ser en pesos enteros, mayor que cero.');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) fail_('REQUERIDO', 'Indica la fecha del pago.');
+  if (fecha > today_(ctx)) fail_('VALOR_INVALIDO', 'La fecha del pago no puede ser futura.');
+  var imps = Array.isArray(p.imputaciones) ? p.imputaciones : [], vistos = {}, suma = 0;
+  imps.forEach(function (i) {
+    if (!i || !(typeof i.monto === 'number' && i.monto > 0 && Math.floor(i.monto) === i.monto)) fail_('VALOR_INVALIDO', 'Cada cobro marcado necesita un monto en pesos enteros.');
+    if (vistos[i.concepto_id]) fail_('VALOR_INVALIDO', 'Un cobro está repetido en el reparto.');
+    vistos[i.concepto_id] = true; suma += i.monto;
+  });
+  if (suma > monto) fail_('SOBRE_PAGO', 'Lo repartido ($' + numTexto_(suma) + ') supera el pago ($' + numTexto_(monto) + ').');
+  var rep = pagosIguales_(ctx, c.cliente_id, monto);
+  if (rep.length && p.confirmar_repetido !== true) fail_('PAGO_REPETIDO', 'Este cliente ya tiene un pago de $' + numTexto_(monto) + ' (' + rep.map(function (x) { return x.codigo + ' del ' + x.fecha; }).join(', ') + '). Si es otro pago, confírmalo.', { pagos: rep.map(function (x) { return x.codigo; }) });
+  var meta = { opId: p.op_id, allowCalc: true, motivo: 'Pago registrado desde ' + c.codigo, fuente: 'App · Registrar este pago' };
+  var pg = insertRow_(ctx, 'PAGOS', { cliente_id: c.cliente_id, fecha: fecha, monto: monto, medio: isEmpty_(p.medio) ? 'Transferencia' : p.medio, pagador_texto: String(p.pagador || '').slice(0, 120), comprobante: 'Captura ' + c.codigo, confirmado: true, notas: c.motivo || '' }, { opId: p.op_id });
+  w = w.concat(pg.warnings || []);
+  var trs = {};
+  imps.forEach(function (i, n) {
+    var r = insertRow_(ctx, 'IMPUTACIONES', { cliente_id: c.cliente_id, pago_id: pg.row.id, concepto_id: i.concepto_id, monto: i.monto }, { opId: p.op_id + '#i' + n });
+    w = w.concat(r.warnings || []);
+    var co = getRow_(ctx, 'CONCEPTOS', i.concepto_id); if (co && !isEmpty_(co.trabajo_id)) trs[co.trabajo_id] = true;
+  });
+  // Un trabajo queda Pagado solo si todos sus cobros confirmados quedaron cubiertos. Con "Más IVA" el monto del cobro es neto: no se da por pagado.
+  var pagados = [], cub = cobrosPorCubrir_(ctx, c.cliente_id);
+  if (p.marcar_pagado !== false) Object.keys(trs).forEach(function (tid) {
+    var t = getRow_(ctx, 'TRABAJOS', tid), sus = activeRows_(ctx, 'CONCEPTOS').filter(function (x) { return x.trabajo_id === tid && x.aportante === 'Taller' && x.etapa !== 'Anulado'; });
+    if (!t || t.anulado === true || t.estado_pago === 'Pagado' || t.estado_pago === 'No aplica') return;
+    if (sus.some(function (x) { return x.etapa !== 'Confirmado' || isEmpty_(x.monto_cliente) || x.iva === 'Más IVA'; }) || cub.cobros.some(function (x) { return x.trabajo_id === tid; })) return;
+    w = w.concat(updateRow_(ctx, 'TRABAJOS', tid, t.version, { estado_pago: 'Pagado' }, { opId: p.op_id, motivo: meta.motivo, fuente: meta.fuente }).warnings || []);
+    pagados.push(t.codigo);
+  });
+  var cambios = { estado: 'Procesada', pago_id: pg.row.id };
+  if (isEmpty_(c.monto)) cambios.monto = monto;
+  if (isEmpty_(c.fecha_doc)) cambios.fecha_doc = fecha;
+  updateRow_(ctx, 'CAPTURAS', c.id, p.version, cambios, meta);
+  if (monto > suma) w.push({ code: 'SALDO_A_FAVOR', message: '$' + numTexto_(monto - suma) + ' quedan a favor del cliente, sin asignar a un cobro.' });
+  return { data: { pago: pg.row.codigo, captura: c.codigo, pagados: pagados, a_favor: monto - suma }, warnings: w };
 }
 
 /** 1.22: "notas-reloj.md" (Proyectos IA EG / Contextos): solo las notas del reloj que aún no se registran (Nueva o Asignada),
@@ -7092,7 +7253,7 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_registrar_pago', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -7498,6 +7659,9 @@ function handleInner_(ctx, action, p) {
     case 'ajustes_guardar': return ajustesGuardar_(ctx, p);
     case 'concepto_anular_pagado': return conceptoAnularPagado_(ctx, p);
     case 'captura_crear': return capturaCrear_(ctx, p, ctx._capturaArchivo || null);
+    case 'captura_sugerencias': return capturaSugerencias_(ctx, p); // 1.53
+    case 'captura_pago_datos': return capturaPagoDatos_(ctx, p); // 1.53
+    case 'captura_registrar_pago': return capturaRegistrarPago_(ctx, p); // 1.53
     case 'capturas_borrables': return { data: { capturas: capturasBorrables_(ctx) }, warnings: [] };
     case 'capturas_archivables': return { data: { capturas: capturasArchivables_(ctx) }, warnings: [] };
     case 'capturas_marcar_archivadas': return capturasMarcarArchivadas_(ctx, p);
@@ -10512,7 +10676,7 @@ function cargarDatos(){
   }, function(e){ if ($('dtLista')) $('dtLista').outerHTML = '<div id="dtLista" class="empty">' + esc(e.message) + '</div>'; });
 }
 function isoALocal(iso){ if (!iso) return ''; var d = new Date(iso); var z = function(n){ return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + 'T' + z(d.getHours()) + ':' + z(d.getMinutes()); }
-function humano(k){ var t = k.replace(/_id$/, '').replace(/_/g, ' '); t = { anio:'año', descripcion:'descripción', fecha_inicio:'inicio real', fecha_fin:'término real', prog_desde:'agendado desde', prog_hasta:'agendado hasta', horas_equipo:'horómetro', proxima_km:'próxima km', proxima_horas:'próximas horas', proxima_fecha:'próxima fecha', min_facturables:'minutos facturables', duracion_min:'duración (min)', valor_hora:'valor hora', monto_cliente:'monto al cliente', visible_tecnico:'visible para técnico' }[k] || t; return t.charAt(0).toUpperCase() + t.slice(1); }
+function humano(k){ var t = k.replace(/_id$/, '').replace(/_/g, ' '); t = { anio:'año', descripcion:'descripción', fecha_inicio:'inicio real', fecha_fin:'término real', prog_desde:'agendado desde', prog_hasta:'agendado hasta', horas_equipo:'horómetro', proxima_km:'próxima km', proxima_horas:'próximas horas', proxima_fecha:'próxima fecha', min_facturables:'minutos facturables', duracion_min:'duración (min)', valor_hora:'valor hora', monto_cliente:'monto al cliente', movimiento:'qué pasó (transferencia)', motivo:'por qué', fecha_doc:'fecha del pago o documento', contraparte:'proveedor o pagador', folio:'folio o número', visible_tecnico:'visible para técnico' }[k] || t; return t.charAt(0).toUpperCase() + t.slice(1); }
 function campo(c, val, refRows){
   var id = 'fx_' + c.k, lbl = '<span>' + esc(humano(c.k)) + (c.req ? ' *' : '') + '</span>';
   var v = val === undefined || val === null ? '' : val;
@@ -10554,6 +10718,7 @@ function abrirFormulario(fila){
       h += '<div class="inline" style="flex-wrap:wrap"><button class="btn" data-act="dt-guardar"' + (fila ? ' data-id="' + esc(fila.id) + '" data-v="' + fila.version + '"' : '') + '>' + (fila ? 'Guardar cambios' : 'Crear') + '</button>';
       if (fila && t !== 'RECTIFICACIONES') h += '<button class="btn danger" data-act="dt-anular" data-id="' + esc(fila.id) + '" data-v="' + fila.version + '">Anular</button>';
       if (fila && t === 'CAPTURAS' && fila.archivo_url) h += '<a class="btn ghost" href="' + esc(fila.archivo_url) + '" target="_blank" rel="noopener">Abrir archivo</a>';
+      if (fila && t === 'CAPTURAS' && cpSePuedeRegistrar(fila)) h += '<button class="btn go" data-act="cp-pago" data-id="' + esc(fila.id) + '">💵 Registrar este pago</button>';
       if (fila && t === 'CAPTURAS' && fila.archivado_en) h += '<p class="s" style="flex-basis:100%;margin:0;color:var(--acero)">📦 En Archivo EG / ' + esc(fila.archivo_carpeta || '') + '</p>';
       if (fila && t === 'CAPTURAS' && fila.archivo_id && fila.archivo_borrado !== true && !/^Factura/.test(fila.tipo || '')) h += '<button class="btn danger" data-act="dt-captura-papelera" data-id="' + esc(fila.id) + '" title="Solo las descartadas (después de 90 días) o las que ya están en el Archivo EG. Las facturas no se borran.">Enviar archivo a la papelera</button>';
       if (fila && t === 'CAPTURAS') h += '<button class="btn ghost" data-act="dt-capturas-archivar" title="Pasa al Archivo EG (por cliente y vehículo) todas las capturas con la cuenta consolidada. Se hace sola una vez al día.">📦 Archivar lo consolidado ahora</button>';
@@ -10611,11 +10776,103 @@ function mostrarCapturas(){
     h += L.length ? '<div class="list">' + L.map(function(c){
       return '<div class="item" style="cursor:default;display:block"><div class="t">' + esc(c.codigo + ' · ' + (c.titulo || c.texto || c.archivo_nombre || c.tipo).slice(0, 80)) + '</div>' +
         '<div class="s">' + esc(fmtFecha(c.fecha)) + ' · ' + esc(c.tipo) + ' · ' + esc(c.destino || 'Por definir') + (c.monto !== '' && c.monto != null ? ' · ' + esc(pesos(c.monto)) + (c.monto_tipo ? ' (' + esc(c.monto_tipo) + ')' : '') : '') + ' · ' + esc(c.estado) + '</div>' +
-        '<div class="inline" style="margin-top:8px;flex-wrap:wrap">' + (c.archivo_url ? '<a class="btn ghost" href="' + esc(c.archivo_url) + '" target="_blank" rel="noopener">Ver archivo</a>' : '') +
+        (c.movimiento || c.contraparte || c.folio || c.fecha_doc ? '<div class="s">' + esc([c.movimiento, c.motivo, c.fecha_doc ? 'del ' + fechaDMA(c.fecha_doc) : '', c.contraparte, c.folio ? 'N° ' + c.folio : ''].filter(Boolean).join(' · ')) + '</div>' : '') +
+        (c.movimiento === CP_RECIBIDO && !c.cliente_id ? '<div class="s">Para registrar este pago, primero elige el cliente en "Asignar / editar".</div>' : '') +
+        '<div class="inline" style="margin-top:8px;flex-wrap:wrap">' + (cpSePuedeRegistrar(c) ? '<button class="btn go" data-act="cp-pago" data-id="' + esc(c.id) + '">💵 Registrar este pago</button>' : '') + (c.archivo_url ? '<a class="btn ghost" href="' + esc(c.archivo_url) + '" target="_blank" rel="noopener">Ver archivo</a>' : '') +
         '<button class="btn ghost" data-act="cp-abrir" data-id="' + esc(c.id) + '">Asignar / editar</button><button class="btn danger" data-act="cp-descartar" data-id="' + esc(c.id) + '" data-v="' + c.version + '">Descartar</button></div></div>';
     }).join('') + '</div>' : '<div class="empty">No hay capturas pendientes.</div>';
     abrirHoja('Capturas nuevas (' + L.length + ')', h);
   }).catch(function(){});
+}
+/* ───── 1.53: registrar el pago de una captura ───── */
+var CP_RECIBIDO = 'El cliente me pagó', CPP = null;
+function cpSePuedeRegistrar(c){ return c.movimiento === CP_RECIBIDO && !!c.cliente_id && (c.estado === 'Nueva' || c.estado === 'Asignada') && c.anulado !== true; }
+function fechaDMA(iso){ return String(iso || '').slice(0, 10).split('-').reverse().join('-'); }
+/** Pesos escritos a mano: 15000, 15.000 o $15.000. null = no válido. */
+function cpMonto(v){ var s = String(v == null ? '' : v).trim().replace(/^\$\s*/, ''); if (!s) return 0; return /^\d+$/.test(s) || /^\d{1,3}(\.\d{3})+$/.test(s) ? Number(s.replace(/\./g, '')) : null; }
+function abrirPagoCaptura(id, btn){
+  if (btn) btn.disabled = true;
+  call('captura_pago_datos', { captura_id: id }).then(function(r){
+    var d = r.data, rep = {}; d.reparto.forEach(function(x){ rep[x.concepto_id] = x.monto; });
+    CPP = { d: d, op: opId(), guardando: false, medio: 'Transferencia', confirma: '' };
+    var c = d.captura, medios = (S.inicio.listas.medios_pago || []).slice(); if (medios.indexOf('Transferencia') < 0) medios.unshift('Transferencia');
+    var h = '<p style="margin-top:0"><b>' + esc(d.cliente.nombre) + '</b> · ' + esc(c.codigo) + (c.motivo ? ' · ' + esc(c.motivo) : '') + (c.archivo_url ? ' · <a href="' + esc(c.archivo_url) + '" target="_blank" rel="noopener">Ver comprobante</a>' : '') + '</p>' +
+      (c.texto ? '<p class="s" style="color:var(--acero)">Nota: ' + esc(c.texto) + '</p>' : '') +
+      '<label class="f"><span>Monto que llegó *</span><input class="i" id="cpMonto" inputmode="numeric" autocomplete="off" value="' + (c.monto === null ? '' : esc(fmtMiles(c.monto))) + '"></label>' +
+      '<label class="f"><span>Fecha del pago *</span><input class="i" id="cpFecha" type="date" max="' + esc(d.hoy) + '" value="' + esc(c.fecha) + '"></label>' +
+      (c.fecha_anotada ? '' : '<p class="s" style="margin:-4px 0 10px"><b>Revisa la fecha:</b> no la anotaste, así que puse la de la captura.</p>') +
+      '<label class="f"><span>Medio</span><select class="i" id="cpMedio">' + options(medios, 'Transferencia') + '</select></label>' +
+      '<label class="f"><span>Quién pagó (como sale en el comprobante)</span><input class="i" id="cpPagador" value="' + esc(c.pagador) + '"></label>';
+    h += '<div class="block"><h3>¿Qué cobros paga?</h3>';
+    if (d.cobros.length) h += '<p class="s" style="margin:0 0 8px;color:var(--acero)">' + (d.reparto.length ? (d.reparto.reduce(function(n, x){ return n + x.monto; }, 0) < c.monto ? 'El pago cubre todo lo confirmado y sobra. Revísalo.' : 'Marqué los que calzan con el monto. Revísalos.') : 'El monto no calza justo con una sola opción: marca tú los que correspondan.') + '</p>' + d.cobros.map(function(x, i){
+      var m = rep[x.concepto_id];
+      return '<div style="display:flex;gap:10px;align-items:center;border-top:1px solid var(--linea);padding:8px 0"><label style="display:flex;gap:10px;flex:1;min-width:0;align-items:flex-start"><input type="checkbox" class="cpCheck" data-i="' + i + '"' + (m ? ' checked' : '') + ' style="width:22px;height:22px;flex:none"><span style="min-width:0;overflow-wrap:anywhere">' + esc(x.descripcion) + '<br><span class="s" style="color:var(--acero)">' + esc([x.trabajo, 'falta ' + pesos(x.falta) + (x.mas_iva ? ' + IVA' : ''), x.confirmado ? '' : x.etapa.toLowerCase() + ', sin confirmar'].filter(Boolean).join(' · ')) + '</span></span></label>' +
+        '<input class="i cpParte" data-i="' + i + '" inputmode="numeric" autocomplete="off" aria-label="Monto para ' + esc(x.descripcion) + '" style="width:104px;flex:none;text-align:right" value="' + (m ? esc(fmtMiles(m)) : '') + '"' + (m ? '' : ' disabled') + '></div>';
+    }).join(''); else h += '<p class="s" style="margin:0">No tiene cobros pendientes: el pago quedará a favor del cliente.</p>';
+    if (d.sin_monto.length) h += '<p class="s" style="margin:8px 0 0">Ojo: ' + esc(d.sin_monto.join(', ')) + ' no tiene monto, así que no se puede pagar todavía.</p>';
+    h += '</div><div id="cpResumen" role="status" aria-live="polite"></div><div id="cpRepetido"></div>' +
+      (d.cobros.length ? '<label class="f inline" style="gap:8px"><input type="checkbox" id="cpPagado" checked> Dejar como Pagado los trabajos que queden cubiertos</label>' : '') +
+      '<div class="inline" style="flex-wrap:wrap"><button class="btn go" data-act="cp-pago-guardar" id="cpGuardar">Registrar pago</button><button class="btn ghost" data-act="cp-nuevas">Volver a capturas</button></div>';
+    abrirHoja('Registrar pago de ' + d.cliente.nombre, h, 'cp-pago', true); cpPintar();
+  }).catch(function(){}).then(function(){ if (btn) btn.disabled = false; });
+}
+function fmtMiles(n){ return Number(n).toLocaleString('es-CL'); }
+/** Lee lo escrito. mal = por qué no se puede guardar todavía. */
+function cpLeer(){
+  var m = cpMonto($('cpMonto').value), partes = [], suma = 0, mal = m === null ? 'El monto no es válido: usa solo pesos enteros, como 165.500.' : m <= 0 ? 'Escribe el monto que llegó.' : '';
+  [].forEach.call(document.querySelectorAll('#sheetBody .cpCheck'), function(ch){
+    if (!ch.checked) return;
+    var i = Number(ch.getAttribute('data-i')), x = CPP.d.cobros[i], v = cpMonto(document.querySelector('#sheetBody .cpParte[data-i="' + i + '"]').value);
+    if (v === null || v <= 0) { mal = mal || 'Falta el monto para "' + x.descripcion + '".'; return; }
+    if (v > x.falta) mal = mal || 'A "' + x.descripcion + '" solo le faltan ' + pesos(x.falta) + '.';
+    partes.push({ concepto_id: x.concepto_id, monto: v }); suma += v;
+  });
+  if (!mal && suma > m) mal = 'Lo marcado suma ' + pesos(suma) + ', más que el pago.';
+  if (!mal && !$('cpFecha').value) mal = 'Falta la fecha del pago.';
+  if (!mal && $('cpFecha').value > CPP.d.hoy) mal = 'La fecha del pago no puede ser futura.';
+  var rep = m > 0 ? CPP.d.pagos.filter(function(p){ return p.monto === m; }) : [], clave = rep.length ? m + ':' + rep.map(function(p){ return p.codigo; }).join() : '';
+  return { monto: m, partes: partes, suma: suma, mal: mal, repetidos: rep, clave: clave };
+}
+function cpPintar(){
+  if (!CPP || !$('cpResumen')) return;
+  var l = cpLeer(), sobra = (l.monto || 0) - l.suma;
+  $('cpResumen').innerHTML = '<p style="margin:8px 0"><b>' + esc(l.mal || (l.partes.length ? 'Repartido: ' + pesos(l.suma) + (sobra ? ' · quedan ' + pesos(sobra) + ' a favor del cliente' : ' · calza justo') : 'Quedan ' + pesos(l.monto) + ' a favor del cliente, sin asignar a un cobro')) + '</b></p>';
+  if ($('cpRepetido').getAttribute('data-k') !== l.clave) {
+    $('cpRepetido').setAttribute('data-k', l.clave);
+    $('cpRepetido').innerHTML = l.clave ? '<div class="block" style="border-color:var(--freno)"><h3>⚠️ Puede estar repetido</h3><p style="margin:0 0 8px">Ya hay un pago de ' + esc(pesos(l.monto)) + ' de este cliente: ' + esc(l.repetidos.map(function(p){ return p.codigo + ' del ' + fechaDMA(p.fecha); }).join(', ')) + '.</p><label class="f inline" style="gap:8px;margin:0"><input type="checkbox" id="cpOtro"> Es otro pago, no el mismo</label></div>' : '';
+  }
+  var ok = !l.mal && (!l.clave || ($('cpOtro') && $('cpOtro').checked));
+  $('cpGuardar').disabled = !ok || CPP.guardando; if (!CPP.guardando) $('cpGuardar').textContent = 'Registrar pago' + (l.monto > 0 ? ' de ' + pesos(l.monto) : '');
+}
+/** Al marcar un cobro se propone lo que alcance del pago. */
+function cpMarcar(ch){
+  var i = Number(ch.getAttribute('data-i')), inp = document.querySelector('#sheetBody .cpParte[data-i="' + i + '"]'), m = cpMonto($('cpMonto').value) || 0;
+  inp.disabled = !ch.checked; if (!ch.checked) { inp.value = ''; return; }
+  var otras = 0; [].forEach.call(document.querySelectorAll('#sheetBody .cpParte'), function(x){ if (x !== inp && !x.disabled) otras += cpMonto(x.value) || 0; });
+  var v = Math.min(CPP.d.cobros[i].falta, Math.max(0, m - otras)); inp.value = v ? fmtMiles(v) : '';
+}
+document.addEventListener('input', function(e){ if (CPP && $('cpResumen') && (e.target.id === 'cpMonto' || e.target.id === 'cpFecha' || (e.target.classList && e.target.classList.contains('cpParte')))) cpPintar(); });
+document.addEventListener('change', function(e){ if (!CPP || !$('cpResumen')) return; if (e.target.classList && e.target.classList.contains('cpCheck')) cpMarcar(e.target); else if (e.target.id !== 'cpOtro') return; cpPintar(); });
+function guardarPagoCaptura(){
+  if (!CPP || CPP.guardando) return;
+  var l = cpLeer(); if (l.mal || (l.clave && !($('cpOtro') && $('cpOtro').checked))) { cpPintar(); return; }
+  var yo = CPP, req = { captura_id: yo.d.captura.id, version: yo.d.captura.version, fecha: $('cpFecha').value, monto: l.monto, medio: $('cpMedio').value, pagador: $('cpPagador').value.trim(), imputaciones: l.partes, marcar_pagado: $('cpPagado') ? $('cpPagado').checked : false, confirmar_repetido: !!l.clave };
+  // Si se corta la señal, repetir lo mismo usa la misma operación (no crea otro pago). Si se cambió algo, es otra.
+  var clave = JSON.stringify(req); if (yo.enviado && yo.enviado !== clave) yo.op = opId(); yo.enviado = clave;
+  yo.guardando = true; cpPintar(); var hoja = HOJA_N;
+  call('captura_registrar_pago', Object.assign({ op_id: yo.op }, req)).then(function(r){
+    var d = r.data; S.clientes = null; D.refs = {};
+    toast('Pago ' + d.pago + ' registrado' + (d.pagados.length ? ' · ' + d.pagados.join(', ') + ' Pagado' : '') + (d.a_favor ? ' · ' + pesos(d.a_favor) + ' a favor' : '') + '.');
+    if (CPP === yo) CPP = null;
+    if (HOJA_N === hoja) mostrarCapturas();
+    if ($('dtLista')) cargarDatos();
+  }).catch(function(e){
+    yo.guardando = false;
+    if (HOJA_N !== hoja || CPP !== yo) return;
+    if (e.code === 'CONFLICTO' || e.code === 'PAGO_REPETIDO' || e.code === 'SOBRE_COBRO') abrirPagoCaptura(yo.d.captura.id); // cambió algo mientras se revisaba: se trae de nuevo
+    else if (e.code === 'PAGO_REGISTRADO' || e.code === 'CAPTURA_CERRADA') mostrarCapturas();
+    else cpPintar();
+  });
 }
 function mostrarGastos(mes){
   call('gastos_resumen', mes ? { mes: mes } : {}).then(function(r){
@@ -11025,6 +11282,8 @@ document.addEventListener('click', function(ev){
   else if (a === 'dt-integridad') mostrarIntegridad();
   else if (a === 'cp-nuevas') mostrarCapturas();
   else if (a === 'cp-abrir') irATabla('CAPTURAS', id);
+  else if (a === 'cp-pago') abrirPagoCaptura(id, el);
+  else if (a === 'cp-pago-guardar') guardarPagoCaptura();
   else if (a === 'cp-descartar'){
     if (el.getAttribute('data-ok') !== '1') { el.setAttribute('data-ok', '1'); el.textContent = 'Confirmar descarte'; return; }
     call('editar', { tabla: 'CAPTURAS', id: id, version: Number(el.getAttribute('data-v')), cambios: { estado: 'Descartada' }, op_id: opId() }).then(function(){ toast('Captura descartada.'); mostrarCapturas(); }).catch(function(){});
