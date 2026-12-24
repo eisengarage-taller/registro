@@ -72,7 +72,7 @@ main{padding:16px}
 nav.tabs{position:fixed;bottom:0;left:0;right:0;z-index:20;background:var(--chapa);border-top:1px solid var(--linea);display:flex;justify-content:center;padding-bottom:env(safe-area-inset-bottom)}
 nav.tabs .in{display:flex;max-width:760px;width:100%;overflow-x:auto;scrollbar-width:none}
 nav.tabs .in::-webkit-scrollbar{display:none}
-#ciOtro[hidden]{display:none}
+#ciOtro[hidden],[id^="ctSv"][hidden],.ctItD[hidden]{display:none!important}
 nav.tabs button{flex:1 0 auto;background:none;border:0;padding:12px 8px 14px;font:600 16px 'Barlow Condensed',sans-serif;color:var(--acero);cursor:pointer;border-top:3px solid transparent}
 nav.tabs button[aria-current="page"]{color:var(--asfalto);border-top-color:var(--senal)}
 .sheet-back{position:fixed;inset:0;background:rgba(31,42,48,.45);z-index:40;display:none}
@@ -454,7 +454,8 @@ var CONTRACT = {
         { k: 'estado', t: 'enum', e: 'estado_sesion', req: true, tec: 'r' },
         { k: 'motivo_pausa', t: 'lista', l: 'motivos_pausa', tec: 'w' },
         { k: 'notas', t: 'long', tec: 'w' },
-        { k: 'presupuesto_id', t: 'ref', ref: 'PRESUPUESTOS', d: '1.47: presupuesto en que se usó este tiempo (solo con actividad Presupuesto). Es tiempo interno: no se cobra solo ni lo ve el cliente.' }
+        { k: 'presupuesto_id', t: 'ref', ref: 'PRESUPUESTOS', d: '1.47: presupuesto en que se usó este tiempo (solo con actividad Presupuesto). Es tiempo interno: no se cobra solo ni lo ve el cliente.' },
+        { k: 'ayudante_min', t: 'int', d: '1.54: minutos de un ayudante en este trabajo (además del tiempo de esta persona). No se cobra solo: sirve para saber cuánto costó de verdad.' }
       ]
     },
     DETALLE: {
@@ -533,7 +534,8 @@ var CONTRACT = {
         { k: 'notas', t: 'long' },
         { k: 'factura', t: 'enum', e: 'factura_concepto', d: '1.36: Se factura (queda en "Por facturar" hasta que una factura o boleta emitida lo cubra), No se factura (compra por encargo, reembolso) o Por definir (vacío).' },
         { k: 'grupo_cliente', t: 'text', d: '1.36: texto que ve el cliente en su estado de cuenta. Los cobros del mismo cliente con el mismo texto salen juntos en una sola línea (el detalle queda interno). Vacío = la descripción.' },
-        { k: 'nota_cliente', t: 'text', d: '1.36.3: nota que el cliente ve junto al cobro (ej. "Importación en curso: monto provisorio"). Si un abono cubre un cobro con nota, sale "Pendiente de cierre".' }
+        { k: 'nota_cliente', t: 'text', d: '1.36.3: nota que el cliente ve junto al cobro (ej. "Importación en curso: monto provisorio"). Si un abono cubre un cobro con nota, sale "Pendiente de cierre".' },
+        { k: 'servicio_id', t: 'ref', ref: 'SERVICIOS', d: '1.54: servicio de la lista de precios que se cobró (ej. Cambio de aceite). Con esto se sacan las estadísticas de precio y tiempo. En un paquete se escribe "@servicio:SV-0001".' }
       ]
     },
     PAGOS: {
@@ -675,6 +677,19 @@ var CONTRACT = {
         { k: 'valor_hora', t: 'money', req: true },
         { k: 'desde', t: 'date', req: true },
         { k: 'hasta', t: 'date', d: 'Vacío = vigente.' },
+        { k: 'notas', t: 'long' }
+      ]
+    },
+    SERVICIOS: {
+      file: 'BASE', scope: 'central', prefix: 'SV', tecnico: 'ninguno',
+      d: '1.54: servicios que se cobran por un precio y no por hora (ej. cambio de aceite, regeneración de DPF). El precio lo fija Víctor en la app; las estadísticas salen de los cobros que lo usan.',
+      columns: [
+        { k: 'nombre', t: 'text', req: true, d: 'Como lo ve el cliente en el cobro (ej. Cambio de aceite, vehículo a gasolina).' },
+        { k: 'precio', t: 'money', d: 'Precio final con IVA, sin repuestos. Vacío = sin precio fijo todavía.' },
+        { k: 'minutos', t: 'int', d: 'Cuánto se espera que tome, en minutos.' },
+        { k: 'incluye', t: 'long', d: 'Qué incluye (ej. mano de obra, insumos de taller y revisión de niveles).' },
+        { k: 'aplica_a', t: 'text', d: 'Para qué vehículos vale este precio (ej. bencineros hasta 6 L de aceite).' },
+        { k: 'inactivo', t: 'bool', d: 'Sí = ya no se ofrece. Sus cobros anteriores siguen contando en las estadísticas.' },
         { k: 'notas', t: 'long' }
       ]
     },
@@ -1741,6 +1756,7 @@ var RULES_ = {
       if (row.estado === 'Anulada') return;
       // 1.44C (H04): los minutos a cobrar no pueden ser negativos (descontarían de otras sesiones). 0 = no se cobra.
       if (!isEmpty_(row.min_facturables) && Number(row.min_facturables) < 0) fail_('VALOR_INVALIDO', 'Los minutos facturables no pueden ser negativos (usa 0 si no se cobra).');
+      if (!isEmpty_(row.ayudante_min) && Number(row.ayudante_min) < 0) fail_('VALOR_INVALIDO', 'Los minutos del ayudante no pueden ser negativos.'); // 1.54
       var trabajo = mustGet_(ctx, 'TRABAJOS', row.trabajo_id, 'Trabajo');
       tiempoPsRegla_(ctx, row, prev);
       if (row.estado === 'Abierta') {
@@ -1779,6 +1795,16 @@ var RULES_ = {
     },
     anular: function (ctx, row) {
       if (!isEmpty_(row.concepto_id)) fail_('DOBLE_COBRO', 'La sesión respalda un cobro: anula o corrige primero el cobro.');
+    }
+  },
+
+  SERVICIOS: {
+    before: function (ctx, row, prev) {
+      row.nombre = String(row.nombre || '').replace(/\s+/g, ' ').trim();
+      if (!isEmpty_(row.precio) && !(Number(row.precio) > 0)) fail_('VALOR_INVALIDO', 'El precio del servicio debe ser mayor que cero (vacío = sin precio fijo).');
+      if (!isEmpty_(row.minutos) && !(Number(row.minutos) > 0)) fail_('VALOR_INVALIDO', 'Los minutos del servicio deben ser mayores que cero.');
+      var otro = row.inactivo === true ? null : activeRows_(ctx, 'SERVICIOS').filter(function (s) { return s.id !== row.id && s.inactivo !== true && normTxt_(s.nombre) === normTxt_(row.nombre); })[0];
+      if (otro && (!prev || normTxt_(prev.nombre) !== normTxt_(row.nombre) || prev.inactivo === true)) fail_('DUPLICADO', 'Ya tienes un servicio con ese nombre (' + otro.codigo + '). Cámbiale el precio a ese, o ponle otro nombre a este.');
     }
   },
 
@@ -2372,7 +2398,7 @@ function sesionPosterior_(ctx, p) {
     registrado_por: ctx.user.id === 'sistema' ? (p.usuario_id || '') : ctx.user.id,
     actividad: p.actividad || '', modalidad: p.dispositivo === 'Reloj' ? 'En vivo' : 'Posterior', dispositivo: p.dispositivo || '',
     inicio: p.inicio || '', fin: p.fin || '', duracion_min: isEmpty_(p.inicio) ? p.duracion_min : '',
-    fecha: p.fecha || '', precision: p.precision || 'Informada', estado: 'Cerrada', notas: p.notas || '', motivo_pausa: p.motivo_pausa || ''
+    fecha: p.fecha || '', precision: p.precision || 'Informada', estado: 'Cerrada', notas: p.notas || '', motivo_pausa: p.motivo_pausa || '', ayudante_min: isEmpty_(p.ayudante_min) ? '' : p.ayudante_min
   };
   var avisos = [];
   if (p.actividad === ACT_PRESUPUESTO || !isEmpty_(p.presupuesto_id)) {
@@ -2549,7 +2575,7 @@ function conceptoDesdeSesiones_(ctx, p) {
   });
   var con = existente || insertRow_(ctx, 'CONCEPTOS', {
     cliente_id: trabajo.cliente_id, trabajo_id: trabajo.id, equipo_id: trabajo.equipo_id, tipo: 'Mano de obra',
-    descripcion: p.descripcion || ('Mano de obra ' + trabajo.codigo), monto_cliente: Math.round(total),
+    descripcion: p.descripcion || ('Mano de obra ' + trabajo.codigo), monto_cliente: Math.round(total), iva: 'Más IVA', // 1.54: el valor hora es neto; antes no lo decía
     aportante: 'Taller', etapa: 'Cotizado', fuente: 'Sesiones ' + sesiones.map(function (s) { return s.codigo; }).join(', ')
   }, { system: true, opId: p.op_id }).row;
   sesiones.forEach(function (s) {
@@ -2786,6 +2812,8 @@ function webNovedadTexto_(r) {
 
 /* ───── 1.38: limpieza rápida — todo lo atrasado en una sola lista ───── */
 var LIMPIEZA_MAX = 200, PEDIDOS_LOTE_MAX = 100;
+/** 1.54: algo que se revisa o repara en el vehículo: no se da por hecho sin decir cómo se comprobó. */
+function pendienteTecnico_(x) { return !isEmpty_(x.item_mantencion) || ['Mantención', 'Reparación', 'Revisión', 'Repuesto'].indexOf(x.tipo) >= 0; }
 function vistaLimpieza_(ctx, p) {
   requireAdmin_(ctx);
   var hoy = today_(ctx), ahora = now_(ctx), out = [];
@@ -2799,7 +2827,7 @@ function vistaLimpieza_(ctx, p) {
     if (!isEmpty_(x.objetivo_fecha) && String(x.objetivo_fecha).slice(0, 10) > hoy) return;
     out.push({ tabla: 'PENDIENTES', id: x.id, version: x.version, codigo: x.codigo, tipo: 'Pendiente', texto: String(x.descripcion || '').slice(0, 160) + (x.objetivo ? ' (' + x.objetivo + ')' : ''),
       sub: [cls[x.cliente_id], veh(x.equipo_id)].filter(Boolean).join(' · '), fecha: String(x.objetivo_fecha || x.fecha || '').slice(0, 10) || dia(x.creado_en),
-      responsable_id: x.responsable_id || '', responsable: us[x.responsable_id] || '', acciones: ['hecho', 'descartar', 'posponer', 'asignar'] });
+      responsable_id: x.responsable_id || '', responsable: us[x.responsable_id] || '', acciones: ['hecho', 'descartar', 'posponer', 'asignar'], comprobar: pendienteTecnico_(x) });
   });
   activeRows_(ctx, 'RECORDATORIOS').forEach(function (x) {
     if (x.estado !== 'Pendiente' || isEmpty_(x.cuando) || String(x.cuando) > ahora) return;
@@ -2839,7 +2867,7 @@ function vistaLimpieza_(ctx, p) {
 
 /**
  * 1.38: cierra en lote lo elegido en "Limpieza".
- *  hecho: pendiente Resuelto · recordatorio Hecho · captura Procesada (solo con paquete, 1.43) · trabajo Revisado · solicitud Contactado (pedidos: en Cierre).
+ *  hecho: pendiente Resuelto (1.54: uno técnico exige el motivo: cómo se comprobó) · recordatorio Hecho · captura Procesada (solo con paquete, 1.43) · trabajo Revisado · solicitud Contactado (pedidos: en Cierre).
  *  descartar (motivo obligatorio): pendiente/recordatorio/captura Descartado(a) · pedido Cancelado · respuesta web Revisada (no cambia el registro) · solicitud Descartada.
  *  posponer (dias 1–365): pendiente (fecha objetivo) y recordatorio (cuándo avisar).
  *  asignar (responsable_id, vacío = nadie): pendiente y recordatorio.
@@ -2906,6 +2934,7 @@ function limpiezaLote_(ctx, p) {
     }
     if (tabla === 'PENDIENTES') {
       if (!pendienteVigente_(r)) { salta(r.codigo, 'ya ' + String(r.estado).toLowerCase()); return; }
+      if (accion === 'hecho' && !motivo && pendienteTecnico_(r)) { salta(r.codigo, 'falta decir cómo se comprobó (escríbelo en el motivo)'); return; } // 1.54
       if (accion === 'hecho') aplicar(tabla, r, it.version, { estado: 'Resuelto', fecha_cierre: hoy, motivo_cierre: motivo || 'Hecho (limpieza)' });
       else if (accion === 'descartar') aplicar(tabla, r, it.version, { estado: 'Descartado', fecha_cierre: hoy, motivo_cierre: motivo });
       else if (accion === 'posponer') aplicar(tabla, r, it.version, { objetivo_fecha: sumarDias_(hoy, dias) });
@@ -3277,6 +3306,16 @@ function catalogoTexto_(ctx) {
   L.push('- Precios con más de ' + v.vigencia_dias + ' días: dilo y sugiere confirmarlos con el proveedor antes de enviar la cotización.');
   L.push('- Si una factura no cuadra con las condiciones del proveedor (descuento, neto o con IVA), avísalo antes de registrarla.');
   L.push('');
+  // 1.54: servicios con precio fijo, con lo que se ha cobrado de verdad.
+  var svs = vistaServicios_(ctx).data.servicios.filter(function (s) { return !s.inactivo; });
+  L.push('## Servicios con precio (mano de obra; con IVA y sin repuestos)');
+  if (!svs.length) L.push('(ninguno todavía: la mano de obra se cobra por hora)');
+  svs.forEach(function (s) {
+    var x = s.datos;
+    L.push('- ' + s.codigo + ' · ' + celda(s.nombre, 100) + ' · ' + (s.precio === null ? 'sin precio fijo' : pesos(s.precio)) + (s.minutos ? ' · ' + s.minutos + ' min' : '') + (s.aplica_a ? ' · para ' + celda(s.aplica_a, 80) : '') + (s.incluye ? ' · incluye ' + celda(s.incluye, 160) : '') +
+      (x.veces ? ' · cobrado ' + x.veces + (x.veces === 1 ? ' vez' : ' veces') + ', último ' + pesos(x.ultimo.monto) + ' el ' + x.ultimo.fecha : ''));
+  });
+  L.push('');
   L.push('## Proveedores');
   if (!v.proveedores.length) L.push('(ninguno registrado)');
   v.proveedores.forEach(function (x) {
@@ -3331,7 +3370,8 @@ function catalogoTexto_(ctx) {
 }
 function catalogoDeEscritos_(store, escritos) {
   return (escritos || []).some(function (w) {
-    if (['PROVEEDORES', 'CATALOGO', 'PRECIOS'].indexOf(w.tabla) >= 0) return true;
+    if (['PROVEEDORES', 'CATALOGO', 'PRECIOS', 'SERVICIOS'].indexOf(w.tabla) >= 0) return true;
+    if (w.tabla === 'CONCEPTOS') { var co = store.get('CONCEPTOS', w.id); return !!(co && !isEmpty_(co.servicio_id)); } // 1.54
     if (w.tabla !== 'PEDIDOS' && w.tabla !== 'REFERENCIAS' && w.tabla !== 'PRESUPUESTO_ITEMS') return false;
     var r = store.get(w.tabla, w.id);
     return !!(r && !isEmpty_(r.catalogo_id));
@@ -3370,6 +3410,7 @@ function vistaCierre_(ctx, p) {
   activeRows_(ctx, 'SESIONES').forEach(function (s) {
     var t = tById[s.trabajo_id];
     if (s.estado !== 'Cerrada' || !isEmpty_(s.concepto_id) || !t || t.estado_pago === 'No aplica' || esTiempoPs_(s)) return;
+    if (!isEmpty_(s.min_facturables) && Number(s.min_facturables) === 0 && Number(s.duracion_min) > 0) return; // 1.54: al cerrar se dijo que no se cobra
     var g = porTrabajo[t.id] || (porTrabajo[t.id] = { trabajo_id: t.id, codigo: t.codigo, equipo_id: t.equipo_id, equipo: (equipos[t.equipo_id] || {}).nombre_corto || '', cliente_id: t.cliente_id, cliente: nombreCli(t.cliente_id), sesiones: 0, minutos: 0, ultima: '' });
     g.sesiones++; g.minutos += Number(s.duracion_min) || 0;
     if (String(s.fecha) > g.ultima) g.ultima = String(s.fecha);
@@ -3806,8 +3847,23 @@ function mantSinObjetivo_(r) { return isEmpty_(r.objetivo_km) && isEmpty_(r.obje
 function mantPorAvisar_(r) { return mantVigenteAviso_(r) && (!isEmpty_(r.item_mantencion) || r.tipo === 'Mantención') && !mantSinObjetivo_(r); }
 /** Mantenciones que dicen cuándo toca solo como texto ("a los 68.000 km"), o no lo dicen: no se pueden comparar con nada. */
 function mantFaltaCuando_(r) { return mantVigenteAviso_(r) && mantSinObjetivo_(r) && (!isEmpty_(r.item_mantencion) || /mantenci|preventiv/i.test(String(r.tipo || ''))); }
+/**
+ * 1.54: ¿ya le tocaría, según cuánto anda? Se usa cuando la última lectura todavía no llega. Devuelve { falta } o null.
+ * Es una estimación: nunca se dice "vencida", queda como "Probable".
+ */
+function mantEstimada_(o, uso, ritmo, hoy) {
+  var m = {}, txt = [];
+  [['km', ' km', 100], ['horas', ' horas', 5]].forEach(function (k) {
+    m[k[0]] = uso[k[0]]; var r = ritmo[k[0]]; if (!r || isEmpty_(o[k[0]])) return;
+    m[k[0]] = { n: Math.max(r.hoy, uso[k[0]] ? uso[k[0]].n : 0), fecha: hoy };
+    txt.push('unos ' + numTexto_(Math.round(m[k[0]].n / k[2]) * k[2]) + k[1] + ' (anda cerca de ' + numTexto_(r.por_mes >= 10 ? Math.round(r.por_mes) : r.por_mes) + k[1] + ' al mes)');
+  });
+  if (!txt.length || mantEstado_({ km: o.km, horas: o.horas }, m, hoy).nivel < 1) return null;
+  return { falta: 'según su uso, hoy iría en ' + txt.join(' y ') };
+}
+var LECTURA_VIEJA_DIAS = 180;
 function mantencionesAvisar_(ctx) {
-  var hoy = today_(ctx), porEq = {}, trabajos = {}, clientes = {}, grupos = {}, orden = [], sin = [], solo = [], falta = [], n = 0, sinCuando = {};
+  var hoy = today_(ctx), porEq = {}, trabajos = {}, clientes = {}, grupos = {}, orden = [], sin = [], solo = [], falta = [], n = 0, sinCuando = {}, vieja = [];
   activeRows_(ctx, 'PENDIENTES').forEach(function (r) {
     if (mantPorAvisar_(r)) (porEq[r.equipo_id] = porEq[r.equipo_id] || []).push(r);
     else if (mantFaltaCuando_(r)) (sinCuando[r.equipo_id] = sinCuando[r.equipo_id] || []).push(r);
@@ -3827,17 +3883,28 @@ function mantencionesAvisar_(ctx) {
     var u = conProxima[e.id + '|' + e.cliente_id] ? null : ultimaEjecucion_(tr), px = u && { km: u.proxima_km, horas: u.proxima_horas, fecha: u.proxima_fecha };
     if (px && isEmpty_(px.km) && isEmpty_(px.horas) && isEmpty_(px.fecha)) px = null;
     if (!ps.length && !px) return;
-    var uso = mantencionContenido_(ctx, e).uso;
+    var uso = mantencionContenido_(ctx, e).uso, lec = lecturasUso_(ctx, e), ritmo = { km: ritmoUso_(lec.km, hoy), horas: ritmoUso_(lec.horas, hoy) }; // 1.54
     var veh = { equipo_id: e.id, nombre: e.nombre_corto, patente: e.patente || '', para_mensaje: [e.marca, e.modelo].filter(Boolean).join(' ') || sinPatente_(e.nombre_corto || '', e.patente, true), uso: uso };
-    if (px) { var ex = mantEstado_(px, uso, hoy); if (ex.nivel >= 1) solo.push({ equipo_id: e.id, vehiculo: e.nombre_corto, cliente: c.nombre, trabajo: u.codigo, estado: ex.estado, falta: ex.falta }); }
+    if (px) {
+      var ex = mantEstado_(px, uso, hoy), exE = ex.nivel < 1 ? mantEstimada_(px, uso, ritmo, hoy) : null;
+      if (exE) ex = { nivel: 1, estado: 'Probable', falta: exE.falta };
+      if (ex.nivel >= 1) solo.push({ equipo_id: e.id, vehiculo: e.nombre_corto, cliente: c.nombre, trabajo: u.codigo, trabajo_id: u.id, estado: ex.estado, falta: ex.falta, prueba: c.estado === 'Prueba',
+        km: isEmpty_(px.km) ? null : Number(px.km), horas: isEmpty_(px.horas) ? null : Number(px.horas), fecha: px.fecha || '' });
+    }
     var abierto = tr.filter(function (t) { return t.estado_ejecucion !== 'Ejecutado'; })[0], items = [];
     ps.forEach(function (r) {
       var o = { km: isEmpty_(r.objetivo_km) ? null : Number(r.objetivo_km), horas: isEmpty_(r.objetivo_horas) ? null : Number(r.objetivo_horas), fecha: r.objetivo_fecha || '' };
-      var s = mantEstado_(o, uso, hoy);
-      if (s.nivel === 0) return;
+      var s = mantEstado_(o, uso, hoy), es = s.nivel < 1 ? mantEstimada_(o, uso, ritmo, hoy) : null;
+      if (es) s = { nivel: 1, estado: 'Probable', falta: [es.falta, s.falta ? 'con la última lectura ' + s.falta : ''].filter(Boolean).join('; ') };
+      if (s.nivel === 0) {
+        // Al día según una lectura de hace meses, y sin otra para calcular cuánto anda: conviene pedirle el dato al cliente.
+        var k = !isEmpty_(o.km) && !ritmo.km ? 'km' : !isEmpty_(o.horas) && !ritmo.horas ? 'horas' : '', ul = k && !o.fecha ? uso[k] : null, hace = ul ? diasEntre_(ul.fecha, hoy) : 0;
+        if (hace > LECTURA_VIEJA_DIAS) vieja.push({ equipo_id: e.id, vehiculo: e.nombre_corto, para_mensaje: veh.para_mensaje, cliente: c.nombre, item: pendienteItem_(r), unidad: k, ultima: ul.n, fecha: ul.fecha, meses: Math.round(hace / 30.4) });
+        return;
+      }
       if (s.nivel < 0) { sin.push({ equipo_id: e.id, vehiculo: e.nombre_corto, cliente: c.nombre, item: pendienteItem_(r), estado: s.estado }); return; }
       items.push({ id: r.id, version: r.version, codigo: r.codigo, item: pendienteItem_(r), descripcion: String(r.descripcion || '').slice(0, 120), km: o.km, horas: o.horas, fecha: o.fecha,
-        programado: r.estado === 'Programado', nivel: s.nivel, estado: s.estado, falta: s.falta, avisado_en: mantAvisado_(r) ? r.avisado_en : '' });
+        programado: r.estado === 'Programado', nivel: s.nivel, estado: s.estado, falta: s.falta, estimado: !!es, avisado_en: mantAvisado_(r) ? r.avisado_en : '' });
     });
     if (!items.length) return;
     items.sort(function (a, b) { return b.nivel - a.nivel || a.item.localeCompare(b.item); });
@@ -3851,7 +3918,7 @@ function mantencionesAvisar_(ctx) {
     if (pend.length) { g.por_avisar++; if (!g.prueba) n++; }
   });
   orden.sort(function (a, b) { return b.nivel - a.nivel || String(a.cliente).localeCompare(String(b.cliente)); });
-  return { hoy: hoy, por_avisar: n, clientes: orden, falta_cuando: falta, sin_lectura: sin, solo_trabajo: solo };
+  return { hoy: hoy, por_avisar: n, clientes: orden, falta_cuando: falta, sin_lectura: sin, solo_trabajo: solo, lectura_vieja: vieja, de_prueba: orden.filter(function (g) { return g.prueba && g.por_avisar; }).length };
 }
 function vistaMantencionesAvisar_(ctx) { requireAdmin_(ctx); return { data: mantencionesAvisar_(ctx), warnings: [] }; }
 /** Marca (o desmarca, avisado: false) lo que ya se le avisó al cliente. No envía nada. */
@@ -6173,7 +6240,7 @@ function revisarIntegridad_(ctx) {
  *     { tabla: 'SESIONES', accion: 'sesion_posterior', datos: { trabajo_id: '@trabajo', usuario_id: '@yo', … } } ] }
  *
  * Valores especiales en datos y buscar: '@ref' (id de una operación anterior), '@yo' (quien aplica),
- * '@usuario:correo o nombre' (un usuario activo).
+ * '@usuario:correo o nombre' (un usuario activo), '@servicio:SV-0001' (un servicio de la lista de precios).
  * buscar: si hay exactamente un registro vigente que calza, se reutiliza (no se crea ni se modifica);
  * si no hay, se crea; si hay varios, se detiene (AMBIGUO). Las ediciones de registros existentes se hacen en la app.
  */
@@ -6181,7 +6248,7 @@ function revisarIntegridad_(ctx) {
 var PAQUETE_FORMATO = 'EG-PAQUETE-1';
 var PAQUETE_MAX_OPS = 200;
 var PAQUETE_MAX_TEXTO = 40000;
-var PAQUETE_TABLAS_PROHIBIDAS = ['USUARIOS', 'TARIFAS', 'VALORES_TRABAJADOR', 'RECTIFICACIONES', 'PAQUETES', 'CUENTAS_COBRO', 'ENLACES_DIRECTOS'];
+var PAQUETE_TABLAS_PROHIBIDAS = ['USUARIOS', 'TARIFAS', 'SERVICIOS', 'VALORES_TRABAJADOR', 'RECTIFICACIONES', 'PAQUETES', 'CUENTAS_COBRO', 'ENLACES_DIRECTOS'];
 var PAQUETE_ACCIONES = ['crear', 'sesion_posterior', 'editar'];
 /** Tablas que un paquete no corrige (tienen su propio flujo en la app). */
 var PAQUETE_EDITAR_PROHIBIDAS = ['SESIONES', 'IMPUTACIONES', 'RECEPCIONES', 'MOV_INVENTARIO', 'LISTAS', 'CAPTURAS'];
@@ -6263,7 +6330,7 @@ function paqueteForma_(pq) {
   });
 }
 
-/** Reemplaza '@ref', '@yo' y '@usuario:…' por ids reales. */
+/** Reemplaza '@ref', '@yo', '@usuario:…' y '@servicio:SV-…' por ids reales. */
 function paqueteValor_(ctx, v, ids, n) {
   if (typeof v !== 'string' || v.charAt(0) !== '@') return v;
   if (v === '@yo') return ctx.user.id;
@@ -6272,6 +6339,12 @@ function paqueteValor_(ctx, v, ids, n) {
     var us = activeRows_(ctx, 'USUARIOS').filter(function (u) { return u.activo === true && (normTxt_(u.correo) === q || normTxt_(u.nombre) === q); });
     if (us.length !== 1) fail_('PAQUETE', n + ': ' + (us.length ? 'hay varios usuarios' : 'no hay un usuario activo') + ' que calce con "' + v.slice(9) + '".');
     return us[0].id;
+  }
+  // 1.54: la lista de precios no se toca desde un paquete, pero un cobro sí puede decir qué servicio es.
+  if (v.indexOf('@servicio:') === 0) {
+    var cs = v.slice(10).trim().toUpperCase(), sv = activeRows_(ctx, 'SERVICIOS').filter(function (x) { return x.codigo === cs; })[0];
+    if (!sv) fail_('PAQUETE', n + ': no hay un servicio vigente con el código "' + v.slice(10) + '". Míralo en proveedores-y-precios.md.');
+    return sv.id;
   }
   var ref = v.slice(1);
   if (!ids[ref]) fail_('PAQUETE', n + ': "' + v + '" no corresponde a una operación anterior del paquete.');
@@ -6388,6 +6461,16 @@ function nombreParecido_(a, b) {
 }
 function rutNorm_(r) { var x = String(r == null ? '' : r).toUpperCase().replace(/[^0-9K]/g, ''); return x.length >= 7 ? x : ''; }
 
+/** 1.54: un trabajo nuevo que se parece a otro del mismo vehículo (mismo día, o los dos abiertos). Solo avisa: puede ser otro de verdad. */
+function trabajoParecido_(ctx, datos, excluir) {
+  if (isEmpty_(datos.equipo_id) || isEmpty_(datos.descripcion)) return [];
+  var dia = function (t) { return localDate_(t.fecha_fin || t.fecha_inicio || t.prog_desde || ''); }, d = dia(datos), ab = datos.estado_ejecucion !== 'Ejecutado';
+  return activeRows_(ctx, 'TRABAJOS').filter(function (t) {
+    if (t.equipo_id !== datos.equipo_id || excluir[t.id] || t.estado_comercial === 'Anulado') return false;
+    return ((d && dia(t) === d) || (ab && t.estado_ejecucion !== 'Ejecutado')) && nombreParecido_(t.descripcion, datos.descripcion);
+  });
+}
+
 /** Registros existentes parecidos a uno nuevo. elegible = se puede usar en su lugar (misma tabla y, si aplica, mismo cliente). */
 function paqueteParecidos_(ctx, tabla, datos, excluir) {
   var out = [], vistos = {}, nomCli = {};
@@ -6484,6 +6567,7 @@ function paqueteEjecutar_(ctx, pq, baseOp, parcial, decisiones) {
       }
       if (!res && acc === 'crear') {
         var parecidos = PAQUETE_DECISION_TABLAS.indexOf(o.tabla) >= 0 ? paqueteParecidos_(ctx, o.tabla, datos, creados) : [];
+        var iguales = o.tabla === 'TRABAJOS' ? trabajoParecido_(ctx, datos, creados) : []; // 1.54
         // 1.11: cobro en un trabajo con fecha aproximada: se permite solo si Víctor lo autoriza en la vista previa.
         var trAprox = o.tabla === 'CONCEPTOS' && !isEmpty_(datos.trabajo_id) ? getRow_(ctx, 'TRABAJOS', datos.trabajo_id) : null;
         var esAprox = !!(trAprox && trAprox.fecha_aproximada === true && datos.etapa !== 'Anulado');
@@ -6492,6 +6576,7 @@ function paqueteEjecutar_(ctx, pq, baseOp, parcial, decisiones) {
         try { c = insertRow_(ctx, o.tabla, datos, { opId: opId }); } finally { if (esAprox) ctx._autorizaAproximado = false; }
         var avisosC = c.warnings || [];
         if (parecidos.length) avisosC = avisosC.filter(function (w) { return w.code !== 'DUPLICADO_POSIBLE'; }).concat([{ code: 'POSIBLE_DUPLICADO', message: 'Se parece a: ' + parecidos.map(function (x) { return x.codigo + ' ' + x.etiqueta + ' (' + x.motivo + ')'; }).join('; ') + '. Decide si es otro o el mismo.' }]);
+        if (iguales.length) avisosC = avisosC.concat([{ code: 'TRABAJO_PARECIDO', message: 'Ojo: se parece a ' + iguales.map(function (x) { return x.codigo + ' (' + segCorto_(x.descripcion, 60) + ')'; }).join(', ') + ', del mismo vehículo. Si es el mismo trabajo, no apliques este paquete: pídele a la IA que use ese código.' }]);
         res = { tabla: o.tabla, accion: acc, resultado: 'Nuevo', row: c.row, avisos: avisosC };
         if (parecidos.length) { res.requiere = 'duplicado'; res.candidatos = parecidos; res.decidido = dec[String(i + 1)] === 'nuevo'; }
         if (o.tabla === 'LISTAS') { res.requiere = 'lista'; res.decidido = dec[String(i + 1)] === 'ok'; }
@@ -7251,9 +7336,420 @@ function capturaMarcarBorrado_(ctx, p, hoyIso) {
   return { data: { captura: u.row, archivo_id: c.archivo_id }, warnings: [] };
 }
 
+/* ───────────────────────── 1.54: cerrar un trabajo y servicios con precio ─────────────────────────
+ * "Terminar y cerrar trabajo" junta en una sola pantalla lo que antes se hacía en seis: lectura, tiempo, qué se hizo, pendientes
+ * resueltos, repuestos instalados, el cobro y la próxima mantención. Se guarda todo junto o nada.
+ * El cobro tiene dos formas: por hora (valor hora + IVA) o por servicio (un precio final, ej. cambio de aceite o DPF).
+ */
+var CIERRE_FUENTE = 'App · Cerrar trabajo';
+var CIERRE_COBROS = ['hora', 'servicio', 'existente', 'nada', 'despues'];
+var CIERRE_MAX_MIN = 960; // 16 horas seguidas o en un día: más que eso es una sesión olvidada o un número mal escrito
+var SERVICIO_CASOS_MIN = 5; // con menos cobros, el promedio todavía no dice mucho
+
+/** Todas las lecturas conocidas de un vehículo, de la más antigua a la más nueva. Uso interno (no va al cliente). */
+function lecturasUso_(ctx, e, menosTrabajoId) {
+  var l = { km: [], horas: [] };
+  var add = function (k, v, fecha, o) { if (!isEmpty_(v) && Number(v) > 0 && fecha) l[k].push(Object.assign({ n: Number(v), fecha: fecha }, o)); };
+  activeRows_(ctx, 'TRABAJOS').forEach(function (t) {
+    if (t.equipo_id !== e.id || t.id === menosTrabajoId || t.estado_comercial === 'Anulado') return;
+    var f = localDate_(t.fecha_fin || t.fecha_inicio || ''), o = t.fecha_aproximada === true ? { aprox: true } : {};
+    add('km', t.km, f, o); add('horas', t.horas_equipo, f, o);
+  });
+  activeRows_(ctx, 'PENDIENTES').forEach(function (p) {
+    if (p.equipo_id !== e.id || p.cierre_cliente !== true || p.estado !== 'Resuelto') return;
+    add('km', p.cierre_km, p.fecha_cierre || '', { propio: true }); add('horas', p.cierre_horas, p.fecha_cierre || '', { propio: true });
+  });
+  ['km', 'horas'].forEach(function (k) { l[k].sort(function (a, b) { return a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : a.n - b.n; }); });
+  return l;
+}
+/** ¿La lectura escrita calza con las anteriores y las posteriores? Devuelve el aviso para la persona, o ''. */
+function lecturaRara_(lista, valor, fecha, unidad) {
+  var l = (lista || []).filter(function (x) { return !x.aprox; }), n = Number(valor), u = unidad === 'horas' ? ' horas' : ' km';
+  var dia = function (f) { return String(f).split('-').reverse().join('-'); };
+  var antes = l.filter(function (x) { return x.fecha <= fecha; }).pop(), despues = l.filter(function (x) { return x.fecha > fecha; })[0];
+  if (antes && n < antes.n) return 'Escribiste ' + numTexto_(n) + u + ', menos que los ' + numTexto_(antes.n) + u + ' que había el ' + dia(antes.fecha) + '.';
+  if (despues && n > despues.n) return 'Escribiste ' + numTexto_(n) + u + ', más que los ' + numTexto_(despues.n) + u + ' que se anotaron después, el ' + dia(despues.fecha) + '.';
+  if (antes) {
+    var dif = Math.round((n - antes.n) * 10) / 10, dias = Math.max(1, diasEntre_(antes.fecha, fecha));
+    if (unidad === 'horas' ? dif > 100 && dif / dias > 24 : dif > 5000 && dif / dias > 1000) return 'Serían ' + numTexto_(dif) + u + ' en ' + dias + (dias === 1 ? ' día' : ' días') + ' desde la última lectura (' + numTexto_(antes.n) + u + ', el ' + dia(antes.fecha) + '). ¿Sobra un número?';
+  }
+  return '';
+}
+/**
+ * Cuánto se usa el vehículo por día, según sus lecturas de los últimos 2 años. null si no alcanza para saberlo: menos de dos
+ * lecturas separadas por 14 días, alguna que baja, o la última con más de un año y medio.
+ */
+function ritmoUso_(lista, hoy) {
+  var l = (lista || []).filter(function (x) { var d = diasEntre_(x.fecha, hoy); return !x.aprox && d !== null && d >= 0 && d <= 730; });
+  if (l.length < 2 || l.some(function (x, i) { return i > 0 && x.n < l[i - 1].n; })) return null;
+  var ult = l[l.length - 1], dias = diasEntre_(l[0].fecha, ult.fecha), dif = ult.n - l[0].n, desde = diasEntre_(ult.fecha, hoy);
+  if (dias < 14 || !(dif > 0) || desde > 540) return null;
+  return { por_dia: dif / dias, por_mes: Math.round(dif / dias * 30.4 * 10) / 10, hoy: Math.round((ult.n + dif / dias * desde) * 10) / 10, ultima: ult, dias: dias };
+}
+
+/** Neto de un cobro. null si no se sabe si lleva IVA (no se adivina). */
+function cobroNeto_(c, ivaPct) {
+  if (isEmpty_(c.monto_cliente)) return null;
+  var m = Number(c.monto_cliente);
+  return c.iva === 'Incluido' ? Math.round(m / (1 + ivaPct / 100)) : c.iva === 'Más IVA' || c.iva === 'Exento' ? m : null;
+}
+/** Lo que pagó el cliente por un cobro (con "Más IVA" se le suma). */
+function cobroTotal_(c, ivaPct) { return c.iva === 'Más IVA' ? conIva_(Number(c.monto_cliente), ivaPct) : Number(c.monto_cliente); }
+function mediana_(l) { var s = l.slice().sort(function (a, b) { return a - b; }), m = Math.floor(s.length / 2); return !s.length ? null : s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2); }
+
+/**
+ * Resumen de una lista de cobros de mano de obra: cuántos, a cuánto, cuánto tiempo tomaron y cuánto quedó por hora trabajada.
+ * El tiempo sale de las sesiones ligadas a cada cobro (más el del ayudante). Lo que no se sabe no se cuenta.
+ */
+function cobrosResumen_(l, datos) {
+  var montos = l.map(function (c) { return cobroTotal_(c, datos.iva); }), con = [], min = 0, ayu = 0, neto = 0;
+  l.forEach(function (c) {
+    var s = datos.tiempo[c.id], n = cobroNeto_(c, datos.iva);
+    if (!s || !(s.min > 0) || n === null) return;
+    con.push(c); min += s.min; ayu += s.ayu; neto += n;
+  });
+  var orden = l.slice().sort(function (a, b) { var x = datos.fecha(a), y = datos.fecha(b); return x < y ? 1 : x > y ? -1 : String(a.creado_en) < String(b.creado_en) ? 1 : -1; }), u = orden[0];
+  // Margen de repuestos: solo en trabajos donde todos los repuestos e insumos cobrados tienen su costo anotado.
+  var vistos = {}, margen = [], sinCosto = 0;
+  l.forEach(function (c) {
+    if (isEmpty_(c.trabajo_id) || vistos[c.trabajo_id]) return; vistos[c.trabajo_id] = true;
+    var rep = (datos.porTrabajo[c.trabajo_id] || []).filter(function (x) { return ['Repuesto', 'Insumo', 'Envío'].indexOf(x.tipo) >= 0; });
+    if (!rep.length) return;
+    if (rep.some(function (x) { return isEmpty_(x.costo_proveedor); })) { sinCosto++; return; }
+    margen.push(rep.reduce(function (s, x) { return s + cobroTotal_(x, datos.iva) - Number(x.costo_proveedor); }, 0));
+  });
+  return {
+    veces: l.length, suficiente: l.length >= SERVICIO_CASOS_MIN,
+    ultimo: u ? { monto: cobroTotal_(u, datos.iva), fecha: datos.fecha(u), equipo: datos.equipo(u), codigo: u.codigo } : null,
+    mediana: mediana_(montos), minimo: montos.length ? Math.min.apply(null, montos) : null, maximo: montos.length ? Math.max.apply(null, montos) : null,
+    con_tiempo: con.length, minutos_prom: con.length ? Math.round(min / con.length) : null, ayudante_prom: con.length && ayu ? Math.round(ayu / con.length) : 0,
+    neto_hora: con.length ? Math.round(neto / ((min + ayu) / 60)) : null,
+    margen_prom: margen.length ? Math.round(margen.reduce(function (s, x) { return s + x; }, 0) / margen.length) : null, margen_casos: margen.length, sin_costo: sinCosto
+  };
+}
+/** Cobros de mano de obra que cuentan para las estadísticas, con su tiempo. Sin anulados, sin cotizados y sin clientes de prueba. */
+function serviciosDatos_(ctx) {
+  var prueba = {}, trab = {}, eqs = {}, tiempo = {}, porTrabajo = {};
+  rows_(ctx, 'CLIENTES').forEach(function (c) { if (c.estado === 'Prueba') prueba[c.id] = true; });
+  rows_(ctx, 'TRABAJOS').forEach(function (t) { trab[t.id] = t; });
+  rows_(ctx, 'EQUIPOS').forEach(function (e) { eqs[e.id] = e; });
+  activeRows_(ctx, 'SESIONES').forEach(function (s) {
+    if (isEmpty_(s.concepto_id) || s.estado !== 'Cerrada') return;
+    var x = tiempo[s.concepto_id] || (tiempo[s.concepto_id] = { min: 0, ayu: 0 });
+    x.min += Number(s.duracion_min) || 0; x.ayu += Number(s.ayudante_min) || 0;
+  });
+  var cobros = activeRows_(ctx, 'CONCEPTOS').filter(function (c) { return c.aportante === 'Taller' && c.etapa === 'Confirmado' && !isEmpty_(c.monto_cliente) && !prueba[c.cliente_id]; });
+  cobros.forEach(function (c) { if (!isEmpty_(c.trabajo_id)) (porTrabajo[c.trabajo_id] = porTrabajo[c.trabajo_id] || []).push(c); });
+  return {
+    iva: ivaPct_(ctx), cobros: cobros, tiempo: tiempo, porTrabajo: porTrabajo,
+    fecha: function (c) { var t = trab[c.trabajo_id]; return localDate_((t && (t.fecha_fin || t.fecha_inicio)) || c.creado_en) || ''; },
+    equipo: function (c) { var t = trab[c.trabajo_id], e = eqs[c.equipo_id || (t && t.equipo_id)]; return e ? e.nombre_corto || e.codigo : ''; }
+  };
+}
+/** De quién es el valor hora: de quien se pide; si no tiene, del administrador que sí tenga (quien trabaja los autos). */
+function valorHoraDe_(ctx, usuarioId, tipo, fecha) {
+  var ids = [usuarioId, ctx.user.id].concat(activeRows_(ctx, 'USUARIOS').filter(function (u) { return u.activo === true && u.rol === 'Administrador'; }).map(function (u) { return u.id; })), r = null;
+  ids.some(function (id) { var x = id ? tarifaVigente_(ctx, id, tipo, fecha) : null; if (x) r = { usuario_id: id, valor: Number(x.valor_hora) }; return !!x; });
+  return r;
+}
+/** Cambia el valor de la hora normal desde hoy: cierra la tarifa anterior y crea la nueva, junto o nada. Lo ya trabajado conserva su valor. */
+function valorHoraFijar_(ctx, p) {
+  requireAdmin_(ctx);
+  var u = mustGet_(ctx, 'USUARIOS', p.usuario_id || ctx.user.id, 'Usuario'), v = cierreEntero_(p.valor, 'Valor hora', 1), hoy = today_(ctx), meta = { opId: p.op_id, motivo: 'Nuevo valor hora', fuente: 'App · Servicios y precios' };
+  if (ctx._opRepetida) return { data: { valor_hora: v }, warnings: [], duplicate: true };
+  var t = tarifaVigente_(ctx, u.id, '', hoy), hasta = t ? t.hasta || '' : '';
+  if (t && Number(t.valor_hora) === v) return { data: { valor_hora: v }, warnings: [] };
+  if (t && t.desde === hoy) { updateRow_(ctx, 'TARIFAS', t.id, t.version, { valor_hora: v }, meta); return { data: { valor_hora: v }, warnings: [] }; }
+  if (t) updateRow_(ctx, 'TARIFAS', t.id, t.version, { hasta: sumarDias_(hoy, -1) }, meta);
+  else hasta = activeRows_(ctx, 'TARIFAS').filter(function (x) { return x.usuario_id === u.id && isEmpty_(x.tipo_trabajo) && x.desde > hoy; }).map(function (x) { return sumarDias_(x.desde, -1); }).sort()[0] || '';
+  insertRow_(ctx, 'TARIFAS', { usuario_id: u.id, valor_hora: v, desde: hoy, hasta: hasta }, { opId: p.op_id });
+  return { data: { valor_hora: v }, warnings: [] };
+}
+/** "Servicios y precios": cada servicio con lo que se ha cobrado de verdad, y cuánto está quedando por hora en general. */
+function vistaServicios_(ctx) {
+  requireAdmin_(ctx);
+  var d = serviciosDatos_(ctx), hoy = today_(ctx), t = valorHoraDe_(ctx, ctx.user.id, '', hoy);
+  var servicios = activeRows_(ctx, 'SERVICIOS').map(function (s) {
+    return { id: s.id, codigo: s.codigo, version: s.version, nombre: s.nombre, precio: isEmpty_(s.precio) ? null : Number(s.precio), minutos: isEmpty_(s.minutos) ? null : Number(s.minutos), incluye: s.incluye || '', aplica_a: s.aplica_a || '', inactivo: s.inactivo === true,
+      datos: cobrosResumen_(d.cobros.filter(function (c) { return c.servicio_id === s.id; }), d) };
+  }).sort(function (a, b) { return (a.inactivo ? 1 : 0) - (b.inactivo ? 1 : 0) || b.datos.veces - a.datos.veces || a.nombre.localeCompare(b.nombre); });
+  var mo = d.cobros.filter(function (c) { return c.tipo === 'Mano de obra'; }), desde = sumarDias_(hoy, -365);
+  var sueltos = mo.filter(function (c) { return isEmpty_(c.servicio_id); }).sort(function (a, b) { var x = d.fecha(a), y = d.fecha(b); return x < y ? 1 : x > y ? -1 : String(a.codigo) < String(b.codigo) ? 1 : -1; });
+  return { data: {
+    hoy: hoy, iva_pct: d.iva, casos_min: SERVICIO_CASOS_MIN, valor_hora: t ? t.valor : null, valor_hora_de: t ? t.usuario_id : ctx.user.id, servicios: servicios,
+    anio: cobrosResumen_(mo.filter(function (c) { return d.fecha(c) >= desde; }), d),
+    sin_servicio_total: sueltos.length,
+    sin_servicio: sueltos.slice(0, 20).map(function (c) { var s = d.tiempo[c.id]; return { id: c.id, version: c.version, codigo: c.codigo, descripcion: String(c.descripcion || '').slice(0, 120), monto: cobroTotal_(c, d.iva), fecha: d.fecha(c), equipo: d.equipo(c), minutos: s ? s.min : null }; })
+  }, warnings: [] };
+}
+
+/** Tiempo de un trabajo que todavía no respalda ningún cobro (sin el de presupuestos, que es interno). */
+function cierreSesiones_(ctx, trabajoId) {
+  return activeRows_(ctx, 'SESIONES').filter(function (s) { return s.trabajo_id === trabajoId && s.estado !== 'Anulada' && isEmpty_(s.concepto_id) && !esTiempoPs_(s); })
+    .sort(function (a, b) { var x = String(a.inicio || a.fecha), y = String(b.inicio || b.fecha); return x < y ? -1 : x > y ? 1 : 0; });
+}
+function cierreCobros_(ctx, trabajoId) { return activeRows_(ctx, 'CONCEPTOS').filter(function (c) { return c.trabajo_id === trabajoId && c.aportante === 'Taller' && c.etapa !== 'Anulado'; }); }
+/** Pedidos del vehículo que todavía no dicen si se instalaron. */
+function cierrePedidos_(ctx, t) {
+  return activeRows_(ctx, 'PEDIDOS').filter(function (x) {
+    return x.cliente_id === t.cliente_id && x.estado !== 'Cancelado' && (isEmpty_(x.resultado) || x.resultado === 'Por confirmar') && x.devolucion !== 'Por devolver' && PEDIDO_DEVUELTO.indexOf(x.devolucion) < 0 && pedidoEquipo_(ctx, x) === t.equipo_id;
+  });
+}
+function cierrePendientes_(ctx, t) { return activeRows_(ctx, 'PENDIENTES').filter(function (x) { return x.equipo_id === t.equipo_id && x.cliente_id === t.cliente_id && pendienteVigente_(x) && x.estado_aporte !== 'Borrador'; }); }
+function cierreTrabajo_(ctx, id) {
+  var t = mustGet_(ctx, 'TRABAJOS', id, 'Trabajo');
+  if (t.anulado === true || t.estado_comercial === 'Anulado') fail_('ANULADO', 'El trabajo ' + t.codigo + ' está anulado.');
+  // Los datos de un trabajo tienen que ser del mismo cliente que el vehículo (regla general): si ya cambió de dueño, se dice claro.
+  var e = getRow_(ctx, 'EQUIPOS', t.equipo_id);
+  if (e && e.cliente_id !== t.cliente_id) fail_('OTRO_DUENO', 'El vehículo de ' + t.codigo + ' ahora está a nombre de otro cliente, así que este trabajo ya no se puede cerrar desde aquí. No se guardó nada.');
+  return t;
+}
+
+/** Lo que se ve al abrir "Terminar y cerrar trabajo". No escribe. */
+function cierreDatos_(ctx, p) {
+  requireAdmin_(ctx);
+  var t = cierreTrabajo_(ctx, p.trabajo_id), e = getRow_(ctx, 'EQUIPOS', t.equipo_id) || {}, c = getRow_(ctx, 'CLIENTES', t.cliente_id) || {}, hoy = today_(ctx), ahora = toMs_(now_(ctx));
+  var us = {}; rows_(ctx, 'USUARIOS').forEach(function (u) { us[u.id] = u.nombre; });
+  var ses = cierreSesiones_(ctx, t.id).map(function (s) {
+    var ab = s.estado === 'Abierta', min = ab ? Math.max(0, Math.round((ahora - toMs_(s.inicio)) / 60000)) : Number(s.duracion_min) || 0;
+    return { id: s.id, codigo: s.codigo, persona: us[s.usuario_id] || '', fecha: s.fecha, inicio: s.inicio || '', abierta: ab, minutos: min, cobrar: Number(s.min_facturables) || min, usuario_id: s.usuario_id, ayudante_min: Number(s.ayudante_min) || 0, tarifa: isEmpty_(s.tarifa_valor) ? null : Number(s.tarifa_valor) };
+  });
+  var ultima = ses.length ? ses[ses.length - 1].fecha : '', tf = valorHoraDe_(ctx, ses.length ? ses[ses.length - 1].usuario_id : '', t.tipo_trabajo, hoy);
+  var cobros = cierreCobros_(ctx, t.id), hechos = {}, iva = ivaPct_(ctx), d = serviciosDatos_(ctx);
+  activeRows_(ctx, 'DETALLE').forEach(function (x) { if (x.trabajo_id === t.id && !isEmpty_(x.item_mantencion) && x.estado_aporte === 'Aprobado') hechos[x.item_mantencion] = true; });
+  return { data: {
+    trabajo: { id: t.id, codigo: t.codigo, version: t.version, descripcion: t.descripcion, tipo_trabajo: t.tipo_trabajo || '', estado_ejecucion: t.estado_ejecucion, estado_pago: t.estado_pago, estado_revision: t.estado_revision, km: isEmpty_(t.km) ? null : Number(t.km), horas_equipo: isEmpty_(t.horas_equipo) ? null : Number(t.horas_equipo), fecha_inicio: t.fecha_inicio || '', fecha_fin: t.fecha_fin || '', proxima_km: isEmpty_(t.proxima_km) ? null : Number(t.proxima_km), proxima_horas: isEmpty_(t.proxima_horas) ? null : Number(t.proxima_horas), proxima_fecha: t.proxima_fecha || '', aproximado: t.fecha_aproximada === true },
+    equipo: { id: t.equipo_id, nombre: e.nombre_corto || '', patente: e.patente || '', unidad: e.unidad_uso || 'km' },
+    cliente: { id: t.cliente_id, nombre: c.nombre || '', prueba: c.estado === 'Prueba' },
+    hoy: hoy, fecha: !isEmpty_(t.fecha_fin) ? localDate_(t.fecha_fin) : t.estado_ejecucion !== 'Ejecutado' && ultima && ultima <= hoy ? ultima : hoy,
+    iva_pct: iva, valor_hora: tf ? tf.valor : null,
+    lecturas: lecturasUso_(ctx, { id: t.equipo_id }, t.id), sesiones: ses,
+    cobros: cobros.map(function (x) { return { id: x.id, codigo: x.codigo, tipo: x.tipo, descripcion: segCorto_(x.descripcion, 90), monto: isEmpty_(x.monto_cliente) ? null : cobroTotal_(x, iva), etapa: x.etapa }; }),
+    pedidos: cierrePedidos_(ctx, t).map(function (x) { var co = getRow_(ctx, 'CONCEPTOS', x.concepto_id); return { id: x.id, version: x.version, codigo: x.codigo, articulo: x.articulo, cantidad: isEmpty_(x.cantidad) ? null : Number(x.cantidad), unidad: x.unidad || '', estado: x.estado, de_este: !!co && co.trabajo_id === t.id }; }),
+    pendientes: cierrePendientes_(ctx, t).map(function (x) { return { id: x.id, version: x.version, codigo: x.codigo, tipo: x.tipo || '', item: x.item_mantencion || '', descripcion: String(x.descripcion || '').slice(0, 200), objetivo: x.objetivo || (isEmpty_(x.objetivo_km) && isEmpty_(x.objetivo_horas) && isEmpty_(x.objetivo_fecha) ? '' : pendienteObjetivo_({ km: x.objetivo_km, horas: x.objetivo_horas, fecha: x.objetivo_fecha })) }; }),
+    items: (listasActivas_(ctx).items_mantencion || []).filter(function (x) { return x !== 'Otro'; }), hechos: Object.keys(hechos),
+    servicios: activeRows_(ctx, 'SERVICIOS').filter(function (s) { return s.inactivo !== true; }).map(function (s) {
+      var r = cobrosResumen_(d.cobros.filter(function (x) { return x.servicio_id === s.id; }), d);
+      return { id: s.id, codigo: s.codigo, nombre: s.nombre, precio: isEmpty_(s.precio) ? null : Number(s.precio), minutos: isEmpty_(s.minutos) ? null : Number(s.minutos), incluye: s.incluye || '', aplica_a: s.aplica_a || '', veces: r.veces, ultimo: r.ultimo, minutos_prom: r.minutos_prom };
+    }).sort(function (a, b) { return b.veces - a.veces || a.nombre.localeCompare(b.nombre); }),
+    notas_reloj: notasRelojPendientes_(ctx, t.id).map(function (x) { return { codigo: x.codigo, texto: String(x.texto).slice(0, 200) }; })
+  }, warnings: [] };
+}
+
+/** Fecha y hora de término que corresponde al día elegido. */
+function cierreFin_(ctx, t, fecha, sesiones) {
+  var hoy = today_(ctx);
+  if (!isIsoDate_(fecha)) fail_('VALOR_INVALIDO', 'Indica qué día terminó el trabajo.');
+  if (fecha > hoy) fail_('VALOR_INVALIDO', 'La fecha de término no puede ser futura.');
+  if (!isEmpty_(t.fecha_fin) && localDate_(t.fecha_fin) === fecha) return t.fecha_fin;
+  if (!isEmpty_(t.fecha_inicio) && fecha < localDate_(t.fecha_inicio)) fail_('FECHAS', 'El trabajo empezó el ' + localDate_(t.fecha_inicio).split('-').reverse().join('-') + ': no puede haber terminado antes.');
+  if (fecha === hoy) return now_(ctx);
+  var a = fecha.split('-').map(Number), fin = new Date(chileMs_(a[0], a[1], a[2], 12, 0)).toISOString();
+  sesiones.forEach(function (s) { if (!isEmpty_(s.fin) && localDate_(s.fin) === fecha && toMs_(s.fin) > toMs_(fin)) fin = s.fin; });
+  return !isEmpty_(t.fecha_inicio) && toMs_(fin) < toMs_(t.fecha_inicio) ? t.fecha_inicio : fin;
+}
+function cierreEntero_(v, nombre, min) {
+  if (!(typeof v === 'number' && Math.floor(v) === v && v >= min)) fail_('VALOR_INVALIDO', nombre + ': escribe un número entero' + (min > 0 ? ' mayor que cero' : '') + '.');
+  return v;
+}
+
+/** Lo que se va a cobrar, revisado y calculado. No escribe. */
+function cierreCobro_(ctx, t, c) {
+  var modo = String((c && c.modo) || ''), iva = ivaPct_(ctx);
+  if (CIERRE_COBROS.indexOf(modo) < 0) fail_('REQUERIDO', 'Falta decir cómo se cobra este trabajo.');
+  var r = { modo: modo }, manos = cierreCobros_(ctx, t.id).filter(function (x) { return x.tipo === 'Mano de obra'; });
+  if ((modo === 'hora' || modo === 'servicio') && manos.length && c.confirmar_doble !== true) fail_('POSIBLE_DOBLE_COBRO', 'Este trabajo ya tiene mano de obra cobrada (' + manos.map(function (x) { return x.codigo + (isEmpty_(x.monto_cliente) ? '' : ' por $' + numTexto_(cobroTotal_(x, iva))); }).join(', ') + '). Si es otro cobro, confírmalo.', { cobros: manos.map(function (x) { return x.codigo; }) });
+  if (modo === 'hora') {
+    r.minutos = cierreEntero_(c.minutos, 'Minutos a cobrar', 1); r.valor_hora = cierreEntero_(c.valor_hora, 'Valor hora', 1);
+    r.monto = conIva_(Math.round(r.valor_hora * r.minutos / 60), iva);
+    r.descripcion = 'Mano de obra ' + t.codigo;
+    r.nota = r.minutos + ' min a $' + numTexto_(r.valor_hora) + ' + IVA la hora';
+  } else if (modo === 'servicio') {
+    r.monto = cierreEntero_(c.precio, 'Precio del servicio', 1);
+    if (!isEmpty_(c.servicio_id)) {
+      r.servicio = mustGet_(ctx, 'SERVICIOS', c.servicio_id, 'Servicio');
+      if (r.servicio.anulado === true) fail_('ANULADO', 'El servicio ' + r.servicio.codigo + ' está anulado.');
+      r.descripcion = r.servicio.nombre;
+    } else {
+      r.descripcion = String(c.nombre || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!r.descripcion) fail_('REQUERIDO', 'Escribe el nombre del servicio (ej. Cambio de aceite).');
+      r.guardar = c.guardar === true;
+    }
+    r.nota = 'Precio de servicio';
+  } else if (modo === 'existente') {
+    r.concepto = mustGet_(ctx, 'CONCEPTOS', c.concepto_id, 'Cobro');
+    if (r.concepto.trabajo_id !== t.id || r.concepto.aportante !== 'Taller' || r.concepto.etapa === 'Anulado' || r.concepto.anulado === true) fail_('VALOR_INVALIDO', 'Ese cobro no es de este trabajo o está anulado.');
+  } else if (modo === 'nada') {
+    r.motivo = String(c.motivo || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    if (!r.motivo) fail_('REQUERIDO', 'Escribe por qué no se cobra (ej. garantía, cortesía).');
+    if (manos.length) fail_('TIENE_COBROS', 'La mano de obra de este trabajo ya está cobrada (' + manos.map(function (x) { return x.codigo; }).join(', ') + '). Anula ese cobro primero, o elige "Ya está cobrado".');
+    r.otros = cierreCobros_(ctx, t.id).length > 0; // solo hay repuestos u otros cobros: el trabajo sí se paga, la mano de obra no
+  }
+  if ((modo === 'hora' || modo === 'servicio') && !isEmpty_(c.descripcion)) r.descripcion = String(c.descripcion).replace(/\s+/g, ' ').trim().slice(0, 120) || r.descripcion;
+  if (!isEmpty_(c.factura)) r.factura = c.factura;
+  return r;
+}
+
+/** Cómo va el pago del trabajo según sus cobros y lo ya abonado. '' = falta un monto o hay cobros sin confirmar. Con "Más IVA" no se da por pagado. */
+function cierreEstadoPago_(ctx, trabajoId) {
+  var sus = cierreCobros_(ctx, trabajoId), ids = {}, total = 0;
+  if (!sus.length || sus.some(function (x) { return x.etapa !== 'Confirmado' || isEmpty_(x.monto_cliente); })) return sus.length ? 'Pendiente' : '';
+  sus.forEach(function (x) { ids[x.id] = true; total += Number(x.monto_cliente); });
+  var pag = sumBy_(activeRows_(ctx, 'IMPUTACIONES').filter(function (i) { return ids[i.concepto_id]; }), 'monto');
+  return !(pag > 0) ? 'Pendiente' : pag >= total && !sus.some(function (x) { return x.iva === 'Más IVA'; }) ? 'Pagado' : 'Parcial';
+}
+
+/** Cierra el trabajo con todo lo que se marcó en la pantalla: se guarda todo junto o nada. */
+function cierreGuardar_(ctx, p) {
+  requireAdmin_(ctx);
+  var t = cierreTrabajo_(ctx, p.trabajo_id), w = [], op = p.op_id, hoy = today_(ctx);
+  if (ctx._opRepetida) return { data: { trabajo: t.codigo, repetido: true }, warnings: [], duplicate: true };
+  if (Number(p.version) !== Number(t.version)) fail_('CONFLICTO', 'El trabajo ' + t.codigo + ' cambió mientras lo cerrabas. No se guardó nada: vuelve a abrir el cierre.');
+  var e = mustGet_(ctx, 'EQUIPOS', t.equipo_id, 'Vehículo'), fuente = CIERRE_FUENTE, motivo = 'Cierre de ' + t.codigo, r = { trabajo: t.codigo };
+  var meta = { opId: op, motivo: motivo, fuente: fuente }, lista = function (v) { return Array.isArray(v) ? v : []; };
+  var avisos = function (res, menos) { (res.warnings || []).forEach(function (x) { if ((menos || []).indexOf(x.code) < 0) w.push(x); }); return res; };
+
+  // 1. Tiempo: se detiene lo que esté corriendo (o se corrige si quedó abierto por olvido) y se suma lo que no se midió.
+  var corr = {}; lista(p.abiertas).forEach(function (x) { if (x && !isEmpty_(x.minutos)) corr[x.id] = cierreEntero_(x.minutos, 'Minutos de la sesión abierta', 0); });
+  cierreSesiones_(ctx, t.id).filter(function (s) { return s.estado === 'Abierta'; }).forEach(function (s) {
+    var extra = {}, lleva = corr[s.id] !== undefined ? corr[s.id] : Math.round((toMs_(now_(ctx)) - toMs_(s.inicio)) / 60000);
+    if (lleva > CIERRE_MAX_MIN) fail_('SESION_LARGA', 'La sesión ' + s.codigo + ' lleva ' + Math.round(lleva / 60) + ' horas corriendo: parece olvidada. Corrige los minutos trabajados.');
+    if (corr[s.id] !== undefined) {
+      var fin = toMs_(s.inicio) + corr[s.id] * 60000;
+      if (fin > toMs_(now_(ctx)) + 60000) fail_('VALOR_INVALIDO', 'La sesión ' + s.codigo + ' no puede durar más que el tiempo que ha pasado desde que empezó.');
+      extra = { fin: new Date(Math.min(fin, toMs_(now_(ctx)))).toISOString(), precision: 'Informada' };
+    }
+    avisos(cerrarSesionInterna_(ctx, s, '', op, extra), ['SIN_TARIFA']);
+  });
+  lista(p.horas_extra).forEach(function (x, i) {
+    var min = cierreEntero_(x && x.minutos, 'Minutos trabajados', 1);
+    if (min > CIERRE_MAX_MIN) fail_('VALOR_INVALIDO', 'Son más de 16 horas en un día: revisa los minutos.');
+    if (!isIsoDate_(x.fecha) || x.fecha > hoy) fail_('VALOR_INVALIDO', 'El tiempo que agregas necesita una fecha, y no puede ser futura.');
+    avisos(sesionPosterior_(ctx, { trabajo_id: t.id, usuario_id: x.usuario_id || ctx.user.id, fecha: x.fecha, duracion_min: min, precision: 'Informada', notas: 'Agregado al cerrar el trabajo', op_id: op + '#h' + i }), ['SIN_HORARIO', 'SIN_TARIFA']);
+  });
+  var ses = cierreSesiones_(ctx, t.id), todas = activeRows_(ctx, 'SESIONES').filter(function (s) { return s.trabajo_id === t.id && s.estado === 'Cerrada' && !esTiempoPs_(s); });
+  if (!isEmpty_(p.ayudante_min) && p.ayudante_min !== 0) {
+    var am = cierreEntero_(p.ayudante_min, 'Minutos del ayudante', 0), su = ses.length ? ses[ses.length - 1] : todas[todas.length - 1];
+    if (!su) fail_('REQUERIDO', 'Para anotar al ayudante primero agrega el tiempo del trabajo.');
+    sysUpdate_(ctx, 'SESIONES', su.id, { ayudante_min: (Number(su.ayudante_min) || 0) + am }, 'Tiempo de ayudante');
+    r.ayudante_min = am;
+  }
+
+  // 2. El trabajo: término, lectura, próxima y estados.
+  var fin2 = cierreFin_(ctx, t, String(p.fecha || (isEmpty_(t.fecha_fin) ? hoy : localDate_(t.fecha_fin))), todas), dia = localDate_(fin2), cam = {}, lect = lecturasUso_(ctx, e, t.id);
+  [['km', 'km', 'Kilometraje', 1], ['horas', 'horas_equipo', 'Horómetro', 0]].forEach(function (k) {
+    var v = p[k[0]]; if (isEmpty_(v)) return;
+    if (!(typeof v === 'number' && v > 0) || (k[3] && Math.floor(v) !== v)) fail_('VALOR_INVALIDO', k[2] + ': escribe un número mayor que cero' + (k[3] ? ', sin decimales' : '') + '.');
+    if (Number(t[k[1]]) === v) return;
+    var raro = lecturaRara_(lect[k[0]], v, dia, k[0]);
+    if (raro && p.confirmar_lectura !== true) fail_('LECTURA_RARA', raro + ' Si está bien, confírmalo.');
+    cam[k[1]] = v;
+  });
+  if (isEmpty_(t.km) && isEmpty_(t.horas_equipo) && isEmpty_(cam.km) && isEmpty_(cam.horas_equipo) && p.sin_lectura !== true) fail_('LECTURA_FALTA', 'Escribe los km o las horas del vehículo, o marca que no se pudo leer.');
+  var cobro = cierreCobro_(ctx, t, p.cobro), px = p.proxima || null, prox = hechoProxima_(px), itemPx = px && !isEmpty_(px.item) ? String(px.item) : '';
+  if (prox) {
+    var kmAhora = isEmpty_(cam.km) ? t.km : cam.km, hrAhora = isEmpty_(cam.horas_equipo) ? t.horas_equipo : cam.horas_equipo;
+    if (prox.objetivo_km && !isEmpty_(kmAhora) && prox.objetivo_km <= Number(kmAhora)) fail_('VALOR_INVALIDO', 'La próxima (' + numTexto_(prox.objetivo_km) + ' km) tiene que ser después de los km de hoy (' + numTexto_(kmAhora) + ').');
+    if (prox.objetivo_horas && !isEmpty_(hrAhora) && prox.objetivo_horas <= Number(hrAhora)) fail_('VALOR_INVALIDO', 'La próxima (' + numTexto_(prox.objetivo_horas) + ' horas) tiene que ser después de las horas de hoy (' + numTexto_(hrAhora) + ').');
+    if (prox.objetivo_fecha && (!isIsoDate_(prox.objetivo_fecha) || prox.objetivo_fecha <= dia)) fail_('VALOR_INVALIDO', 'La fecha de la próxima tiene que ser después del trabajo.');
+    [['objetivo_km', 'proxima_km'], ['objetivo_horas', 'proxima_horas'], ['objetivo_fecha', 'proxima_fecha']].forEach(function (k) { if (!isEmpty_(prox[k[0]]) && String(t[k[1]]) !== String(prox[k[0]])) cam[k[1]] = prox[k[0]]; });
+  }
+  if (t.estado_ejecucion !== 'Ejecutado') cam.estado_ejecucion = 'Ejecutado';
+  if (t.estado_revision !== 'Revisado') cam.estado_revision = 'Revisado';
+  if (t.fecha_fin !== fin2) cam.fecha_fin = fin2;
+  if (isEmpty_(t.fecha_inicio)) { var pri = todas.filter(function (s) { return !isEmpty_(s.inicio) && toMs_(s.inicio) <= toMs_(fin2); }).map(function (s) { return s.inicio; }).sort()[0]; if (pri) cam.fecha_inicio = pri; }
+  if (cobro.modo === 'nada') {
+    var nota = (cobro.otros ? 'Mano de obra sin cobro: ' : 'No se cobró: ') + cobro.motivo;
+    if (!cobro.otros && t.estado_pago !== 'No aplica') cam.estado_pago = 'No aplica';
+    if (String(t.notas || '').indexOf(nota) < 0) cam.notas = (t.notas ? t.notas + '\n' : '') + nota + ' (' + hoy.split('-').reverse().join('-') + ')';
+  }
+  // Cerrar las sesiones pudo mover el estado del trabajo: se parte de cómo está ahora (la versión ya se revisó al principio).
+  if (Object.keys(cam).length) avisos(updateRow_(ctx, 'TRABAJOS', t.id, getRow_(ctx, 'TRABAJOS', t.id).version, cam, meta), ['KM_FALTA']);
+
+  // 3. Qué se cambió (arma el resumen de mantención del cliente).
+  var ya = {}, enLista = listasActivas_(ctx).items_mantencion || [], n = 0;
+  activeRows_(ctx, 'DETALLE').forEach(function (x) { if (x.trabajo_id === t.id && !isEmpty_(x.item_mantencion) && x.estado_aporte === 'Aprobado') ya[x.item_mantencion] = true; });
+  lista(p.hechos).forEach(function (x, i) {
+    var it = String((x && x.item) || ''), txt = String((x && x.detalle) || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (enLista.indexOf(it) < 0) fail_('VALOR_INVALIDO', 'El ítem "' + it + '" no está en la lista de mantención.');
+    if (ya[it]) return; ya[it] = true;
+    avisos(insertRow_(ctx, 'DETALLE', { trabajo_id: t.id, tipo: 'Procedimiento', componente: it, item_mantencion: it, descripcion: 'Cambio de ' + it.charAt(0).toLowerCase() + it.slice(1) + (txt ? ': ' + txt : ''), aportante: 'Taller', fuente: fuente }, { opId: op + '#d' + i }), ['KM_FALTA']);
+    n++;
+  });
+  r.hechos = n;
+
+  // 4. Pendientes que quedaron resueltos con este trabajo, y lo que quedó por hacer.
+  r.resueltos = [];
+  lista(p.resuelve).forEach(function (x) {
+    var pe = mustGet_(ctx, 'PENDIENTES', x && x.id, 'Pendiente');
+    if (pe.equipo_id !== t.equipo_id || pe.cliente_id !== t.cliente_id) fail_('VALOR_INVALIDO', 'El pendiente ' + pe.codigo + ' es de otro vehículo.');
+    if (pe.anulado === true || !pendienteVigente_(pe)) { w.push({ code: 'YA_CERRADO', message: 'El pendiente ' + pe.codigo + ' ya estaba cerrado.' }); return; }
+    if (Number(x.version) !== Number(pe.version)) fail_('CONFLICTO', 'El pendiente ' + pe.codigo + ' cambió mientras cerrabas el trabajo. No se guardó nada: vuelve a abrir el cierre.');
+    avisos(updateRow_(ctx, 'PENDIENTES', pe.id, pe.version, { estado: 'Resuelto', fecha_cierre: dia, motivo_cierre: 'Hecho en ' + t.codigo }, { opId: op, motivo: motivo, fuente: fuente, noRect: true }));
+    r.resueltos.push(pe.codigo);
+  });
+  var falta = String(p.quedo_pendiente || '').replace(/\s+/g, ' ').trim().slice(0, 300), tipos = listasActivas_(ctx).tipos_pendiente || [];
+  if (falta) r.pendiente = avisos(insertRow_(ctx, 'PENDIENTES', { equipo_id: e.id, trabajo_origen_id: t.id, tipo: tipos.indexOf('Reparación') >= 0 ? 'Reparación' : '', descripcion: falta }, { opId: op + '#q' })).row.codigo;
+
+  // 5. Repuestos instalados (los mismos pasos que en Cierre: recepción, salida de inventario e Instalado).
+  if (lista(p.pedidos).length) {
+    lista(p.pedidos).forEach(function (x) { var pd = mustGet_(ctx, 'PEDIDOS', x && x.id, 'Pedido'); if (pd.cliente_id !== t.cliente_id || pedidoEquipo_(ctx, pd) !== t.equipo_id) fail_('VALOR_INVALIDO', 'El pedido ' + pd.codigo + ' es de otro vehículo.'); });
+    var pl = pedidosLote_(ctx, { accion: 'instalado', items: p.pedidos, fecha: dia, evidencia: 'Instalado en ' + t.codigo, op_id: op + '#p' });
+    r.instalados = pl.data.hechos; avisos(pl);
+  }
+
+  // 6. El cobro, con el tiempo que lo respalda.
+  if (cobro.modo === 'hora' || cobro.modo === 'servicio') {
+    var sv = cobro.servicio;
+    if (!sv && cobro.guardar) {
+      var clave = normTxt_(String(p.cobro.nombre || ''));
+      sv = activeRows_(ctx, 'SERVICIOS').filter(function (x) { return normTxt_(x.nombre) === clave; })[0];
+      if (sv) w.push({ code: 'SERVICIO_YA_EXISTE', message: 'Ya estaba en tu lista ' + sv.codigo + ' (' + sv.nombre + '): se usó ese, sin cambiarle el precio.' });
+      else { sv = avisos(insertRow_(ctx, 'SERVICIOS', { nombre: String(p.cobro.nombre).replace(/\s+/g, ' ').trim().slice(0, 120), precio: cobro.monto, minutos: sumBy_(ses, 'duracion_min') || '', incluye: String(p.cobro.incluye || '').trim().slice(0, 300) }, { opId: op + '#v' })).row; r.servicio_nuevo = sv.codigo; }
+    } else if (sv && p.cobro.actualizar_precio === true && Number(sv.precio) !== cobro.monto) {
+      avisos(updateRow_(ctx, 'SERVICIOS', sv.id, sv.version, { precio: cobro.monto }, meta)); r.precio_nuevo = true;
+    }
+    cobro.concepto = avisos(insertRow_(ctx, 'CONCEPTOS', { cliente_id: t.cliente_id, trabajo_id: t.id, equipo_id: t.equipo_id, tipo: 'Mano de obra', descripcion: cobro.descripcion, monto_cliente: cobro.monto, iva: 'Incluido', aportante: 'Taller', etapa: 'Confirmado', factura: cobro.factura || '', servicio_id: sv ? sv.id : '',
+      fuente: fuente + (ses.length ? ' · ' + ses.map(function (s) { return s.codigo; }).join(', ') : ''), notas: cobro.nota }, { opId: op + '#c' })).row;
+    r.cobro = cobro.concepto.codigo; r.monto = cobro.monto;
+    if (!ses.length) w.push({ code: 'SIN_TIEMPO', message: 'El cobro quedó sin tiempo anotado: no contará en las estadísticas de cuánto demora.' });
+  } else if (cobro.modo === 'existente') {
+    if (cobro.concepto.etapa !== 'Confirmado') avisos(updateRow_(ctx, 'CONCEPTOS', cobro.concepto.id, cobro.concepto.version, { etapa: 'Confirmado' }, meta));
+    r.cobro = cobro.concepto.codigo;
+  }
+  if (cobro.concepto) {
+    var queda = cobro.modo === 'hora' ? cobro.minutos : null, base = ses.map(function (s) { return Number(s.min_facturables) || Number(s.duracion_min) || 0; });
+    var igual = queda === null || base.reduce(function (a, b) { return a + b; }, 0) === queda;
+    ses.forEach(function (s, i) {
+      // Si se cobran más o menos minutos que los trabajados, se reparten entre las sesiones para que sumen lo cobrado.
+      var m = igual ? base[i] : i === ses.length - 1 ? queda : Math.min(Number(s.duracion_min) || 0, queda);
+      if (!igual) queda -= m;
+      sysUpdate_(ctx, 'SESIONES', s.id, { concepto_id: cobro.concepto.id, min_facturables: m }, 'Ligada a cobro ' + cobro.concepto.codigo);
+    });
+  }
+  // Sin cobro de mano de obra: 0 minutos por cobrar, para que Cierre no los siga pidiendo.
+  if (cobro.modo === 'nada') ses.forEach(function (s) { sysUpdate_(ctx, 'SESIONES', s.id, { min_facturables: 0 }, 'No se cobra: ' + cobro.motivo); });
+  r.cobro_modo = cobro.modo;
+  if (cobro.concepto || cobro.otros) {
+    var ep = cierreEstadoPago_(ctx, t.id), tr = getRow_(ctx, 'TRABAJOS', t.id);
+    if (ep && ep !== tr.estado_pago) sysUpdate_(ctx, 'TRABAJOS', t.id, { estado_pago: ep }, motivo);
+    r.estado_pago = ep || tr.estado_pago;
+  }
+
+  // 7. La próxima mantención queda como pendiente con sus km, horas o fecha: así avisa sola.
+  if (prox) {
+    var nom = itemPx || 'Mantención';
+    if (itemPx && enLista.indexOf(itemPx) < 0) fail_('VALOR_INVALIDO', 'El ítem "' + itemPx + '" no está en la lista de mantención.');
+    var hay2 = proximasAbiertas_(ctx, e.id, nom, null);
+    if (hay2.length) w.push({ code: 'PROXIMA_YA_EXISTE', message: 'No se agregó otra próxima: ya está anotada ' + hay2.map(proximaTexto_).join(', ') + '. Si ya se hizo, márcala como resuelta.' });
+    else r.proxima = avisos(insertRow_(ctx, 'PENDIENTES', Object.assign({ equipo_id: e.id, trabajo_origen_id: t.id, tipo: 'Mantención', descripcion: 'Próxima: ' + nom }, itemPx ? { item_mantencion: itemPx } : {}, prox), { opId: op + '#x' })).row.codigo;
+  }
+  return { data: r, warnings: w };
+}
+
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_registrar_pago', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_registrar_pago', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar', 'cierre_guardar', 'valor_hora_fijar'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -7624,6 +8120,10 @@ function handleInner_(ctx, action, p) {
     case 'mantencion_avisada': return mantencionAvisada_(ctx, p); // 1.50
     case 'seguimiento': return vistaSeguimiento_(ctx); // 1.52
     case 'seguimiento_marcar': return seguimientoMarcar_(ctx, p); // 1.52
+    case 'cierre_datos': return cierreDatos_(ctx, p); // 1.54
+    case 'cierre_guardar': return cierreGuardar_(ctx, p); // 1.54
+    case 'servicios': return vistaServicios_(ctx); // 1.54
+    case 'valor_hora_fijar': return valorHoraFijar_(ctx, p); // 1.54
     case 'limpieza': return vistaLimpieza_(ctx, p);
     case 'limpieza_lote': return limpiezaLote_(ctx, p);
     case 'presupuestos': return vistaPresupuestos_(ctx, p);
@@ -8584,7 +9084,7 @@ function maVehHtml(v, items){
 }
 function pintarMantAvisar(){
   var d = MA.d, pend = d.clientes.filter(function(g){ return g.por_avisar; }), ya = d.clientes.filter(function(g){ return g.equipos.some(function(v){ return v.items.some(function(x){ return x.avisado_en; }); }); });
-  var h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">Mantenciones vencidas o que tocan pronto (30 días, 1.000 km o 25 horas), según la última lectura que tenemos. Nada se envía solo.</p>';
+  var h = '<p class="s" style="margin:0 0 10px;color:var(--acero)">Mantenciones vencidas o que tocan pronto (30 días, 1.000 km o 25 horas), según la última lectura que tenemos. Las que dicen "Probable" se calculan por cuánto anda el vehículo: pregunta los km antes de agendar. Nada se envía solo.</p>' + (d.de_prueba ? '<p class="s" style="margin:0 0 10px;color:var(--acero)">Los clientes de prueba salen aquí, pero no se cuentan en el aviso de Trabajos.</p>' : '');
   h += pend.length ? pend.map(function(g){
     return '<div class="block"><h3>' + esc(g.cliente) + (g.prueba ? ' <span class="chip">Prueba</span>' : '') + '</h3>' + g.equipos.map(function(v){ var it = v.items.filter(function(x){ return !x.avisado_en; }); return it.length ? maVehHtml(v, it) : ''; }).join('') +
       '<button class="btn go" type="button" data-act="ma-mensaje" data-id="' + esc(g.cliente_id) + '" style="margin-top:12px">Preparar mensaje</button></div>';
@@ -8596,8 +9096,16 @@ function pintarMantAvisar(){
     }).join(''); }).join('');
   }).join('') + '<p class="s" style="margin:0;color:var(--acero)">Salen de aquí al resolver el pendiente. Si le cambias los km, las horas o la fecha, vuelven a la lista de por avisar.</p></div>';
   if (d.sin_lectura.length) h += '<div class="block"><h3>No se puede saber</h3><p class="s" style="margin:0 0 6px">Falta anotar los km o las horas en algún trabajo del vehículo.</p>' + d.sin_lectura.map(function(x){ return '<div class="s" style="margin-top:4px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(x.equipo_id) + '" style="cursor:pointer">' + esc(x.vehiculo) + '</button> ' + esc(x.cliente) + ' · ' + esc(x.item) + ' · ' + esc(x.estado.toLowerCase()) + '</div>'; }).join('') + '</div>';
-  if (d.solo_trabajo.length) h += '<div class="block"><h3>Anotadas solo en el trabajo</h3><p class="s" style="margin:0 0 6px">La próxima está en el último trabajo, pero no como pendiente de mantención. Créalo en el vehículo para poder avisar y marcar desde aquí.</p>' + d.solo_trabajo.map(function(x){ return '<div class="s" style="margin-top:4px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(x.equipo_id) + '" style="cursor:pointer">' + esc(x.vehiculo) + '</button> ' + esc(x.cliente) + ' · ' + esc(x.trabajo) + ' · ' + esc(x.estado.toLowerCase()) + ', ' + esc(x.falta) + '</div>'; }).join('') + '</div>';
+  if (d.solo_trabajo.length) h += '<div class="block"><h3>Anotadas solo en el trabajo</h3><p class="s" style="margin:0 0 6px">La próxima está en el último trabajo, pero no como pendiente de mantención. Anótala para poder avisar y marcar desde aquí.</p>' + d.solo_trabajo.map(function(x, i){ return '<div class="s" style="margin-top:4px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(x.equipo_id) + '" style="cursor:pointer">' + esc(x.vehiculo) + '</button> ' + esc(x.cliente) + ' · ' + esc(x.trabajo) + ' · ' + esc(x.estado.toLowerCase()) + ', ' + esc(x.falta) + '<br><button class="btn ghost" type="button" data-act="ma-anotar" data-i="' + i + '" style="padding:4px 10px;min-height:0;margin-top:4px">Anotar como mantención</button></div>'; }).join('') + '</div>';
+  var lv = d.lectura_vieja || [];
+  if (lv.length) h += '<div class="block"><h3>Conviene preguntar cuánto lleva</h3><p class="s" style="margin:0 0 6px">Tienen una mantención anotada, pero la última lectura es vieja y no alcanza para calcular cuánto andan.</p>' + lv.map(function(x, i){ return '<div class="s" style="margin-top:8px"><button type="button" class="chip" data-act="ficha" data-id="' + esc(x.equipo_id) + '" style="cursor:pointer">' + esc(x.vehiculo) + '</button> ' + esc(x.cliente) + ' · ' + esc(x.item) + ' · tenía ' + esc(maNum(x.ultima)) + (x.unidad === 'km' ? ' km' : ' horas') + ' hace ' + x.meses + ' meses<br><button class="btn ghost" type="button" data-act="ma-pedir" data-i="' + i + '" style="padding:4px 10px;min-height:0;margin-top:4px">Copiar pregunta</button></div>'; }).join('') + '</div>';
   abrirHoja('Mantenciones por avisar', h, null, true);
+}
+/** 1.54: la próxima que quedó solo en el trabajo pasa a ser una mantención del vehículo. */
+function anotarMantTrabajo(i, btn){
+  var x = MA.d.solo_trabajo[i]; if (!x) return; btn.disabled = true;
+  var dt = { equipo_id: x.equipo_id, trabajo_origen_id: x.trabajo_id, tipo: 'Mantención', descripcion: 'Próxima: Mantención' }; if (x.km) dt.objetivo_km = x.km; if (x.horas) dt.objetivo_horas = x.horas; if (x.fecha) dt.objetivo_fecha = x.fecha;
+  call('crear', { tabla: 'PENDIENTES', datos: dt, op_id: opId() }).then(function(){ toast('Anotada.'); porHacer(true); return abrirMantAvisar(); }).catch(function(){ btn.disabled = false; });
 }
 /** Número que ya está escrito en el texto ("a los 68.000 km", "2.172 h"), solo como sugerencia para revisar. */
 function sugerirCuando(t){
@@ -8627,14 +9135,16 @@ function mensajeMant(g, nombre){
   var vs = g.equipos.map(function(v){ return { v: v, it: v.items.filter(function(x){ return !x.avisado_en; }) }; }).filter(function(x){ return x.it.length; });
   var linea = function(x){
     var c = [x.km == null ? '' : 'a los ' + maNum(x.km) + ' km', x.horas == null ? '' : 'a las ' + maNum(x.horas) + ' horas', x.fecha ? 'el ' + maFecha(x.fecha) : ''].filter(Boolean);
-    return '• ' + (x.item === 'Otro' ? 'Mantención' : x.item) + ': ' + (x.nivel === 2 ? 'tocaba ' : 'toca ') + c.join(' o ') + (c.length > 1 ? ', lo que ocurra primero' : '') + '.';
+    return '• ' + (x.item === 'Otro' ? 'Mantención' : x.item) + ': ' + (x.nivel === 2 ? 'tocaba ' : x.estimado ? 'tocaría ' : 'toca ') + c.join(' o ') + (c.length > 1 ? ', lo que ocurra primero' : '') + '.';
   };
   var lectura = function(y){
     var l = [['km', ' km'], ['horas', ' horas']].filter(function(k){ return y.v.uso[k[0]] && y.it.some(function(x){ return x[k[0]] != null; }); }).map(function(k){ var u = y.v.uso[k[0]]; return maNum(u.n) + k[1] + (u.aprox ? '' : ' el ' + maFecha(u.fecha)); });
     return l.length ? '\n(Última lectura que tenemos: ' + l.join(' y ') + '.)' : '';
   };
-  return 'Hola' + (nombre ? ' ' + nombre : '') + ', le escribimos de Eisen Garage. Según nuestro registro, ' + (vs.length > 1 ? 'sus vehículos tienen mantención por hacer' : 'a su ' + (vs[0].v.para_mensaje || 'vehículo') + ' le toca mantención') + ':\n\n' +
-    vs.map(function(y){ return (vs.length > 1 ? (y.v.para_mensaje || 'Vehículo') + '\n' : '') + y.it.map(linea).join('\n') + lectura(y); }).join('\n\n') + '\n\n¿Le acomoda que le agendemos una hora?\n\n' + FIRMA_EG;
+  // 1.54: si todo es estimado por el uso, se pregunta la lectura en vez de asegurar que toca.
+  var est = vs.every(function(y){ return y.it.every(function(x){ return x.estimado; }); });
+  return 'Hola' + (nombre ? ' ' + nombre : '') + ', le escribimos de Eisen Garage. ' + (est ? 'Por el uso que llevan nuestros registros, ' + (vs.length > 1 ? 'a sus vehículos les podría estar tocando mantención' : 'a su ' + (vs[0].v.para_mensaje || 'vehículo') + ' le podría estar tocando mantención') : 'Según nuestro registro, ' + (vs.length > 1 ? 'sus vehículos tienen mantención por hacer' : 'a su ' + (vs[0].v.para_mensaje || 'vehículo') + ' le toca mantención')) + ':\n\n' +
+    vs.map(function(y){ return (vs.length > 1 ? (y.v.para_mensaje || 'Vehículo') + '\n' : '') + y.it.map(linea).join('\n') + lectura(y); }).join('\n\n') + (est ? '\n\n¿Nos puede decir cuánto lleva hoy? Si ya le toca, le agendamos una hora.\n\n' : '\n\n¿Le acomoda que le agendemos una hora?\n\n') + FIRMA_EG;
 }
 function abrirMantMensaje(clienteId){
   var g = MA.d && MA.d.clientes.filter(function(x){ return x.cliente_id === clienteId; })[0]; if (!g) return;
@@ -8756,12 +9266,12 @@ function pintarLimpieza(){
         (x.presupuesto_id ? '<button type="button" class="chip warn" data-act="nov-ps" data-id="' + esc(x.presupuesto_id) + '" data-r="' + esc(x.id) + '" style="cursor:pointer">Revisar y confirmar</button>' : '') + '</div></div></label>';
     }).join('') + '</div>' +
     '<div class="block" style="position:sticky;bottom:0;margin-top:10px"><div class="t" id="lzN" style="font-weight:700;margin-bottom:6px">0 marcadas</div>' +
-    '<label class="f"><span>Motivo (obligatorio para descartar)</span><input class="i" id="lzMotivo" maxlength="200" placeholder="Ej. datos de prueba, ya se hizo, no corresponde"></label>' +
+    '<label class="f"><span>Motivo, o cómo lo comprobaste</span><input class="i" id="lzMotivo" maxlength="200" placeholder="Ej. lo revisé hoy y está bueno; o datos de prueba"></label>' +
     '<div class="row2"><label class="f"><span>Posponer</span><select class="i" id="lzDias">' + [1, 3, 7, 14, 30].map(function(n){ return '<option value="' + n + '"' + (n === 7 ? ' selected' : '') + '>' + n + ' día' + (n > 1 ? 's' : '') + '</option>'; }).join('') + '</select></label>' +
     '<label class="f"><span>Asignar a</span><select class="i" id="lzResp">' + d.usuarios.map(function(u){ return '<option value="' + esc(u.id) + '">' + esc(u.nombre) + '</option>'; }).join('') + '<option value="">Nadie</option></select></label></div>' +
     '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><button class="btn go" type="button" data-act="lz-accion" data-x="hecho" disabled>✓ Hecho</button><button class="btn danger" type="button" data-act="lz-accion" data-x="descartar" disabled>Descartar</button>' +
     '<button class="btn" type="button" data-act="lz-accion" data-x="posponer" disabled>Posponer</button><button class="btn ghost" type="button" data-act="lz-accion" data-x="asignar" disabled>Asignar</button></div>' +
-    '<p class="s" style="color:var(--acero);margin:8px 0 0">Hecho: pendiente resuelto · recordatorio hecho · trabajo revisado · solicitud contactada · captura procesada solo si ya tiene paquete (las demás se procesan con un paquete de IA). Los pedidos recibidos se marcan en Cierre; aquí solo se cancelan. Las respuestas a presupuestos se confirman con "Revisar y confirmar"; "Descartar" solo las marca como vistas. Posponer y asignar: pendientes y recordatorios.</p></div>';
+    '<p class="s" style="color:var(--acero);margin:8px 0 0">Para descartar siempre va el motivo. Si es algo del vehículo (una mantención, reparación, revisión o repuesto), para darlo por hecho escribe cómo lo comprobaste. Hecho: pendiente resuelto · recordatorio hecho · trabajo revisado · solicitud contactada · captura procesada solo si ya tiene paquete (las demás se procesan con un paquete de IA). Los pedidos recibidos se marcan en Cierre; aquí solo se cancelan. Las respuestas a presupuestos se confirman con "Revisar y confirmar"; "Descartar" solo las marca como vistas. Posponer y asignar: pendientes y recordatorios.</p></div>';
   b.className = ''; b.innerHTML = h;
   var marcar = function(){
     var n = Object.keys(LZ.sel).length;
@@ -8782,6 +9292,7 @@ function limpiezaAccion(accion, btn){
   var mot = String(($('lzMotivo') || {}).value || '').trim();
   if (mot) body.motivo = mot;
   if (accion === 'descartar' && !mot) { toast('Escribe el motivo para descartar.', 'err'); return; }
+  if (accion === 'hecho' && !mot && sel.some(function(x){ return x.comprobar; })) { toast('Escribe cómo comprobaste que está hecho (ej. "lo cambié el lunes").', 'err'); $('lzMotivo').focus(); return; } // 1.54
   if (accion === 'posponer') body.dias = Number($('lzDias').value);
   if (accion === 'asignar') body.responsable_id = $('lzResp').value;
   var txt = { hecho: 'Marcar como hecho', descartar: 'Descartar', posponer: 'Posponer ' + body.dias + ' día(s)', asignar: 'Asignar' }[accion];
@@ -8907,6 +9418,7 @@ function abrirTrabajo(id, reintento, n){
         '<button class="btn big go" data-act="iniciar" data-id="' + esc(id) + '">Iniciar sesión</button>' +
         (abierta ? '<p class="s" style="color:var(--acero);margin:8px 0 0">Tu sesión en otro trabajo se pausará con el motivo "Otro trabajo".</p>' : '') + '</div>';
     }
+    if (isAdmin()) h += '<button class="btn big" type="button" data-act="ct-abrir" data-id="' + esc(id) + '" style="width:100%;margin-bottom:12px">✅ Terminar y cerrar trabajo</button>'; // 1.54
     if (isAdmin()) h += '<div class="block inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><span>Presupuesto para el cliente</span><button class="btn" type="button" data-act="ps-lista-tr" data-id="' + esc(id) + '">Presupuestos</button></div>';
     if (isAdmin()) h += '<div class="block inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><span>Lo dictado en el reloj (sin registrar)</span><button class="btn" type="button" data-act="nr-ver" data-id="' + esc(id) + '">Notas del reloj</button></div>';
     h += '<div class="block"><h3>Agregar al registro</h3>' +
@@ -9349,7 +9861,7 @@ function abrirFicha(equipoId){
     if (abiertos.length) h += '<div class="block" id="fiAbiertos"><h3>' + (abiertos.length === 1 ? 'Trabajo abierto' : 'Trabajos abiertos') + '</h3>' + abiertos.map(function(tt, i){
       var t = tt.trabajo;
       return '<div style="' + (i ? 'border-top:1px solid var(--linea);margin-top:12px;padding-top:12px' : '') + '"><div class="s" style="color:var(--acero)">' + esc(t.codigo) + ' · ' + esc(t.estado_ejecucion) + (t.estado_comercial === 'Cotizado' ? ' · Cotizado' : '') + (t.prog_desde ? ' · agendado ' + esc(fmtFecha(t.prog_desde)) : '') + (tt.horas.trabajados_min ? ' · ' + fmtMin(tt.horas.trabajados_min) : '') + '</div><div style="margin:2px 0 8px">' + esc(t.descripcion) + '</div>' +
-        '<div class="inline" style="gap:8px;flex-wrap:wrap"><button class="btn go" type="button" data-act="trabajo-f" data-id="' + esc(t.id) + '">Abrir trabajo</button>' + (isAdmin() ? '<button class="btn" type="button" data-act="ps-lista-tr" data-id="' + esc(t.id) + '">Presupuestos</button>' : '') + '</div></div>';
+        '<div class="inline" style="gap:8px;flex-wrap:wrap"><button class="btn go" type="button" data-act="trabajo-f" data-id="' + esc(t.id) + '">Abrir trabajo</button>' + (isAdmin() ? '<button class="btn" type="button" data-act="ps-lista-tr" data-id="' + esc(t.id) + '">Presupuestos</button><button class="btn" type="button" data-act="ct-abrir" data-id="' + esc(t.id) + '">Cerrar trabajo</button>' : '') + '</div></div>';
     }).join('') + '</div>';
     if (isAdmin() && f.cliente) h += '<div style="display:grid;gap:8px;margin-bottom:12px"><button class="btn big" type="button" data-act="nt-ficha">+ Nuevo trabajo para este vehículo</button><button class="btn big ghost" type="button" data-act="np-ficha">+ Nuevo presupuesto</button></div>';
     if (isAdmin() && f.cliente) h += bloqueHistorial(f) + bloqueMantencion(f);
@@ -9359,7 +9871,7 @@ function abrirFicha(equipoId){
       var t = tt.trabajo;
       return '<div class="hist' + (t.estado_ejecucion === 'Ejecutado' ? ' ej' : '') + '"><div class="d">' + esc(fmtFecha(t.fecha_fin || t.fecha_inicio || t.prog_desde)) + ' · ' + esc(t.codigo) + ' · ' + esc(t.estado_ejecucion) + (t.km ? ' · ' + fmtKm(t.km) : '') + (tt.horas.trabajados_min ? ' · ' + fmtMin(tt.horas.trabajados_min) : '') + '</div>' +
         '<div>' + esc(t.descripcion) + '</div>' + (tt.detalle.length ? '<ul>' + tt.detalle.map(function(d){ return '<li>' + esc(d.tipo) + ': ' + esc(d.descripcion) + (d.cantidad !== '' && d.cantidad != null ? ' (' + esc(d.cantidad) + ' ' + esc(d.unidad || '') + ')' : '') + '</li>'; }).join('') + '</ul>' : '') +
-        (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' ? '<button class="btn ghost" type="button" data-act="msg-cliente" data-id="' + esc(t.id) + '" style="margin-top:8px">Mensaje al cliente' + (t.resumen_cliente ? ' ✓' : '') + '</button>' + (t.publicable === true && t.resumen_cliente ? ' <span class="chip ok">En historial</span>' : '') : '') + (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' ? ' <button class="btn ghost" type="button" data-act="ps-lista-tr" data-id="' + esc(t.id) + '" style="margin-top:8px">Presupuestos</button>' : '') + '</div>';
+        (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' ? '<button class="btn ghost" type="button" data-act="msg-cliente" data-id="' + esc(t.id) + '" style="margin-top:8px">Mensaje al cliente' + (t.resumen_cliente ? ' ✓' : '') + '</button>' + (t.publicable === true && t.resumen_cliente ? ' <span class="chip ok">En historial</span>' : '') : '') + (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' ? ' <button class="btn ghost" type="button" data-act="ps-lista-tr" data-id="' + esc(t.id) + '" style="margin-top:8px">Presupuestos</button>' : '') + (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' && t.estado_pago === 'Por confirmar' ? ' <button class="btn" type="button" data-act="ct-abrir" data-id="' + esc(t.id) + '" style="margin-top:8px">Completar cierre</button>' : '') + '</div>';
     }).join('') + '</div>' : '<p style="margin:0;color:var(--acero)">' + (abiertos.length ? 'Sin trabajos terminados.' : 'Sin trabajos registrados.') + '</p>') + '</div>';
     if (f.pendientes_historicos.length) h += '<div class="block"><h3>Pendientes cerrados</h3><ul style="margin:0;padding-left:18px">' + f.pendientes_historicos.map(function(p){ return '<li>' + esc(p.descripcion) + ' <span class="chip ok">' + esc(p.estado) + '</span></li>'; }).join('') + '</ul></div>';
     abrirHoja(e.nombre_corto, h, 'ficha:' + equipoId);
@@ -10519,6 +11031,7 @@ var CIERRE_KEY = 'eg_cierre_dias';
 function cierreDias(){ try { var v = Number(localStorage.getItem(CIERRE_KEY)); return v >= 1 && v <= 365 ? Math.floor(v) : 7; } catch (e) { return 7; } }
 function guardarCierreDias(v){ try { localStorage.setItem(CIERRE_KEY, String(v)); } catch (e) {} }
 function pesos(n){ return n === null || n === undefined ? 'Desconocido' : '$' + Number(n).toLocaleString('es-CL'); }
+function ctBoton(x){ return '<button class="btn" type="button" data-act="ct-abrir" data-id="' + esc(x.trabajo_id) + '" style="margin:-4px 0 10px">Cerrar ' + esc(x.codigo) + '</button>'; } // 1.54
 function renderCierre(){
   var dias = cierreDias();
   var opc = [7, 14, 30].indexOf(dias) < 0 ? [7, 14, 30, dias] : [7, 14, 30];
@@ -10543,10 +11056,10 @@ function renderCierre(){
         (filas.length ? '<div class="list">' + filas.map(fn).join('') + '</div>' : '<p style="margin:0 0 6px;color:var(--acero)">' + vacio + '</p>');
     }
     h += seccion('Trabajos terminados sin cobro definido', d.trabajos_sin_cobro, function(x){
-      return '<button class="item" type="button" data-act="ficha" data-id="' + esc(x.equipo_id) + '"><div class="body"><div class="t">' + esc(x.codigo + ' · ' + x.equipo) + (x.patente ? ' ' + esc(String(x.patente).toUpperCase()) : '') + '</div><div class="s">' + esc(x.cliente) + ' · ' + esc(fmtFecha(x.fecha)) + (x.dias !== null ? ' · hace ' + x.dias + ' días' : '') + '</div><div class="s">' + esc(x.descripcion) + '</div><div class="chips"><span class="chip warn">Pago: ' + esc(x.estado_pago) + '</span></div></div></button>';
+      return '<button class="item" type="button" data-act="ficha" data-id="' + esc(x.equipo_id) + '"><div class="body"><div class="t">' + esc(x.codigo + ' · ' + x.equipo) + (x.patente ? ' ' + esc(String(x.patente).toUpperCase()) : '') + '</div><div class="s">' + esc(x.cliente) + ' · ' + esc(fmtFecha(x.fecha)) + (x.dias !== null ? ' · hace ' + x.dias + ' días' : '') + '</div><div class="s">' + esc(x.descripcion) + '</div><div class="chips"><span class="chip warn">Pago: ' + esc(x.estado_pago) + '</span></div></div></button>' + (x.estado_pago === 'Por confirmar' ? ctBoton(x) : '');
     }, 'Todos los trabajos terminados tienen el cobro definido.');
     h += seccion('Horas trabajadas sin cobrar', d.sesiones_sin_cobro, function(x){
-      return '<button class="item" type="button" data-act="ficha" data-id="' + esc(x.equipo_id) + '"><div class="body"><div class="t">' + esc(x.codigo + ' · ' + x.equipo) + '</div><div class="s">' + esc(x.cliente) + ' · ' + x.sesiones + (x.sesiones === 1 ? ' sesión' : ' sesiones') + ' · ' + fmtHM(x.minutos) + ' h · última ' + esc(fmtFecha(x.ultima)) + '</div></div></button>';
+      return '<button class="item" type="button" data-act="ficha" data-id="' + esc(x.equipo_id) + '"><div class="body"><div class="t">' + esc(x.codigo + ' · ' + x.equipo) + '</div><div class="s">' + esc(x.cliente) + ' · ' + x.sesiones + (x.sesiones === 1 ? ' sesión' : ' sesiones') + ' · ' + fmtHM(x.minutos) + ' h · última ' + esc(fmtFecha(x.ultima)) + '</div></div></button>' + ctBoton(x);
     }, 'No hay horas cerradas sin cobro.');
     h += seccion('Pagos sin confirmar o sin asignar', d.pagos_pendientes, function(x){
       return '<button class="item" type="button" data-act="cli-control" data-id="' + esc(x.cliente_id) + '"><div class="body"><div class="t">' + esc(x.codigo) + ' · ' + pesos(x.monto) + '</div><div class="s">' + esc(x.cliente) + ' · ' + esc(fmtFecha(x.fecha)) + '</div><div class="chips">' + (x.confirmado ? '' : '<span class="chip warn">Sin confirmar</span> ') + (x.sin_asignar > 0 ? '<span class="chip warn">' + pesos(x.sin_asignar) + ' sin asignar</span>' : '') + '</div></div></button>';
@@ -10647,8 +11160,8 @@ function revisarLoteYa(d, sel){
 
 
 /* ───── pestaña Datos (administración): formularios generados desde el contrato ───── */
-var TABLAS_DATOS = ['CLIENTES','CONTACTOS','EQUIPOS','TRABAJOS','ASIGNACIONES','REFERENCIAS','DETALLE','PENDIENTES','CONCEPTOS','PAGOS','IMPUTACIONES','DOC_VENTA','DOC_CONCEPTOS','PEDIDOS','RECEPCIONES','PROVEEDORES','CATALOGO','PRECIOS','CUENTAS_COBRO','PRESUPUESTOS','PRESUPUESTO_ITEMS','ENLACES_DIRECTOS','SESIONES','TARIFAS','USUARIOS','LISTAS','INVENTARIO','MOV_INVENTARIO','HERRAMIENTAS','BIBLIOTECA','VALORES_TRABAJADOR','RECTIFICACIONES','PAQUETES','CAPTURAS','GASTOS'];
-var NOMBRES = { CUENTAS_COBRO:'Medios de cobro', PRESUPUESTOS:'Presupuestos', PRESUPUESTO_ITEMS:'Ítems de presupuesto', ENLACES_DIRECTOS:'Enlaces directos', CLIENTES:'Clientes', CONTACTOS:'Contactos', EQUIPOS:'Vehículos y equipos', TRABAJOS:'Trabajos', ASIGNACIONES:'Asignaciones', REFERENCIAS:'Datos técnicos por equipo', DETALLE:'Detalle técnico', PENDIENTES:'Pendientes', CONCEPTOS:'Cobros', PAGOS:'Pagos recibidos', IMPUTACIONES:'Imputaciones de pagos', DOC_VENTA:'Documentos de venta', DOC_CONCEPTOS:'Cobros por documento', PEDIDOS:'Pedidos', RECEPCIONES:'Recepciones', PROVEEDORES:'Proveedores', CATALOGO:'Catálogo de repuestos', PRECIOS:'Precios de repuestos', SESIONES:'Sesiones de tiempo', TARIFAS:'Tarifas de cobro', USUARIOS:'Usuarios', LISTAS:'Listas', INVENTARIO:'Inventario', MOV_INVENTARIO:'Movimientos de inventario', HERRAMIENTAS:'Herramientas', BIBLIOTECA:'Biblioteca técnica', VALORES_TRABAJADOR:'Pago a trabajadores (valores)', RECTIFICACIONES:'Rectificaciones', PAQUETES:'Paquetes cargados desde IA', CAPTURAS:'Capturas (EG Captura)', GASTOS:'Gastos del taller' };
+var TABLAS_DATOS = ['CLIENTES','CONTACTOS','EQUIPOS','TRABAJOS','ASIGNACIONES','REFERENCIAS','DETALLE','PENDIENTES','CONCEPTOS','PAGOS','IMPUTACIONES','DOC_VENTA','DOC_CONCEPTOS','PEDIDOS','RECEPCIONES','PROVEEDORES','CATALOGO','PRECIOS','CUENTAS_COBRO','PRESUPUESTOS','PRESUPUESTO_ITEMS','ENLACES_DIRECTOS','SESIONES','SERVICIOS','TARIFAS','USUARIOS','LISTAS','INVENTARIO','MOV_INVENTARIO','HERRAMIENTAS','BIBLIOTECA','VALORES_TRABAJADOR','RECTIFICACIONES','PAQUETES','CAPTURAS','GASTOS'];
+var NOMBRES = { CUENTAS_COBRO:'Medios de cobro', PRESUPUESTOS:'Presupuestos', PRESUPUESTO_ITEMS:'Ítems de presupuesto', ENLACES_DIRECTOS:'Enlaces directos', CLIENTES:'Clientes', CONTACTOS:'Contactos', EQUIPOS:'Vehículos y equipos', TRABAJOS:'Trabajos', ASIGNACIONES:'Asignaciones', REFERENCIAS:'Datos técnicos por equipo', DETALLE:'Detalle técnico', PENDIENTES:'Pendientes', CONCEPTOS:'Cobros', PAGOS:'Pagos recibidos', IMPUTACIONES:'Imputaciones de pagos', DOC_VENTA:'Documentos de venta', DOC_CONCEPTOS:'Cobros por documento', PEDIDOS:'Pedidos', RECEPCIONES:'Recepciones', PROVEEDORES:'Proveedores', CATALOGO:'Catálogo de repuestos', PRECIOS:'Precios de repuestos', SESIONES:'Sesiones de tiempo', SERVICIOS:'Servicios y precios', TARIFAS:'Tarifas de cobro', USUARIOS:'Usuarios', LISTAS:'Listas', INVENTARIO:'Inventario', MOV_INVENTARIO:'Movimientos de inventario', HERRAMIENTAS:'Herramientas', BIBLIOTECA:'Biblioteca técnica', VALORES_TRABAJADOR:'Pago a trabajadores (valores)', RECTIFICACIONES:'Rectificaciones', PAQUETES:'Paquetes cargados desde IA', CAPTURAS:'Capturas (EG Captura)', GASTOS:'Gastos del taller' };
 var D = { tabla:'TRABAJOS', cliente:'', contrato:{}, filas:[], refs:{} };
 function etiqueta(r){ return (r.codigo ? r.codigo + ' · ' : '') + String(r.nombre || r.nombre_corto || r.descripcion || r.articulo || r.titulo || (r.lista ? r.lista + ': ' + r.valor : '') || r.campo || r.fecha || '').slice(0, 60); }
 function contratoDe(t){ return D.contrato[t] ? Promise.resolve(D.contrato[t]) : call('contrato', { tabla: t }).then(function(r){ D.contrato[t] = r.data.tablas[t]; return D.contrato[t]; }); }
@@ -10657,7 +11170,7 @@ function renderDatos(){
   var opts = TABLAS_DATOS.map(function(t){ return '<option value="' + t + '"' + (t === D.tabla ? ' selected' : '') + '>' + esc(NOMBRES[t]) + '</option>'; }).join('');
   $('main').innerHTML = '<h2 class="section-title">Datos</h2><div class="block"><div class="row2"><label class="f"><span>Tabla</span><select class="i" id="dtTabla">' + opts + '</select></label>' +
     '<label class="f"><span>Cliente</span><select class="i" id="dtCliente"><option value="">Todos</option></select></label></div>' +
-    '<div class="inline" style="flex-wrap:wrap"><button class="btn go" data-act="pq-abrir">Cargar desde IA</button><button class="btn" data-act="dt-nuevo">Nuevo registro</button><button class="btn ghost" data-act="cat-abrir">Catálogo y precios</button><button class="btn ghost" data-act="dt-control">Control económico</button><button class="btn ghost" data-act="dt-stock">Stock</button><button class="btn ghost" data-act="dt-integridad">Revisar integridad</button></div>' +
+    '<div class="inline" style="flex-wrap:wrap"><button class="btn go" data-act="pq-abrir">Cargar desde IA</button><button class="btn" data-act="dt-nuevo">Nuevo registro</button><button class="btn ghost" data-act="cat-abrir">Catálogo y precios</button><button class="btn ghost" data-act="sv-abrir">Servicios y precios</button><button class="btn ghost" data-act="dt-control">Control económico</button><button class="btn ghost" data-act="dt-stock">Stock</button><button class="btn ghost" data-act="dt-integridad">Revisar integridad</button></div>' +
     '<div class="inline" style="flex-wrap:wrap;margin-top:8px"><button class="btn ghost" data-act="cp-nuevas">Capturas nuevas</button><button class="btn ghost" data-act="ga-mes">Gastos del mes</button><button class="btn ghost" data-act="fa-ver">Cuentas con mamá</button><button class="btn ghost" data-act="velocidad">Velocidad</button><button class="btn ghost" data-act="reloj-ver">EG Reloj</button><button class="btn ghost" data-act="pl-abrir">Descartar pendientes</button><button class="btn ghost" data-act="lz-abrir">🧹 Limpieza rápida</button></div></div><div id="dtLista" class="empty">Cargando…</div>';
   $('dtTabla').addEventListener('change', function(){ D.tabla = this.value; cargarDatos(); });
   $('dtCliente').addEventListener('change', function(){ D.cliente = this.value; cargarDatos(); });
@@ -10676,7 +11189,7 @@ function cargarDatos(){
   }, function(e){ if ($('dtLista')) $('dtLista').outerHTML = '<div id="dtLista" class="empty">' + esc(e.message) + '</div>'; });
 }
 function isoALocal(iso){ if (!iso) return ''; var d = new Date(iso); var z = function(n){ return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + 'T' + z(d.getHours()) + ':' + z(d.getMinutes()); }
-function humano(k){ var t = k.replace(/_id$/, '').replace(/_/g, ' '); t = { anio:'año', descripcion:'descripción', fecha_inicio:'inicio real', fecha_fin:'término real', prog_desde:'agendado desde', prog_hasta:'agendado hasta', horas_equipo:'horómetro', proxima_km:'próxima km', proxima_horas:'próximas horas', proxima_fecha:'próxima fecha', min_facturables:'minutos facturables', duracion_min:'duración (min)', valor_hora:'valor hora', monto_cliente:'monto al cliente', movimiento:'qué pasó (transferencia)', motivo:'por qué', fecha_doc:'fecha del pago o documento', contraparte:'proveedor o pagador', folio:'folio o número', visible_tecnico:'visible para técnico' }[k] || t; return t.charAt(0).toUpperCase() + t.slice(1); }
+function humano(k){ var t = k.replace(/_id$/, '').replace(/_/g, ' '); t = { anio:'año', descripcion:'descripción', fecha_inicio:'inicio real', fecha_fin:'término real', prog_desde:'agendado desde', prog_hasta:'agendado hasta', horas_equipo:'horómetro', proxima_km:'próxima km', proxima_horas:'próximas horas', proxima_fecha:'próxima fecha', min_facturables:'minutos facturables', duracion_min:'duración (min)', valor_hora:'valor hora', monto_cliente:'monto al cliente', movimiento:'qué pasó (transferencia)', motivo:'por qué', fecha_doc:'fecha del pago o documento', contraparte:'proveedor o pagador', folio:'folio o número', visible_tecnico:'visible para técnico', ayudante_min:'minutos del ayudante', aplica_a:'para qué vehículos', precio:'precio (con IVA)', inactivo:'ya no se usa' }[k] || t; return t.charAt(0).toUpperCase() + t.slice(1); }
 function campo(c, val, refRows){
   var id = 'fx_' + c.k, lbl = '<span>' + esc(humano(c.k)) + (c.req ? ' *' : '') + '</span>';
   var v = val === undefined || val === null ? '' : val;
@@ -10784,6 +11297,264 @@ function mostrarCapturas(){
     abrirHoja('Capturas nuevas (' + L.length + ')', h);
   }).catch(function(){});
 }
+/* ───── 1.54: terminar y cerrar un trabajo en una sola pantalla. Todo se guarda junto o nada. ───── */
+var CT = null;
+/** Minutos escritos a mano: 90 o 1:30. 0 = vacío, null = no se entiende. */
+function ctMin(v){ var s = String(v == null ? '' : v).replace(/\s/g, ''), m; if (!s) return 0; if (/^\d{1,4}$/.test(s)) return Number(s); m = /^(\d{1,2}):([0-5]\d)$/.exec(s); return m ? Number(m[1]) * 60 + Number(m[2]) : null; }
+/** Km (sin decimales) u horas (con decimales). '' = vacío, null = no se entiende. */
+function ctNum(v, horas){
+  var t = String(v == null ? '' : v).replace(/\s/g, ''); if (!t) return '';
+  if (/^(\d{1,3}(\.\d{3})+|\d{1,7})$/.test(t) || (horas && /^((\d{1,3}(\.\d{3})+|\d{1,7}),\d{1,2}|\d{1,7}\.\d{1,2})$/.test(t))) return leerNumEditor(t);
+  return null;
+}
+function ctIva(neto){ return conIva_(neto, CT.d.iva_pct); }
+function ctVal(i){ var e = $(i); return e ? e.value : ''; }
+function ctOn(i){ var e = $(i); return !!(e && e.checked); }
+function ctFila(clase, i, titulo, sub, marcado, fijo){
+  return '<label style="display:flex;gap:10px;align-items:flex-start;border-top:1px solid var(--linea);padding:8px 0"><input type="checkbox" class="' + clase + '" data-i="' + i + '"' + (marcado ? ' checked' : '') + (fijo ? ' disabled' : '') + ' style="width:22px;height:22px;flex:none"><span style="min-width:0;overflow-wrap:anywhere">' + esc(titulo) + (sub ? '<br><span class="s" style="color:var(--acero)">' + esc(sub) + '</span>' : '') + '</span></label>';
+}
+function abrirCierreTrabajo(id, btn){
+  if (btn) btn.disabled = true;
+  return call('cierre_datos', { trabajo_id: id }).then(function(r){
+    var d = r.data, t = d.trabajo, u = d.equipo.unidad, mano = d.cobros.filter(function(c){ return c.tipo === 'Mano de obra'; }), yaCob = d.cobros.filter(function(c){ return c.tipo === 'Mano de obra' || c.tipo === 'Otro'; });
+    CT = { d: d, op: opId(), guardando: false, raro: '', doble: false, minTocado: false, svId: '', modo: mano.length ? 'existente' : '' };
+    var nSec = 0, sec = function(x){ return '<div class="block"><h3>' + (++nSec) + '. ' + x + '</h3>'; }, una = u === 'km' || u === 'horas';
+    var ult = function(k){ var l = d.lecturas[k].filter(function(x){ return !x.aprox; }).pop(); return l ? 'Última: ' + maNum(l.n) + ' el ' + fechaDMA(l.fecha) : 'Sin lectura anterior'; };
+    var h = '<p style="margin-top:0"><b>' + esc(d.equipo.nombre) + '</b>' + (d.equipo.patente ? ' · ' + esc(String(d.equipo.patente).toUpperCase()) : '') + ' · ' + esc(d.cliente.nombre) + (d.cliente.prueba ? ' <span class="chip">Prueba</span>' : '') + '<br><span class="s" style="color:var(--acero)">' + esc(t.codigo) + ' · ' + esc(t.descripcion) + '</span></p>';
+    if (d.notas_reloj.length) h += '<div class="block" style="border-color:#E9C46A;background:#FFF6DD"><h3>Dictaste en el reloj y falta registrar</h3><ul style="margin:0;padding-left:18px">' + d.notas_reloj.map(function(x){ return '<li>' + esc(x.texto) + '</li>'; }).join('') + '</ul></div>';
+    h += sec('Cuándo y con cuánto uso') + '<label class="f"><span>Día en que terminó *</span><input class="i" id="ctFecha" type="date" max="' + esc(d.hoy) + '" value="' + esc(d.fecha) + '"></label><div' + (una ? '' : ' class="row2"') + '>' +
+      (u !== 'horas' ? '<label class="f"><span>Km *</span><input class="i" id="ctKm" inputmode="numeric" autocomplete="off" value="' + (t.km === null ? '' : esc(maNum(t.km))) + '"><span class="s" style="color:var(--acero)">' + esc(ult('km')) + '</span></label>' : '') +
+      (u !== 'km' ? '<label class="f"><span>Horas de uso' + (u === 'horas' ? ' *' : '') + '</span><input class="i" id="ctHoras" inputmode="decimal" autocomplete="off" value="' + esc(numEditor(t.horas_equipo)) + '"><span class="s" style="color:var(--acero)">' + esc(ult('horas')) + '</span></label>' : '') + '</div>' +
+      '<label class="f inline" style="gap:8px;margin:0"><input type="checkbox" id="ctSinLec"> No se pudo leer</label><div id="ctRaro"></div></div>';
+    h += sec('Tiempo trabajado') + (d.sesiones.length ? d.sesiones.map(function(s, i){
+      return s.abierta ? '<div style="border-top:1px solid var(--linea);padding:8px 0"><b>' + esc(s.persona) + '</b>: sigue corriendo desde ' + esc(fechaHoraCorta(s.inicio)) + '. Se detiene al cerrar.<label class="f" style="margin:6px 0 0"><span>Minutos trabajados (corrígelo si se te olvidó pausar)</span><input class="i ctAb" data-i="' + i + '" inputmode="numeric" autocomplete="off" value="' + s.minutos + '"></label></div>'
+        : '<div style="border-top:1px solid var(--linea);padding:8px 0">' + esc(fechaDMA(s.fecha)) + ' · ' + esc(s.persona) + ' · <b>' + esc(fmtMin(s.minutos)) + '</b>' + (s.ayudante_min ? ' + ayudante ' + esc(fmtMin(s.ayudante_min)) : '') + '</div>';
+    }).join('') : '<p class="s" style="margin:0 0 8px;color:var(--acero)">' + (d.cobros.length ? 'No queda tiempo sin cobrar.' : 'No hay tiempo medido. Agrégalo aquí para saber cuánto te rinde este trabajo.') + '</p>') +
+      '<div class="row2"><label class="f"><span>Agregar minutos que no mediste</span><input class="i" id="ctMas" inputmode="numeric" autocomplete="off" placeholder="Ej. 60 o 1:30"></label><label class="f"><span>De qué día</span><input class="i" id="ctMasF" type="date" max="' + esc(d.hoy) + '" value="' + esc(d.fecha) + '"></label></div>' +
+      '<label class="f" style="margin:0"><span>Minutos de quien te ayudó (si hubo)</span><input class="i" id="ctAyu" inputmode="numeric" autocomplete="off" placeholder="Ej. 30"></label></div>';
+    h += sec('Qué se cambió') + '<p class="s" style="margin:0 0 6px;color:var(--acero)">Sale en el resumen de mantención que ve el cliente. Si no fue una mantención, déjalo en blanco.</p><div style="display:grid;grid-template-columns:1fr 1fr;column-gap:12px">' + d.items.map(function(x, i){ var ya = d.hechos.indexOf(x) >= 0; return ctFila('ctIt', i, x, ya ? 'Ya está anotado' : '', ya, ya); }).join('') + '</div>' +
+      d.items.map(function(x, i){ return d.hechos.indexOf(x) >= 0 ? '' : '<label class="f ctItD" data-i="' + i + '" hidden style="margin:8px 0 0"><span>' + esc(x) + ': detalle (opcional)</span><input class="i" maxlength="200" placeholder="Ej. marca, tipo, cantidad"></label>'; }).join('') + '</div>';
+    if (d.pendientes.length) h += sec('¿Quedó resuelto algún pendiente?') + d.pendientes.map(function(x, i){ return ctFila('ctPe', i, x.descripcion, [x.codigo, x.item, x.objetivo].filter(Boolean).join(' · ')); }).join('') + '</div>';
+    if (d.pedidos.length) h += sec('Repuestos instalados') + (d.pedidos.length > 1 ? '<button class="btn ghost" type="button" data-act="ct-ped-todos" style="padding:4px 10px;min-height:0;margin-bottom:6px">Marcar los de este trabajo</button>' : '') + d.pedidos.map(function(x, i){ return ctFila('ctPd', i, x.articulo + (x.cantidad ? ' (' + String(x.cantidad).replace('.', ',') + (x.unidad ? ' ' + x.unidad : '') + ')' : ''), [x.codigo, x.estado, x.de_este ? 'de este trabajo' : ''].filter(Boolean).join(' · ')); }).join('') + '</div>';
+    var modos = [['servicio', 'Precio del servicio', 'Un precio final, como un cambio de aceite o un DPF'], ['hora', 'Por hora', d.valor_hora ? pesos(d.valor_hora) + ' + IVA la hora' : 'Valor hora + IVA']];
+    if (yaCob.length) modos.unshift(['existente', 'Ya está cobrada', yaCob.map(function(c){ return c.codigo + (c.monto === null ? '' : ' ' + pesos(c.monto)); }).join(', ')]);
+    if (!mano.length) modos.push(['nada', 'No se cobra', 'Garantía, cortesía o trabajo propio' + (d.cobros.length ? '. Los repuestos ya cobrados siguen igual' : '')]);
+    modos.push(['despues', 'Lo decido después', 'Queda en Cierre como cobro por definir']);
+    h += sec('La mano de obra') + modos.map(function(m){ return '<label style="display:flex;gap:10px;align-items:flex-start;border-top:1px solid var(--linea);padding:8px 0"><input type="radio" name="ctModo" value="' + m[0] + '"' + (CT.modo === m[0] ? ' checked' : '') + ' style="width:22px;height:22px;flex:none"><span><b>' + esc(m[1]) + '</b><br><span class="s" style="color:var(--acero)">' + esc(m[2]) + '</span></span></label>'; }).join('') + '<div id="ctCobro"></div></div>';
+    h += sec('Próxima mantención (opcional)') + '<label class="f"><span>De qué</span><select class="i" id="ctPxItem">' + options(d.items, '', 'Mantención general') + '</select></label><div class="row2">' +
+      (u !== 'horas' ? '<label class="f"><span>A los (km)</span><input class="i" id="ctPxKm" inputmode="numeric" autocomplete="off"></label>' : '') + (u !== 'km' ? '<label class="f"><span>A las (horas de uso)</span><input class="i" id="ctPxHoras" inputmode="decimal" autocomplete="off"></label>' : '') + '<label class="f"><span>O en fecha</span><input class="i" id="ctPxFecha" type="date"></label></div>' +
+      '<div class="inline" style="flex-wrap:wrap;gap:6px">' + (u !== 'horas' ? [5000, 10000].map(function(n){ return ctMasBtn('km', n, '+' + maNum(n) + ' km'); }).join('') : '') + (u !== 'km' ? ctMasBtn('horas', 250, '+250 horas') : '') + ctMasBtn('mes', 6, '+6 meses') + ctMasBtn('mes', 12, '+1 año') + '</div></div>';
+    h += sec('¿Quedó algo por hacer?') + '<label class="f" style="margin:0"><span>Se anota como pendiente del vehículo</span><input class="i" id="ctQueda" maxlength="300" placeholder="Ej. pastillas delanteras al 30 %, cambiar pronto"></label></div>';
+    h += '<div id="ctResumen" role="status" aria-live="polite"></div><button class="btn big go" type="button" data-act="ct-guardar" data-sin-ocupado id="ctGuardar">Cerrar trabajo</button><p class="s" style="color:var(--acero);margin:8px 0 0">Se guarda todo junto. Si algo falla, no queda nada a medias.</p>';
+    abrirHoja('Terminar y cerrar ' + t.codigo, h, 'cierre-trabajo', true); ctCobroPintar(); ctPintar();
+  }).catch(function(){}).then(function(){ if (btn) btn.disabled = false; });
+}
+function ctMasBtn(k, n, t){ return '<button class="btn ghost" type="button" data-act="ct-mas" data-k="' + k + '" data-n="' + n + '" style="padding:4px 10px;min-height:0">' + esc(t) + '</button>'; }
+function fechaHoraCorta(iso){ var d = new Date(iso), z = function(n){ return (n < 10 ? '0' : '') + n; }; return z(d.getDate()) + '-' + z(d.getMonth() + 1) + ' a las ' + z(d.getHours()) + ':' + z(d.getMinutes()); }
+/** Minutos que se cobrarían según el tiempo de arriba (sin el ayudante). null = hay algo mal escrito. */
+function ctTiempo(real){
+  var n = 0, mal = false;
+  CT.d.sesiones.forEach(function(s, i){ var e = document.querySelector('#sheetBody .ctAb[data-i="' + i + '"]'), m = s.abierta ? ctMin(e && e.value) : real ? s.minutos : s.cobrar; if (m === null) mal = true; n += m || 0; });
+  var x = ctMin(ctVal('ctMas')); return mal || x === null ? null : n + x;
+}
+function ctCobroPintar(){
+  var c = $('ctCobro'), d = CT.d, m = CT.modo, h = ''; if (!c) return;
+  if (m === 'hora') {
+    CT.minTocado = false;
+    h = '<div class="row2"><label class="f"><span>Minutos a cobrar *</span><input class="i" id="ctCobMin" inputmode="numeric" autocomplete="off" value="' + (ctTiempo() || '') + '"></label><label class="f"><span>Valor hora, sin IVA *</span><input class="i" id="ctCobHora" inputmode="numeric" autocomplete="off" value="' + (d.valor_hora ? esc(fmtMiles(d.valor_hora)) : '') + '"></label></div>';
+  } else if (m === 'servicio') {
+    h = '<label class="f"><span>Servicio</span><select class="i" id="ctSv"><option value="">Otro: lo escribo</option>' + d.servicios.map(function(s){ return '<option value="' + esc(s.id) + '"' + (s.id === CT.svId ? ' selected' : '') + '>' + esc(s.nombre) + (s.aplica_a ? ' (' + esc(s.aplica_a) + ')' : '') + (s.precio === null ? '' : ' · ' + esc(pesos(s.precio))) + '</option>'; }).join('') + '</select></label><div id="ctSvNuevo"><label class="f"><span>Nombre del servicio *</span><input class="i" id="ctSvNombre" maxlength="120" autocomplete="off" placeholder="Ej. Cambio de aceite bencinero V6"></label></div>' +
+      '<label class="f"><span>Precio final, con IVA y sin repuestos *</span><input class="i" id="ctSvPrecio" inputmode="numeric" autocomplete="off"></label><p class="s" id="ctSvInfo" style="margin:-4px 0 8px;color:var(--acero)"></p>' +
+      '<label class="f inline" style="gap:8px" id="ctSvGuardarL"><input type="checkbox" id="ctSvGuardar" checked> Guardarlo en mis servicios para la próxima</label><label class="f inline" style="gap:8px" id="ctSvPrecioL" hidden><input type="checkbox" id="ctSvActualizar"> Dejar este precio como el normal del servicio</label>';
+  } else if (m === 'existente') h = '<label class="f"><span>El tiempo de este trabajo respalda el cobro</span><select class="i" id="ctEx">' + d.cobros.filter(function(x){ return x.tipo === 'Mano de obra' || x.tipo === 'Otro'; }).sort(function(a, b){ return (b.tipo === 'Mano de obra') - (a.tipo === 'Mano de obra'); }).map(function(x){ return '<option value="' + esc(x.id) + '">' + esc(x.codigo + ' · ' + x.descripcion + (x.monto === null ? ' · sin monto' : ' · ' + pesos(x.monto)) + (x.etapa === 'Cotizado' ? ' (cotizado: quedará confirmado)' : '')) + '</option>'; }).join('') + '</select></label>';
+  else if (m === 'nada') h = '<label class="f"><span>¿Por qué no se cobra? *</span><input class="i" id="ctMotivo" maxlength="160" placeholder="Ej. garantía del trabajo anterior"></label>';
+  if (m === 'hora' || m === 'servicio') {
+    var mano = d.cobros.filter(function(x){ return x.tipo === 'Mano de obra'; });
+    h += '<label class="f"><span>¿Se factura?</span><select class="i" id="ctFac">' + options(['Se factura', 'No se factura'], '', 'Por definir') + '</select></label>';
+    if (mano.length || CT.doble) h += '<div class="block" style="border-color:var(--freno)"><h3>⚠️ Ya hay mano de obra cobrada</h3><p style="margin:0 0 8px">' + esc(mano.map(function(x){ return x.codigo + (x.monto === null ? '' : ' por ' + pesos(x.monto)); }).join(', ') || 'Se agregó un cobro mientras cerrabas.') + '</p><label class="f inline" style="gap:8px;margin:0"><input type="checkbox" id="ctDoble"> Es otro cobro, además de ese</label></div>';
+  }
+  c.innerHTML = h ? '<div style="border-top:1px solid var(--linea);padding-top:10px">' + h + '</div>' : '';
+  if (m === 'servicio') ctServicio();
+}
+function ctServicio(){
+  var s = CT.d.servicios.filter(function(x){ return x.id === ctVal('ctSv'); })[0]; CT.svId = s ? s.id : '';
+  $('ctSvNuevo').hidden = !!s; $('ctSvGuardarL').hidden = !!s; $('ctSvPrecio').value = s && s.precio !== null ? fmtMiles(s.precio) : '';
+  $('ctSvInfo').textContent = s ? [s.incluye ? 'Incluye: ' + s.incluye : '', s.ultimo ? 'La última vez cobraste ' + pesos(s.ultimo.monto) + ' (' + s.ultimo.equipo + ', ' + fechaDMA(s.ultimo.fecha) + ')' : '', s.minutos_prom ? 'Te demoras cerca de ' + fmtMin(s.minutos_prom) : ''].filter(Boolean).join('. ') : '';
+}
+/** Lee la pantalla. mal = lo primero que falta para poder guardar. */
+function ctLeer(){
+  var d = CT.d, mal = '', falta = function(t){ mal = mal || t; }, q = { trabajo_id: d.trabajo.id, version: d.trabajo.version, fecha: ctVal('ctFecha') }, r = { lineas: [] };
+  var marcados = function(clase){ return [].map.call(document.querySelectorAll('#sheetBody .' + clase + ':checked:not(:disabled)'), function(e){ return Number(e.getAttribute('data-i')); }); };
+  if (!q.fecha) falta('Falta el día en que terminó.'); else if (q.fecha > d.hoy) falta('El día de término no puede ser futuro.');
+  // Lectura
+  var km = ctNum(ctVal('ctKm')), hr = ctNum(ctVal('ctHoras'), true); r.raro = '';
+  if (ctOn('ctSinLec')) q.sin_lectura = true;
+  else {
+    if (km === null) falta('Escribe los km sin decimales, como 125.000.'); if (hr === null) falta('Escribe las horas así: 1250 o 125,5.');
+    if (km) q.km = km; if (hr) q.horas = hr;
+    if (!km && !hr && km !== null && hr !== null) falta('Escribe los km o las horas, o marca que no se pudo leer.');
+    if (q.fecha) r.raro = (km && km !== d.trabajo.km && lecturaRara_(d.lecturas.km, km, q.fecha, 'km')) || (hr && hr !== d.trabajo.horas_equipo && lecturaRara_(d.lecturas.horas, hr, q.fecha, 'horas')) || '';
+  }
+  // Tiempo
+  var ab = []; d.sesiones.forEach(function(s, i){ if (!s.abierta) return; var m = ctMin(document.querySelector('#sheetBody .ctAb[data-i="' + i + '"]').value); if (m === null) falta('Los minutos de la sesión abierta no se entienden: escribe 90 o 1:30.'); else if (m > CIERRE_MAX_MIN) falta('Una sesión lleva ' + Math.round(m / 60) + ' horas corriendo: corrige los minutos trabajados.'); else if (m !== s.minutos) ab.push({ id: s.id, minutos: m }); });
+  if (ab.length) q.abiertas = ab;
+  var mas = ctMin(ctVal('ctMas')), ay = ctMin(ctVal('ctAyu')), t = ctTiempo(true);
+  if (mas === null || ay === null) falta('El tiempo no se entiende: escribe 90 o 1:30.');
+  if (mas) { if (!ctVal('ctMasF')) falta('Falta el día del tiempo que agregas.'); q.horas_extra = [{ fecha: ctVal('ctMasF'), minutos: mas }]; }
+  if (ay) { q.ayudante_min = ay; if (!d.sesiones.length && !mas) falta('Para anotar al ayudante, agrega primero el tiempo del trabajo.'); }
+  // Qué se hizo
+  var it = marcados('ctIt').map(function(i){ return { item: d.items[i], detalle: document.querySelector('#sheetBody .ctItD[data-i="' + i + '"] input').value.trim() }; });
+  if (it.length) q.hechos = it;
+  var pe = marcados('ctPe').map(function(i){ return { id: d.pendientes[i].id, version: d.pendientes[i].version }; }); if (pe.length) q.resuelve = pe;
+  var pd = marcados('ctPd').map(function(i){ return { id: d.pedidos[i].id, version: d.pedidos[i].version }; }); if (pd.length) q.pedidos = pd;
+  var queda = ctVal('ctQueda').trim(); if (queda) q.quedo_pendiente = queda;
+  // Cobro
+  var c = { modo: CT.modo }, neto = null, min = t; r.total = null;
+  if (!CT.modo) falta('Elige cómo se cobra la mano de obra.');
+  else if (CT.modo === 'hora') {
+    c.minutos = ctMin(ctVal('ctCobMin')); c.valor_hora = cpMonto(ctVal('ctCobHora')); min = c.minutos;
+    if (!c.minutos) falta('Escribe cuántos minutos cobrar.'); if (!c.valor_hora) falta('Escribe el valor hora, solo pesos: 16.000.');
+    if (c.minutos && c.valor_hora) { neto = Math.round(c.valor_hora * c.minutos / 60); r.total = ctIva(neto); }
+  } else if (CT.modo === 'servicio') {
+    c.precio = cpMonto(ctVal('ctSvPrecio')); var sv = d.servicios.filter(function(x){ return x.id === CT.svId; })[0];
+    if (sv) { c.servicio_id = sv.id; if (ctOn('ctSvActualizar') && c.precio && c.precio !== sv.precio) c.actualizar_precio = true; $('ctSvPrecioL').hidden = !c.precio || c.precio === sv.precio; }
+    else { c.nombre = ctVal('ctSvNombre').trim(); c.guardar = ctOn('ctSvGuardar'); $('ctSvPrecioL').hidden = true; if (!c.nombre) falta('Escribe el nombre del servicio.'); }
+    if (!c.precio) falta('Escribe el precio del servicio, solo pesos: 35.000.'); else { r.total = c.precio; neto = Math.round(c.precio / (1 + d.iva_pct / 100)); }
+  } else if (CT.modo === 'existente') c.concepto_id = ctVal('ctEx');
+  else if (CT.modo === 'nada') { c.motivo = ctVal('ctMotivo').trim(); if (!c.motivo) falta('Escribe por qué no se cobra.'); }
+  if (ctVal('ctFac')) c.factura = ctVal('ctFac');
+  if ($('ctDoble')) { if (ctOn('ctDoble')) c.confirmar_doble = true; else falta('Ya hay mano de obra cobrada: marca que es otro cobro, o elige "Ya está cobrada".'); }
+  q.cobro = c;
+  if (r.total !== null) r.lineas.push('Mano de obra: ' + pesos(r.total) + ' con IVA' + (neto !== null && t ? ' · te quedan ' + pesos(Math.round(neto / ((t + (ay || 0)) / 60))) + ' por hora trabajada, sin IVA' : ''));
+  // Próxima
+  var pk = ctNum(ctVal('ctPxKm')), ph = ctNum(ctVal('ctPxHoras'), true), pf = ctVal('ctPxFecha');
+  if (pk === null || ph === null) falta('La próxima mantención no se entiende: escribe solo el número.');
+  if (pk || ph || pf) {
+    if (pk && km && pk <= km) falta('La próxima tiene que ser después de los ' + maNum(km) + ' km de hoy.'); if (ph && hr && ph <= hr) falta('La próxima tiene que ser después de las ' + maNum(hr) + ' horas de hoy.'); if (pf && pf <= q.fecha) falta('La fecha de la próxima tiene que ser después del trabajo.');
+    q.proxima = { item: ctVal('ctPxItem') }; if (pk) q.proxima.km = pk; if (ph) q.proxima.horas = ph; if (pf) q.proxima.fecha = pf;
+    r.lineas.push('Próxima: ' + (q.proxima.item || 'mantención') + ' ' + [pk ? 'a los ' + maNum(pk) + ' km' : '', ph ? 'a las ' + maNum(ph) + ' horas' : '', pf ? 'el ' + fechaDMA(pf) : ''].filter(Boolean).join(' o '));
+  }
+  if (it.length || pe.length || pd.length) r.lineas.unshift([it.length ? it.length + (it.length > 1 ? ' cambios' : ' cambio') : '', pe.length ? pe.length + (pe.length > 1 ? ' pendientes resueltos' : ' pendiente resuelto') : '', pd.length ? pd.length + (pd.length > 1 ? ' repuestos instalados' : ' repuesto instalado') : ''].filter(Boolean).join(' · '));
+  r.mal = mal; r.q = q; return r;
+}
+function ctPintar(){
+  if (!CT || !$('ctResumen')) return;
+  if (CT.modo === 'hora' && !CT.minTocado && $('ctCobMin') && document.activeElement !== $('ctCobMin')) $('ctCobMin').value = ctTiempo() || '';
+  var l = ctLeer(), raro = l.raro || CT.raro;
+  if ($('ctRaro').getAttribute('data-k') !== raro) { $('ctRaro').setAttribute('data-k', raro); $('ctRaro').innerHTML = raro ? '<div class="block" style="border-color:var(--freno);margin:10px 0 0"><h3>⚠️ Revisa la lectura</h3><p style="margin:0 0 8px">' + esc(raro) + '</p><label class="f inline" style="gap:8px;margin:0"><input type="checkbox" id="ctLecOk"> Está bien así</label></div>' : ''; }
+  var mal = l.mal || (raro && !ctOn('ctLecOk') ? 'Revisa la lectura de arriba y confírmala.' : '');
+  if (raro && ctOn('ctLecOk')) l.q.confirmar_lectura = true;
+  $('ctResumen').innerHTML = '<div style="margin:12px 0">' + l.lineas.map(function(x){ return '<div>' + esc(x) + '</div>'; }).join('') + (mal ? '<p style="margin:6px 0 0"><b>' + esc(mal) + '</b></p>' : '') + '</div>';
+  $('ctGuardar').disabled = !!mal || CT.guardando; $('ctGuardar').textContent = CT.guardando ? 'Guardando…' : 'Cerrar trabajo';
+  l.mal = mal; return l;
+}
+document.addEventListener('input', function(e){
+  if (!CT || !$('ctResumen') || !$('sheetBody').contains(e.target)) return;
+  if (e.target.id === 'ctCobMin') CT.minTocado = true;
+  if (e.target.id === 'ctKm' || e.target.id === 'ctHoras' || e.target.id === 'ctFecha') CT.raro = '';
+  ctPintar();
+});
+document.addEventListener('change', function(e){
+  var t = e.target; if (!CT || !$('ctResumen') || !$('sheetBody').contains(t)) return;
+  if (t.name === 'ctModo') { CT.modo = t.value; ctCobroPintar(); }
+  else if (t.id === 'ctSv') ctServicio();
+  else if (t.id === 'ctFecha' && $('ctMasF') && !ctVal('ctMas')) $('ctMasF').value = t.value;
+  else if (t.classList.contains('ctIt')) {
+    var i = t.getAttribute('data-i'), it = CT.d.items[Number(i)], de = document.querySelector('#sheetBody .ctItD[data-i="' + i + '"]'); de.hidden = !t.checked;
+    // Si había un pendiente de lo mismo, se marca como resuelto (se puede desmarcar). Y la próxima parte por lo primero que se cambió.
+    CT.d.pendientes.forEach(function(p, j){ if (p.item === it) { var c = document.querySelector('#sheetBody .ctPe[data-i="' + j + '"]'); if (c) c.checked = t.checked; } });
+    var px = $('ctPxItem'); if (t.checked && !px.value) px.value = it; else if (!t.checked && px.value === it) px.value = '';
+  }
+  ctPintar();
+});
+/** Botones "+10.000 km", "+6 meses": suman desde lo de hoy. */
+function ctMas(k, n){
+  if (k === 'mes') { var a = (ctVal('ctFecha') || CT.d.hoy).split('-').map(Number), y = a[0] + Math.floor((a[1] - 1 + n) / 12), m = (a[1] - 1 + n) % 12, ult = new Date(Date.UTC(y, m + 1, 0)).getUTCDate(), z = function(x){ return (x < 10 ? '0' : '') + x; }; $('ctPxFecha').value = y + '-' + z(m + 1) + '-' + z(Math.min(a[2], ult)); }
+  else { var v = ctNum(ctVal(k === 'km' ? 'ctKm' : 'ctHoras'), k !== 'km'); if (!v) { toast(k === 'km' ? 'Escribe primero los km de hoy.' : 'Escribe primero las horas de hoy.', 'err'); return; } $(k === 'km' ? 'ctPxKm' : 'ctPxHoras').value = k === 'km' ? maNum(v + n) : numEditor(Math.round((v + n) * 10) / 10); }
+  ctPintar();
+}
+function guardarCierreTrabajo(){
+  if (!CT || CT.guardando) return;
+  var l = ctPintar(); if (!l || l.mal) return;
+  // Si se corta la señal, repetir lo mismo usa la misma operación (no cobra dos veces). Si se cambió algo, es otra.
+  var yo = CT, clave = JSON.stringify(l.q); if (yo.enviado && yo.enviado !== clave) yo.op = opId(); yo.enviado = clave;
+  yo.guardando = true; ctPintar(); var hoja = HOJA_N;
+  return call('cierre_guardar', Object.assign({ op_id: yo.op }, l.q)).then(function(r){
+    if (CT === yo) CT = null; S.clientes = null; D.refs = {};
+    toast('Trabajo ' + r.data.trabajo + ' cerrado.');
+    if (HOJA_N === hoja) ctListo(yo.d, r.data, r.warnings || []);
+    cargar().catch(function(){}); porHacer(true); if ($('ciBody')) renderCierre();
+  }).catch(function(e){
+    yo.guardando = false;
+    if (HOJA_N !== hoja || CT !== yo) return;
+    if (e.code === 'CONFLICTO') { avisar('Cambió algo mientras cerrabas', 'No se guardó nada. Se vuelve a abrir con los datos al día: revisa y complétalo de nuevo.').then(function(){ if (HOJA_N === hoja) abrirCierreTrabajo(yo.d.trabajo.id); }); return; }
+    if (e.code === 'LECTURA_RARA') yo.raro = e.message;
+    if (e.code === 'POSIBLE_DOBLE_COBRO' && !$('ctDoble')) { yo.doble = true; ctCobroPintar(); }
+    ctPintar();
+  });
+}
+function ctListo(d, x, ws){
+  var li = [x.repetido ? 'Ya se había guardado: no se repitió nada.' : '', x.monto ? 'Cobro ' + x.cobro + ' por ' + pesos(x.monto) + ' con IVA' : x.cobro ? 'El tiempo quedó en el cobro ' + x.cobro : x.cobro_modo === 'nada' ? 'Sin cobro' : x.cobro_modo === 'despues' ? 'El cobro quedó por definir: lo verás en Cierre' : '', x.servicio_nuevo ? 'Servicio ' + x.servicio_nuevo + ' guardado en tu lista' : '', x.precio_nuevo ? 'Precio normal del servicio actualizado' : '', x.hechos ? x.hechos + (x.hechos > 1 ? ' cambios anotados' : ' cambio anotado') : '', (x.resueltos || []).length ? 'Pendientes resueltos: ' + x.resueltos.join(', ') : '', (x.instalados || []).length ? 'Repuestos instalados: ' + x.instalados.join(', ') : '', x.proxima ? 'Próxima mantención anotada (' + x.proxima + '): avisará sola' : '', x.pendiente ? 'Quedó por hacer: ' + x.pendiente : ''].filter(Boolean);
+  abrirHoja('✅ ' + x.trabajo + ' cerrado', '<ul style="margin:0 0 12px;padding-left:18px">' + li.map(function(t){ return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>' + (ws.length ? '<div class="block" style="border-color:#E9C46A;background:#FFF6DD"><h3>Para revisar</h3><ul style="margin:0;padding-left:18px">' + ws.map(function(w){ return '<li>' + esc(w.message) + '</li>'; }).join('') + '</ul></div>' : '') +
+    '<div style="display:grid;gap:8px"><button class="btn big go" type="button" data-act="ct-mensaje" data-id="' + esc(d.trabajo.id) + '" data-eq="' + esc(d.equipo.id) + '">Mensaje al cliente</button><button class="btn big ghost" type="button" data-act="ficha" data-id="' + esc(d.equipo.id) + '">Ver el vehículo</button></div>', null, true);
+}
+function ctMensaje(id, eq, btn){ btn.disabled = true; var hoja = HOJA_N; call('ficha', { equipo_id: eq }).then(function(r){ if (HOJA_N !== hoja) return; S.ficha = r.data; abrirMensajeCliente(id); }).catch(function(){ btn.disabled = false; }); }
+
+/* ───── 1.54: servicios con precio, y cuánto rinde de verdad cada uno ───── */
+var SV = null;
+function abrirServicios(){ return call('servicios', {}).then(function(r){ SV = r.data; pintarServicios(); }).catch(function(){}); }
+function svDatos(x){
+  if (!x.veces) return '<div class="s" style="color:var(--acero)">Todavía no lo has cobrado.</div>';
+  return '<div class="s">Cobrado ' + x.veces + (x.veces === 1 ? ' vez' : ' veces') + ' · último ' + esc(pesos(x.ultimo.monto)) + ' (' + esc(x.ultimo.equipo) + ', ' + esc(fechaDMA(x.ultimo.fecha)) + ')' + (x.veces > 1 ? ' · normalmente ' + esc(pesos(x.mediana)) + (x.minimo !== x.maximo ? ', entre ' + esc(pesos(x.minimo)) + ' y ' + esc(pesos(x.maximo)) : '') : '') + '</div>' +
+    (x.minutos_prom ? '<div class="s">Demora cerca de ' + esc(fmtMin(x.minutos_prom)) + (x.ayudante_prom ? ' + ' + esc(fmtMin(x.ayudante_prom)) + ' de ayudante' : '') + ' · te quedan <b>' + esc(pesos(x.neto_hora)) + ' por hora</b>, sin IVA</div>' : '<div class="s" style="color:var(--acero)">Sin tiempo anotado: no se puede saber cuánto rinde.</div>') +
+    (x.margen_casos ? '<div class="s">Margen en repuestos: ' + esc(pesos(x.margen_prom)) + ' por trabajo</div>' : '') + (x.sin_costo ? '<div class="s" style="color:var(--acero)">En ' + x.sin_costo + (x.sin_costo > 1 ? ' trabajos' : ' trabajo') + ' falta el costo de algún repuesto.</div>' : '');
+}
+function pintarServicios(){
+  var d = SV, act = d.servicios.filter(function(s){ return !s.inactivo; }), ina = d.servicios.filter(function(s){ return s.inactivo; });
+  var h = '<div class="block"><div class="inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><span>Hora normal: <b>' + (d.valor_hora ? esc(pesos(d.valor_hora)) + ' + IVA' : 'sin definir') + '</b>' + (d.valor_hora ? ' <span class="s">(' + esc(pesos(conIva_(d.valor_hora, d.iva_pct))) + ' final)</span>' : '') + '</span><button class="btn ghost" type="button" data-act="sv-hora">Cambiar</button></div>' +
+    (d.anio.neto_hora ? '<p class="s" style="margin:8px 0 0">En los últimos 12 meses te quedaron <b>' + esc(pesos(d.anio.neto_hora)) + ' por hora trabajada</b>, sin IVA (' + d.anio.con_tiempo + ' de ' + d.anio.veces + ' cobros tienen tiempo anotado).</p>' : '') + '</div>';
+  h += '<button class="btn big go" type="button" data-act="sv-nuevo" style="margin-bottom:12px">+ Nuevo servicio</button>';
+  h += act.length ? act.map(function(s){
+    return '<div class="block"><div class="inline" style="justify-content:space-between;gap:8px;align-items:flex-start"><div style="min-width:0;overflow-wrap:anywhere"><b>' + esc(s.nombre) + '</b>' + (s.aplica_a ? ' <span class="s">' + esc(s.aplica_a) + '</span>' : '') + '<div>' + (s.precio === null ? 'Sin precio fijo' : esc(pesos(s.precio)) + ' con IVA') + (s.minutos ? ' · ' + esc(fmtMin(s.minutos)) : '') + '</div>' + (s.incluye ? '<div class="s">Incluye: ' + esc(s.incluye) + '</div>' : '') + '</div><button class="btn ghost" type="button" data-act="sv-editar" data-id="' + esc(s.id) + '" style="flex:none">Editar</button></div><div style="margin-top:6px">' + svDatos(s.datos) + (s.datos.veces && !s.datos.suficiente ? '<div class="s" style="color:var(--acero)">Con menos de ' + d.casos_min + ' cobros es solo una referencia.</div>' : '') + '</div></div>';
+  }).join('') : '<div class="empty">Todavía no tienes servicios. Se van guardando al cerrar trabajos, o créalos aquí.</div>';
+  if (act.length && d.sin_servicio.length) h += '<div class="block"><h3>Mano de obra sin servicio' + (d.sin_servicio_total > d.sin_servicio.length ? ' (las últimas ' + d.sin_servicio.length + ' de ' + d.sin_servicio_total + ')' : '') + '</h3><p class="s" style="margin:0 0 6px;color:var(--acero)">Si alguna fue uno de tus servicios, elígelo y entra a sus estadísticas. El cobro no cambia.</p>' + d.sin_servicio.map(function(c, i){
+    return '<div style="border-top:1px solid var(--linea);padding:8px 0"><div>' + esc(c.descripcion) + ' · <b>' + esc(pesos(c.monto)) + '</b></div><div class="s" style="color:var(--acero)">' + esc([c.codigo, c.equipo, fechaDMA(c.fecha), c.minutos ? fmtMin(c.minutos) : 'sin tiempo'].filter(Boolean).join(' · ')) + '</div><select class="i svAsig" data-i="' + i + '" aria-label="Servicio de ' + esc(c.codigo) + '" style="margin-top:6px"><option value="">Por hora u otro</option>' + act.map(function(s){ return '<option value="' + esc(s.id) + '">' + esc(s.nombre) + '</option>'; }).join('') + '</select></div>';
+  }).join('') + '</div>';
+  if (ina.length) h += '<div class="block"><h3>Sin usar</h3>' + ina.map(function(s){ return '<div class="inline" style="justify-content:space-between;gap:8px"><span>' + esc(s.nombre) + '</span><button class="btn ghost" type="button" data-act="sv-editar" data-id="' + esc(s.id) + '">Editar</button></div>'; }).join('') + '</div>';
+  abrirHoja('Servicios y precios', h, 'servicios', true);
+}
+function editarServicio(id){
+  var s = id ? SV.servicios.filter(function(x){ return x.id === id; })[0] : null; if (id && !s) return;
+  abrirHoja(s ? 'Editar servicio' : 'Nuevo servicio', '<button class="btn ghost" type="button" data-act="sv-abrir" style="margin-bottom:12px">← Volver a servicios</button>' +
+    '<label class="f"><span>Nombre *</span><input class="i" id="svNombre" maxlength="120" autocomplete="off" placeholder="Ej. Cambio de aceite diésel" value="' + esc(s ? s.nombre : '') + '"></label>' +
+    '<div class="row2"><label class="f"><span>Precio final, con IVA y sin repuestos</span><input class="i" id="svPrecio" inputmode="numeric" autocomplete="off" placeholder="Ej. 35.000" value="' + (s && s.precio !== null ? esc(fmtMiles(s.precio)) : '') + '"></label><label class="f"><span>Cuánto demora (minutos)</span><input class="i" id="svMin" inputmode="numeric" autocomplete="off" placeholder="Ej. 60 o 1:30" value="' + (s && s.minutos ? s.minutos : '') + '"></label></div>' +
+    '<label class="f"><span>Qué incluye</span><input class="i" id="svIncluye" maxlength="300" placeholder="Ej. mano de obra e insumos de taller" value="' + esc(s ? s.incluye : '') + '"></label><label class="f"><span>Para qué vehículos</span><input class="i" id="svAplica" maxlength="120" placeholder="Ej. camionetas bencineras hasta 6 L" value="' + esc(s ? s.aplica_a : '') + '"></label>' +
+    (s ? '<label class="f inline" style="gap:8px"><input type="checkbox" id="svInactivo"' + (s.inactivo ? ' checked' : '') + '> Ya no lo uso (no se ofrece al cerrar)</label>' : '') + '<button class="btn big go" type="button" data-act="sv-guardar"' + (s ? ' data-id="' + esc(s.id) + '"' : '') + '>Guardar</button>' + (s && s.precio !== null ? '<p class="s" style="color:var(--acero);margin:8px 0 0">Los cobros ya hechos no cambian.</p>' : ''), 'servicio', true);
+  SV.op = opId();
+}
+function guardarServicio(id, btn){
+  var s = id ? SV.servicios.filter(function(x){ return x.id === id; })[0] : null, pr = cpMonto(ctVal('svPrecio')), mi = ctMin(ctVal('svMin')), x = { nombre: ctVal('svNombre').trim(), incluye: ctVal('svIncluye').trim(), aplica_a: ctVal('svAplica').trim() };
+  if (!x.nombre) { toast('Escribe el nombre del servicio.', 'err'); return; }
+  if (pr === null) { toast('El precio no se entiende: escribe solo pesos, como 35.000.', 'err'); return; }
+  if (mi === null) { toast('El tiempo no se entiende: escribe 60 o 1:30.', 'err'); return; }
+  x.precio = pr || ''; x.minutos = mi || ''; if (s) x.inactivo = ctOn('svInactivo');
+  var req = { tabla: 'SERVICIOS', datos: x };
+  if (s) { var c = {}; Object.keys(x).forEach(function(k){ if (String(x[k]) !== String(s[k] === null ? '' : s[k])) c[k] = x[k]; }); if (!Object.keys(c).length) { pintarServicios(); return; } req = { tabla: 'SERVICIOS', id: s.id, version: s.version, cambios: c, motivo: 'Cambio de servicio o precio', fuente: 'App · Servicios y precios' }; }
+  var clave = JSON.stringify(req); if (SV.enviado && SV.enviado !== clave) SV.op = opId(); SV.enviado = clave; btn.disabled = true;
+  call(s ? 'editar' : 'crear', Object.assign({ op_id: SV.op }, req)).then(function(){ toast('Servicio guardado.'); D.refs = {}; return abrirServicios(); }).catch(function(){ btn.disabled = false; });
+}
+function cambiarValorHora(){
+  pedirDato('Valor de la hora normal', 'Sin IVA. Rige desde hoy para las sesiones y cobros nuevos; lo ya cobrado no cambia. Los servicios con precio propio tampoco.', { valor: SV.valor_hora ? fmtMiles(SV.valor_hora) : '', numero: true, valida: function(x){ return cpMonto(x) ? '' : 'Escribe solo pesos, como 16.000.'; } }, 'Guardar').then(function(v){
+    if (v === null || v === undefined || v === false) return; var n = cpMonto(v); if (!n || n === SV.valor_hora) return;
+    return call('valor_hora_fijar', { valor: n, usuario_id: SV.valor_hora_de, op_id: opId() }).then(function(){ toast('Hora normal: ' + pesos(n) + ' + IVA.'); return abrirServicios(); });
+  }).catch(function(){});
+}
+document.addEventListener('change', function(e){
+  var t = e.target; if (!SV || !t.classList || !t.classList.contains('svAsig') || !t.value) return;
+  var c = SV.sin_servicio[Number(t.getAttribute('data-i'))]; t.disabled = true;
+  call('editar', { tabla: 'CONCEPTOS', id: c.id, version: c.version, cambios: { servicio_id: t.value }, op_id: opId() }).then(function(){ toast(c.codigo + ' asignado.'); D.refs = {}; return abrirServicios(); }).catch(function(){ t.disabled = false; t.value = ''; });
+});
+
 /* ───── 1.53: registrar el pago de una captura ───── */
 var CP_RECIBIDO = 'El cliente me pagó', CPP = null;
 function cpSePuedeRegistrar(c){ return c.movimiento === CP_RECIBIDO && !!c.cliente_id && (c.estado === 'Nueva' || c.estado === 'Asignada') && c.anulado !== true; }
@@ -11356,6 +12127,18 @@ document.addEventListener('click', function(ev){
   else if (a === 'pq-dec-quitar'){ delete PQ.dec[el.getAttribute('data-n')]; validarPaquete(el, null, true); }
   else if (a === 'cia-drive') guardarContextoDrive(el);
   else if (a === 'cat-abrir') abrirCatalogo();
+  else if (a === 'ct-abrir') abrirCierreTrabajo(id, el); // 1.54
+  else if (a === 'ct-guardar') guardarCierreTrabajo();
+  else if (a === 'ct-mas') ctMas(el.getAttribute('data-k'), Number(el.getAttribute('data-n')));
+  else if (a === 'ct-ped-todos') { CT.d.pedidos.forEach(function(x, i){ var c = document.querySelector('#sheetBody .ctPd[data-i="' + i + '"]'); if (x.de_este || !CT.d.pedidos.some(function(y){ return y.de_este; })) c.checked = true; }); ctPintar(); }
+  else if (a === 'ct-mensaje') ctMensaje(id, el.getAttribute('data-eq'), el);
+  else if (a === 'sv-abrir') abrirServicios();
+  else if (a === 'sv-nuevo') editarServicio(null);
+  else if (a === 'sv-editar') editarServicio(id);
+  else if (a === 'sv-guardar') guardarServicio(id, el);
+  else if (a === 'sv-hora') cambiarValorHora();
+  else if (a === 'ma-anotar') anotarMantTrabajo(Number(el.getAttribute('data-i')), el);
+  else if (a === 'ma-pedir') { var mp = MA.d.lectura_vieja[Number(el.getAttribute('data-i'))]; copiarTexto('Hola, le escribimos de Eisen Garage. ¿Nos puede decir cuánt' + (mp.unidad === 'km' ? 'os kilómetros' : 'as horas de uso') + ' tiene hoy su ' + (mp.para_mensaje || 'vehículo') + '? Así le avisamos a tiempo cuando le toque la mantención.\n\n' + FIRMA_EG, 'Mensaje copiado.'); }
   else if (a === 'cat-item') abrirArticulo(id);
   else if (a === 'cat-volver') pintarCatalogo();
   else if (a === 'cat-drive') guardarCatalogoDrive(el);
@@ -11424,6 +12207,8 @@ var DemoApi = (function(){
   H(juan, 'crear', { tabla:'DETALLE', datos:{ trabajo_id:t1.id, tipo:'Diagnóstico', componente:'Bomba de agua', descripcion:'Fuga por el sello de la bomba, goteo constante con motor caliente.' } });
   H(vic, 'crear', { tabla:'TARIFAS', datos:{ usuario_id:vic.id, valor_hora:30000, desde:'2026-01-01' } });
   H(vic, 'crear', { tabla:'TARIFAS', datos:{ usuario_id:juan.id, valor_hora:20000, desde:'2026-01-01' } });
+  H(vic, 'crear', { tabla:'SERVICIOS', datos:{ nombre:'Cambio de aceite', precio:35000, minutos:60, incluye:'mano de obra e insumos de taller', aplica_a:'camionetas y autos' } });
+  H(vic, 'crear', { tabla:'SERVICIOS', datos:{ nombre:'Regeneración estática de DPF', precio:50000, minutos:60 } });
   H(vic, 'crear', { tabla:'VALORES_TRABAJADOR', datos:{ usuario_id:juan.id, valor_hora:7000, desde:'2026-01-01' } });
   var hoy = new Date(); var y = hoy.getFullYear(), m = hoy.getMonth();
   function iso(d, h){ return new Date(Date.UTC(y, m, d, h, 0)).toISOString(); }
