@@ -72,7 +72,11 @@ main{padding:16px}
 nav.tabs{position:fixed;bottom:0;left:0;right:0;z-index:20;background:var(--chapa);border-top:1px solid var(--linea);display:flex;justify-content:center;padding-bottom:env(safe-area-inset-bottom)}
 nav.tabs .in{display:flex;max-width:760px;width:100%;overflow-x:auto;scrollbar-width:none}
 nav.tabs .in::-webkit-scrollbar{display:none}
-#ciOtro[hidden],[id^="ctSv"][hidden],.ctItD[hidden]{display:none!important}
+#ciOtro[hidden],[id^="ctSv"][hidden],.ctItD[hidden],[id^="ig"][hidden],#foAviso[hidden]{display:none!important}
+.igF{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}.igF:empty{display:none}
+.igT{position:relative;width:88px;height:88px}.igT img{width:100%;height:100%;object-fit:cover;border-radius:8px;border:1px solid var(--linea)}
+.igT button{position:absolute;top:-8px;right:-8px;width:34px;height:34px;border-radius:50%;border:2px solid #fff;background:var(--freno);color:#fff;font:700 18px/1 Barlow,sans-serif;cursor:pointer;padding:0}
+#foAviso{position:fixed;left:10px;bottom:calc(env(safe-area-inset-bottom,0px) + 62px);z-index:60;min-height:0;padding:8px 14px;font-size:14px;box-shadow:0 4px 16px rgba(0,0,0,.3)}
 nav.tabs button{flex:1 0 auto;background:none;border:0;padding:12px 8px 14px;font:600 16px 'Barlow Condensed',sans-serif;color:var(--acero);cursor:pointer;border-top:3px solid transparent}
 nav.tabs button[aria-current="page"]{color:var(--asfalto);border-top-color:var(--senal)}
 .sheet-back{position:fixed;inset:0;background:rgba(31,42,48,.45);z-index:40;display:none}
@@ -162,6 +166,7 @@ table.h td.n,table.h th.n{text-align:right;font-variant-numeric:tabular-nums;whi
 </section></div>
 <div class="toast" id="toast" role="status"></div>
 <div id="sync" hidden style="position:fixed;right:10px;bottom:10px;z-index:60;background:#1F2A30;color:#fff;font:600 12px Barlow,sans-serif;padding:4px 10px;border-radius:12px;opacity:.85">actualizando…</div>
+<button id="foAviso" class="btn" type="button" data-act="fo-reintentar" data-sin-ocupado hidden></button>
 
 <script>
 /* ═════════ CONFIGURACIÓN DE PRODUCCIÓN ═════════
@@ -691,6 +696,22 @@ var CONTRACT = {
         { k: 'aplica_a', t: 'text', d: 'Para qué vehículos vale este precio (ej. bencineros hasta 6 L de aceite).' },
         { k: 'inactivo', t: 'bool', d: 'Sí = ya no se ofrece. Sus cobros anteriores siguen contando en las estadísticas.' },
         { k: 'notas', t: 'long' }
+      ]
+    },
+    INGRESOS: {
+      file: 'BASE', scope: 'cliente', prefix: 'IG', tecnico: 'ninguno',
+      d: '1.55: cada vez que un vehículo llega al taller: con cuántos km u horas, qué pide el cliente, daños a la vista y fotos. Es interno: el cliente no lo ve. Se llena con el botón "Ingreso" de la app.',
+      columns: [
+        { k: 'cliente_id', t: 'ref', ref: 'CLIENTES', req: true },
+        { k: 'equipo_id', t: 'ref', ref: 'EQUIPOS', req: true },
+        { k: 'trabajo_id', t: 'ref', ref: 'TRABAJOS', req: true, d: 'Trabajo por el que vino.' },
+        { k: 'fecha', t: 'datetime', req: true, d: 'Cuándo llegó.' },
+        { k: 'km', t: 'int', d: 'Km al llegar. El km de cierre del trabajo no lo cambia. Vacío, igual que las horas = no se pudo leer.' },
+        { k: 'horas_equipo', t: 'num', d: 'Horómetro al llegar.' },
+        { k: 'lectura_aviso', t: 'text', calc: true, d: 'Si la lectura no calzaba con las anteriores y se confirmó igual: el aviso que salió.' },
+        { k: 'pide', t: 'long', d: 'Lo que pide el cliente, como lo dijo al llegar.' },
+        { k: 'danos', t: 'long', d: 'Daños a la vista al llegar. Vacío = no se anotó.' },
+        { k: 'fotos', t: 'long', d: 'Enlaces de Drive de las fotos, uno por línea.' }
       ]
     },
     LISTAS: {
@@ -1805,6 +1826,40 @@ var RULES_ = {
       if (!isEmpty_(row.minutos) && !(Number(row.minutos) > 0)) fail_('VALOR_INVALIDO', 'Los minutos del servicio deben ser mayores que cero.');
       var otro = row.inactivo === true ? null : activeRows_(ctx, 'SERVICIOS').filter(function (s) { return s.id !== row.id && s.inactivo !== true && normTxt_(s.nombre) === normTxt_(row.nombre); })[0];
       if (otro && (!prev || normTxt_(prev.nombre) !== normTxt_(row.nombre) || prev.inactivo === true)) fail_('DUPLICADO', 'Ya tienes un servicio con ese nombre (' + otro.codigo + '). Cámbiale el precio a ese, o ponle otro nombre a este.');
+    }
+  },
+
+  INGRESOS: {
+    before: function (ctx, row, prev, w) {
+      if (isEmpty_(row.fecha)) row.fecha = now_(ctx);
+      var t = getRow_(ctx, 'TRABAJOS', row.trabajo_id);
+      if (t && isEmpty_(row.equipo_id)) row.equipo_id = t.equipo_id;
+      if (t && t.equipo_id !== row.equipo_id) fail_('VALOR_INVALIDO', 'El trabajo ' + t.codigo + ' es de otro vehículo.');
+      if (toMs_(row.fecha) > toMs_(now_(ctx)) + 300000) fail_('VALOR_INVALIDO', 'La llegada del vehículo no puede ser futura.');
+      if (!isEmpty_(row.km) && !(Number(row.km) > 0)) fail_('VALOR_INVALIDO', 'Los km tienen que ser mayores que cero (vacío = no se pudo leer).');
+      if (!isEmpty_(row.horas_equipo) && !(Number(row.horas_equipo) > 0)) fail_('VALOR_INVALIDO', 'Las horas tienen que ser mayores que cero (vacío = no se pudo leer).');
+      row.fotos = ingresoFotosRevisar_(ingresoFotos_(row.fotos)).join('\n');
+      var cambia = !prev || ['km', 'horas_equipo', 'fecha'].some(function (k) { return String(prev[k]) !== String(row[k]); });
+      if (prev && cambia) row.lectura_aviso = ''; // el aviso confirmado era de la lectura anterior
+      if (cambia && isEmpty_(row.lectura_aviso) && row.anulado !== true) {
+        var raro = ingresoRaro_(lecturasUso_(ctx, { id: row.equipo_id }, '', row.id), row.km, row.horas_equipo, localDate_(row.fecha));
+        if (raro) w.push({ code: 'LECTURA_RARA', message: raro + ' Revísalo.' });
+      }
+    },
+    after: function (ctx, row, prev, w) {
+      var t = getRow_(ctx, 'TRABAJOS', row.trabajo_id), cam = {}; if (!t) return;
+      if (row.anulado === true) {
+        if (['km', 'horas_equipo'].some(function (k) { return !isEmpty_(row[k]) && Number(t[k]) === Number(row[k]); })) w.push({ code: 'TRABAJO_CONSERVA_LECTURA', message: 'El trabajo ' + t.codigo + ' conserva esa lectura: si también estaba mala, corrígela en el trabajo.' });
+        return;
+      }
+      // El trabajo abierto parte con la lectura de su última llegada. Uno ya cerrado no se toca.
+      if (t.anulado === true || t.estado_ejecucion === 'Ejecutado') return;
+      if (activeRows_(ctx, 'INGRESOS').some(function (x) { return x.id !== row.id && x.trabajo_id === t.id && x.fecha > row.fecha; })) return;
+      ['km', 'horas_equipo'].forEach(function (k) {
+        if (String(row[k]) === String(t[k])) return;
+        if (!prev ? !isEmpty_(row[k]) : String(prev[k]) !== String(row[k]) && (isEmpty_(t[k]) || String(t[k]) === String(prev[k]))) cam[k] = row[k];
+      });
+      if (Object.keys(cam).length) updateRow_(ctx, 'TRABAJOS', t.id, null, cam, { system: true, allowCalc: true, skipVersion: true, motivo: 'Lectura al llegar (' + row.codigo + ')', fuente: INGRESO_FUENTE });
     }
   },
 
@@ -3110,6 +3165,7 @@ function vistaFicha_(ctx, p) {
   var detalle = activeRows_(ctx, 'DETALLE');
   var sesiones = activeRows_(ctx, 'SESIONES');
   var pend = activeRows_(ctx, 'PENDIENTES').filter(function (x) { return x.equipo_id === e.id && rowVisible_(ctx, 'PENDIENTES', x); });
+  var ingresos = isAdmin_(ctx) ? ingresosDe_(ctx, e.id) : []; // 1.55
   var data = {
     equipo: project_(ctx, 'EQUIPOS', e),
     referencias: activeRows_(ctx, 'REFERENCIAS').filter(function (r) { return r.equipo_id === e.id && rowVisible_(ctx, 'REFERENCIAS', r); }).map(function (r) { return project_(ctx, 'REFERENCIAS', r); }),
@@ -3119,7 +3175,8 @@ function vistaFicha_(ctx, p) {
         trabajo: project_(ctx, 'TRABAJOS', t),
         detalle: detalle.filter(function (d) { return d.trabajo_id === t.id && rowVisible_(ctx, 'DETALLE', d); }).map(function (d) { return project_(ctx, 'DETALLE', d); }),
         horas: horasVisibles_(ctx, horasDe_(ses.filter(function (s) { return !esTiempoPs_(s); }))),
-        presupuesto_min: isAdmin_(ctx) ? horasDe_(ses.filter(esTiempoPs_)).trabajados_min : 0
+        presupuesto_min: isAdmin_(ctx) ? horasDe_(ses.filter(esTiempoPs_)).trabajados_min : 0,
+        ingresos: ingresos.filter(function (g) { return g.trabajo_id === t.id; })
       };
     }),
     pendientes_vigentes: pend.filter(pendienteVigente_).map(function (x) { return project_(ctx, 'PENDIENTES', x); }),
@@ -6248,7 +6305,7 @@ function revisarIntegridad_(ctx) {
 var PAQUETE_FORMATO = 'EG-PAQUETE-1';
 var PAQUETE_MAX_OPS = 200;
 var PAQUETE_MAX_TEXTO = 40000;
-var PAQUETE_TABLAS_PROHIBIDAS = ['USUARIOS', 'TARIFAS', 'SERVICIOS', 'VALORES_TRABAJADOR', 'RECTIFICACIONES', 'PAQUETES', 'CUENTAS_COBRO', 'ENLACES_DIRECTOS'];
+var PAQUETE_TABLAS_PROHIBIDAS = ['USUARIOS', 'TARIFAS', 'SERVICIOS', 'VALORES_TRABAJADOR', 'RECTIFICACIONES', 'PAQUETES', 'CUENTAS_COBRO', 'ENLACES_DIRECTOS', 'INGRESOS'];
 var PAQUETE_ACCIONES = ['crear', 'sesion_posterior', 'editar'];
 /** Tablas que un paquete no corrige (tienen su propio flujo en la app). */
 var PAQUETE_EDITAR_PROHIBIDAS = ['SESIONES', 'IMPUTACIONES', 'RECEPCIONES', 'MOV_INVENTARIO', 'LISTAS', 'CAPTURAS'];
@@ -7347,7 +7404,7 @@ var CIERRE_MAX_MIN = 960; // 16 horas seguidas o en un día: más que eso es una
 var SERVICIO_CASOS_MIN = 5; // con menos cobros, el promedio todavía no dice mucho
 
 /** Todas las lecturas conocidas de un vehículo, de la más antigua a la más nueva. Uso interno (no va al cliente). */
-function lecturasUso_(ctx, e, menosTrabajoId) {
+function lecturasUso_(ctx, e, menosTrabajoId, menosIngresoId) {
   var l = { km: [], horas: [] };
   var add = function (k, v, fecha, o) { if (!isEmpty_(v) && Number(v) > 0 && fecha) l[k].push(Object.assign({ n: Number(v), fecha: fecha }, o)); };
   activeRows_(ctx, 'TRABAJOS').forEach(function (t) {
@@ -7358,6 +7415,12 @@ function lecturasUso_(ctx, e, menosTrabajoId) {
   activeRows_(ctx, 'PENDIENTES').forEach(function (p) {
     if (p.equipo_id !== e.id || p.cierre_cliente !== true || p.estado !== 'Resuelto') return;
     add('km', p.cierre_km, p.fecha_cierre || '', { propio: true }); add('horas', p.cierre_horas, p.fecha_cierre || '', { propio: true });
+  });
+  // 1.55: la lectura al llegar cuenta siempre, también la del mismo trabajo que se está cerrando.
+  activeRows_(ctx, 'INGRESOS').forEach(function (g) {
+    if (g.equipo_id !== e.id || g.id === menosIngresoId) return;
+    var t = getRow_(ctx, 'TRABAJOS', g.trabajo_id); if (t && t.anulado === true) return;
+    add('km', g.km, localDate_(g.fecha)); add('horas', g.horas_equipo, localDate_(g.fecha));
   });
   ['km', 'horas'].forEach(function (k) { l[k].sort(function (a, b) { return a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : a.n - b.n; }); });
   return l;
@@ -7515,6 +7578,8 @@ function cierreDatos_(ctx, p) {
     return { id: s.id, codigo: s.codigo, persona: us[s.usuario_id] || '', fecha: s.fecha, inicio: s.inicio || '', abierta: ab, minutos: min, cobrar: Number(s.min_facturables) || min, usuario_id: s.usuario_id, ayudante_min: Number(s.ayudante_min) || 0, tarifa: isEmpty_(s.tarifa_valor) ? null : Number(s.tarifa_valor) };
   });
   var ultima = ses.length ? ses[ses.length - 1].fecha : '', tf = valorHoraDe_(ctx, ses.length ? ses[ses.length - 1].usuario_id : '', t.tipo_trabajo, hoy);
+  // 1.55: si el vehículo volvió a llegar después de la última sesión, el trabajo no terminó ese día.
+  var llego = ingresosDe_(ctx, t.equipo_id).filter(function (g) { return g.trabajo_id === t.id; })[0]; if (llego && ultima < localDate_(llego.fecha)) ultima = '';
   var cobros = cierreCobros_(ctx, t.id), hechos = {}, iva = ivaPct_(ctx), d = serviciosDatos_(ctx);
   activeRows_(ctx, 'DETALLE').forEach(function (x) { if (x.trabajo_id === t.id && !isEmpty_(x.item_mantencion) && x.estado_aporte === 'Aprobado') hechos[x.item_mantencion] = true; });
   return { data: {
@@ -7638,8 +7703,7 @@ function cierreGuardar_(ctx, p) {
   // 2. El trabajo: término, lectura, próxima y estados.
   var fin2 = cierreFin_(ctx, t, String(p.fecha || (isEmpty_(t.fecha_fin) ? hoy : localDate_(t.fecha_fin))), todas), dia = localDate_(fin2), cam = {}, lect = lecturasUso_(ctx, e, t.id);
   [['km', 'km', 'Kilometraje', 1], ['horas', 'horas_equipo', 'Horómetro', 0]].forEach(function (k) {
-    var v = p[k[0]]; if (isEmpty_(v)) return;
-    if (!(typeof v === 'number' && v > 0) || (k[3] && Math.floor(v) !== v)) fail_('VALOR_INVALIDO', k[2] + ': escribe un número mayor que cero' + (k[3] ? ', sin decimales' : '') + '.');
+    var v = lecturaValor_(p[k[0]], k[2], k[3]); if (isEmpty_(v)) return;
     if (Number(t[k[1]]) === v) return;
     var raro = lecturaRara_(lect[k[0]], v, dia, k[0]);
     if (raro && p.confirmar_lectura !== true) fail_('LECTURA_RARA', raro + ' Si está bien, confírmalo.');
@@ -7747,9 +7811,114 @@ function cierreGuardar_(ctx, p) {
   return { data: r, warnings: w };
 }
 
+/* ───────────────────────── 1.55: ingreso del vehículo ─────────────────────────
+ * Lo que se anota cuando llega: km u horas, qué pide el cliente, daños a la vista y fotos. Cada llegada es una fila propia, así el km de
+ * llegada no se pierde cuando el trabajo se cierra con otro. Es interno: no va al portal, al resumen de mantención ni al contexto para la IA.
+ * Las fotos suben aparte, después de guardar: si se corta la señal, el ingreso ya quedó y se reintentan solo las que faltan.
+ */
+var INGRESO_FUENTE = 'App · Ingreso';
+var INGRESO_MAX_FOTOS = 30;
+var INGRESO_MAX_TEXTO = 2000;
+
+function ingresoFotos_(v) { return (Array.isArray(v) ? v : String(isEmpty_(v) ? '' : v).split('\n')).map(function (x) { return String(x).trim(); }).filter(function (x, i, l) { return x && l.indexOf(x) === i; }); }
+/** Solo enlaces de Drive (los que devuelve la subida de fotos): nada más se puede abrir desde ahí. */
+function ingresoFotosRevisar_(l) {
+  l.forEach(function (u) { if (!/^https:\/\/(drive|docs)\.google\.com\/[\w\-\/.?=&%]+$/.test(u)) fail_('VALOR_INVALIDO', 'Las fotos del ingreso tienen que ser enlaces de Google Drive, uno por línea.'); });
+  if (l.length > INGRESO_MAX_FOTOS) fail_('VALOR_INVALIDO', 'Máximo ' + INGRESO_MAX_FOTOS + ' fotos por ingreso.');
+  return l;
+}
+/** El aviso si los km o las horas no calzan con lo que ya se sabe del vehículo, o ''. */
+function ingresoRaro_(lecturas, km, horas, dia) {
+  return [isEmpty_(km) ? '' : lecturaRara_(lecturas.km, km, dia, 'km'), isEmpty_(horas) ? '' : lecturaRara_(lecturas.horas, horas, dia, 'horas')].filter(Boolean).join(' ');
+}
+function ingresoVista_(g) {
+  return { id: g.id, version: g.version, codigo: g.codigo, trabajo_id: g.trabajo_id, fecha: g.fecha, km: isEmpty_(g.km) ? null : Number(g.km), horas: isEmpty_(g.horas_equipo) ? null : Number(g.horas_equipo), aviso: g.lectura_aviso || '', pide: g.pide || '', danos: g.danos || '', fotos: ingresoFotos_(g.fotos) };
+}
+/** Llegadas de un vehículo, la más nueva primero. */
+function ingresosDe_(ctx, equipoId) {
+  return activeRows_(ctx, 'INGRESOS').filter(function (g) { return g.equipo_id === equipoId; }).sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0; }).map(ingresoVista_);
+}
+function ingresoEquipo_(ctx, id) {
+  var e = mustGet_(ctx, 'EQUIPOS', id, 'Vehículo');
+  if (e.anulado === true) fail_('ANULADO', 'El vehículo ' + e.codigo + ' está anulado.');
+  return e;
+}
+/** Trabajos por los que puede venir: abiertos o agendados, de este vehículo y su dueño actual. */
+function ingresoTrabajos_(ctx, e) {
+  return activeRows_(ctx, 'TRABAJOS').filter(function (t) { return t.equipo_id === e.id && t.cliente_id === e.cliente_id && t.estado_ejecucion !== 'Ejecutado' && t.estado_comercial !== 'Anulado'; })
+    .sort(function (a, b) { var x = a.prog_desde || a.creado_en, y = b.prog_desde || b.creado_en; return x < y ? -1 : x > y ? 1 : 0; });
+}
+
+/** Lo que se ve al abrir "Ingreso". No escribe. */
+function ingresoDatos_(ctx, p) {
+  requireAdmin_(ctx);
+  var e = ingresoEquipo_(ctx, p.equipo_id), c = getRow_(ctx, 'CLIENTES', e.cliente_id) || {}, hoy = today_(ctx), cod = {};
+  rows_(ctx, 'TRABAJOS').forEach(function (t) { cod[t.id] = t.codigo; });
+  return { data: {
+    equipo: { id: e.id, nombre: e.nombre_corto || '', patente: e.patente || '', unidad: e.unidad_uso || 'km' },
+    cliente: { id: e.cliente_id, nombre: c.nombre || '', prueba: c.estado === 'Prueba' },
+    hoy: hoy, ahora: now_(ctx), max_fotos: INGRESO_MAX_FOTOS, lecturas: lecturasUso_(ctx, e),
+    trabajos: ingresoTrabajos_(ctx, e).map(function (t) { return { id: t.id, codigo: t.codigo, descripcion: segCorto_(t.descripcion, 160), tipo_trabajo: t.tipo_trabajo || '', prog_desde: t.prog_desde || '' }; }),
+    ingresos: ingresosDe_(ctx, e.id).slice(0, 20).map(function (g) { return { id: g.id, codigo: g.codigo, fecha: g.fecha, dia: localDate_(g.fecha), trabajo_id: g.trabajo_id, trabajo: cod[g.trabajo_id] || '' }; })
+  }, warnings: [] };
+}
+
+/** Un número de km u horas escrito en la app. Vacío = '' */
+function lecturaValor_(v, nombre, entera) {
+  if (isEmpty_(v)) return '';
+  if (!(typeof v === 'number' && v > 0) || (entera && Math.floor(v) !== v)) fail_('VALOR_INVALIDO', nombre + ': escribe un número mayor que cero' + (entera ? ', sin decimales' : '') + '.');
+  return v;
+}
+function ingresoTexto_(v, nombre) {
+  var t = String(isEmpty_(v) ? '' : v).replace(/[ \t]+/g, ' ').replace(/ *\r?\n */g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (t.length > INGRESO_MAX_TEXTO) fail_('VALOR_INVALIDO', nombre + ': es muy largo (máximo ' + INGRESO_MAX_TEXTO + ' letras).');
+  return t;
+}
+
+/** Guarda la llegada en un trabajo abierto o en uno nuevo. Todo junto o nada; las fotos se agregan después con ingreso_fotos. */
+function ingresoGuardar_(ctx, p) {
+  requireAdmin_(ctx);
+  var op = p.op_id, w = [], salida = function (g, t, extra) { return Object.assign({ ingreso_id: g.id, ingreso: g.codigo, trabajo_id: t.id, trabajo: t.codigo }, extra); };
+  // Se perdió la respuesta y se repite lo mismo: se devuelve lo que ya quedó, para poder subir las fotos.
+  var ya = findByOp_(ctx, 'INGRESOS', op);
+  if (ya) { checkSameOp_(ctx, ya, op); return { data: salida(ya, mustGet_(ctx, 'TRABAJOS', ya.trabajo_id, 'Trabajo'), { repetido: true }), warnings: [], duplicate: true }; }
+  var e = ingresoEquipo_(ctx, p.equipo_id), ahora = now_(ctx), fecha = isEmpty_(p.fecha) ? ahora : String(p.fecha);
+  if (!isIsoDateTime_(fecha)) fail_('VALOR_INVALIDO', 'Indica cuándo llegó el vehículo.');
+  fecha = new Date(fecha).toISOString();
+  if (toMs_(fecha) > toMs_(ahora) + 300000) fail_('VALOR_INVALIDO', 'La llegada del vehículo no puede ser futura.');
+  var dia = localDate_(fecha), km = lecturaValor_(p.km, 'Kilometraje', true), horas = lecturaValor_(p.horas, 'Horómetro', false);
+  if (isEmpty_(km) && isEmpty_(horas) && p.sin_lectura !== true) fail_('LECTURA_FALTA', 'Escribe los km o las horas del vehículo, o marca que no se pudo leer.');
+  var raro = ingresoRaro_(lecturasUso_(ctx, e), km, horas, dia);
+  if (raro && p.confirmar_lectura !== true) fail_('LECTURA_RARA', raro + ' Si está bien, confírmalo.');
+  var otros = ingresosDe_(ctx, e.id).filter(function (g) { return localDate_(g.fecha) === dia; });
+  if (otros.length && p.confirmar_repetido !== true) fail_('INGRESO_REPETIDO', 'Este vehículo ya tiene un ingreso ese día (' + otros.map(function (g) { return g.codigo; }).join(', ') + '). Si volvió a llegar, confírmalo.', { ingresos: otros.map(function (g) { return g.codigo; }) });
+
+  var pide = ingresoTexto_(p.pide, 'Lo que pide el cliente'), danos = ingresoTexto_(p.danos, 'Los daños'), t, nuevo = isEmpty_(p.trabajo_id);
+  if (nuevo) {
+    if (!pide) fail_('REQUERIDO', 'Escribe qué pide el cliente: con eso se crea el trabajo.');
+    t = insertRow_(ctx, 'TRABAJOS', { cliente_id: e.cliente_id, equipo_id: e.id, tipo_trabajo: p.tipo_trabajo || '', descripcion: pide, estado_comercial: 'Por confirmar', km: km, horas_equipo: horas, fuente: INGRESO_FUENTE }, { opId: op + '#t' }).row;
+  } else {
+    t = ingresoTrabajos_(ctx, e).filter(function (x) { return x.id === p.trabajo_id; })[0];
+    if (!t) fail_('TRABAJO_NO_ABIERTO', 'Ese trabajo ya no está abierto para este vehículo. No se guardó nada: vuelve a abrir el ingreso.');
+  }
+  var r = insertRow_(ctx, 'INGRESOS', { cliente_id: e.cliente_id, equipo_id: e.id, trabajo_id: t.id, fecha: fecha, km: km, horas_equipo: horas, lectura_aviso: raro, pide: pide, danos: danos }, { opId: op, allowCalc: true });
+  return { data: salida(r.row, t, { trabajo_nuevo: nuevo }), warnings: w.concat(r.warnings) };
+}
+
+/** Agrega fotos ya subidas a Drive. Repetirlo no las duplica. */
+function ingresoFotosAgregar_(ctx, p) {
+  requireAdmin_(ctx);
+  var g = mustGet_(ctx, 'INGRESOS', p.ingreso_id, 'Ingreso');
+  if (g.anulado === true) fail_('ANULADO', 'El ingreso ' + g.codigo + ' está anulado.');
+  var ya = ingresoFotos_(g.fotos), l = ingresoFotosRevisar_(ingresoFotos_(p.urls)), nuevas = l.filter(function (u) { return ya.indexOf(u) < 0; });
+  if (!l.length) fail_('REQUERIDO', 'Falta decir qué fotos se agregan.');
+  if (nuevas.length) g = updateRow_(ctx, 'INGRESOS', g.id, g.version, { fotos: ya.concat(nuevas).join('\n') }, { opId: p.op_id, noRect: true }).row;
+  return { data: { ingreso_id: g.id, ingreso: g.codigo, agregadas: nuevas.length, fotos: ingresoFotos_(g.fotos) }, warnings: [] };
+}
+
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_registrar_pago', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar', 'cierre_guardar', 'valor_hora_fijar'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_registrar_pago', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar', 'cierre_guardar', 'valor_hora_fijar', 'ingreso_guardar', 'ingreso_fotos'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -8124,6 +8293,9 @@ function handleInner_(ctx, action, p) {
     case 'cierre_guardar': return cierreGuardar_(ctx, p); // 1.54
     case 'servicios': return vistaServicios_(ctx); // 1.54
     case 'valor_hora_fijar': return valorHoraFijar_(ctx, p); // 1.54
+    case 'ingreso_datos': return ingresoDatos_(ctx, p); // 1.55
+    case 'ingreso_guardar': return ingresoGuardar_(ctx, p); // 1.55
+    case 'ingreso_fotos': return ingresoFotosAgregar_(ctx, p); // 1.55
     case 'limpieza': return vistaLimpieza_(ctx, p);
     case 'limpieza_lote': return limpiezaLote_(ctx, p);
     case 'presupuestos': return vistaPresupuestos_(ctx, p);
@@ -8652,6 +8824,10 @@ function abrirCuenta(){
   abrirHoja('Mi sesión', h);
 }
 function salir(todas, el){
+  if (FO.l.length) { // 1.55
+    preguntar(FO.l.length === 1 ? 'Falta 1 foto por subir' : 'Faltan ' + FO.l.length + ' fotos por subir', 'Si cierras la sesión ahora, se pierden.', { si: 'Salir igual', peligro: true }).then(function(si){ if (si) { FO.l = []; foPintar(); salir(todas, el); } });
+    return;
+  }
   if (el) el.disabled = true;
   var fin = function(){
     borrarAcceso(); S.token = null; S.inicio = null; cerrarHoja();
@@ -8729,7 +8905,7 @@ function renderTrabajos(){
   var ts = S.inicio.trabajos || [];
   var abierta = S.inicio.sesion_abierta;
   var h = '<h2 class="section-title">' + (isAdmin() ? 'Trabajos abiertos' : 'Mis trabajos') + '</h2>';
-  if (isAdmin()) h += '<div id="bandejaAviso">' + avisoBandejaHtml() + '</div><div id="porHacer">' + porHacerHtml() + '</div>' + bloqueRecordatorios() + '<div class="inline" style="flex-wrap:wrap;margin-bottom:14px"><button class="btn big" type="button" data-act="nt-elegir">+ Nuevo trabajo</button><button class="btn big ghost" type="button" data-act="nr-abrir">🎙 Nota rápida</button></div>';
+  if (isAdmin()) h += '<div id="bandejaAviso">' + avisoBandejaHtml() + '</div><div id="porHacer">' + porHacerHtml() + '</div>' + bloqueRecordatorios() + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px"><button class="btn big go" type="button" data-act="ig-elegir">🚗 Ingreso</button><button class="btn big" type="button" data-act="nt-elegir">+ Nuevo trabajo</button><button class="btn big ghost" type="button" data-act="nr-abrir" style="grid-column:1/-1">🎙 Nota rápida</button></div>';
   if (!ts.length) h += '<div class="empty">' + (isAdmin() ? 'No hay trabajos abiertos. Crea uno con "Nuevo trabajo".' : 'No tienes trabajos asignados. Pide a administración que te asigne uno.') + '</div>';
   h += '<div class="list">' + ts.map(function(x){
     var t = x.trabajo, live = abierta && abierta.trabajo_id === t.id;
@@ -9375,13 +9551,13 @@ function abrirHoja(titulo, html, id, arriba){
   HOJA_ID = id || null; HOJA_PEDIDA = id || null; HOJA_N++;
   if (String(id || '').indexOf('ficha:') !== 0) vistaCerrar('ficha'); // 1.17 (R2-4) / 1.17.1 (R3-2): la ficha ya no está a la vista
   $('sheetTitle').textContent = titulo; $('sheetBody').innerHTML = html;
-  $('sheet').className = 'sheet on'; $('sheetBack').className = 'sheet-back on';
+  $('sheet').className = 'sheet on'; $('sheetBack').className = 'sheet-back on'; foPintar(); // 1.55
   // 1.48.1: arriba = se abre desde el principio, con el foco en el título (para hojas cuyo estado va primero).
   if (arriba) { $('sheet').scrollTop = 0; $('sheetBody').scrollTop = 0; $('sheetTitle').setAttribute('tabindex', '-1'); $('sheetTitle').style.outline = 'none'; $('sheetTitle').focus({ preventScroll: true }); return; }
   var f = $('sheetBody').querySelector('button, input, select, textarea'); if (f) f.focus();
 }
 var HOJA_ID = null, HOJA_PEDIDA = null, HOJA_N = 0; // HOJA_N (1.51): cambia cada vez que se abre o cierra una hoja
-function cerrarHoja(){ HOJA_N++; HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; if (PE && PE.alVolver) refrescarEditor(); /* 1.49 */ }
+function cerrarHoja(){ HOJA_N++; HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; foPintar(); if (PE && PE.alVolver) refrescarEditor(); /* 1.49 */ }
 
 /* 1.47: del vehículo a sus trabajos abiertos y de vuelta. */
 function trabajosAbiertos(f){ return f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion !== 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; }); }
@@ -9418,6 +9594,7 @@ function abrirTrabajo(id, reintento, n){
         '<button class="btn big go" data-act="iniciar" data-id="' + esc(id) + '">Iniciar sesión</button>' +
         (abierta ? '<p class="s" style="color:var(--acero);margin:8px 0 0">Tu sesión en otro trabajo se pausará con el motivo "Otro trabajo".</p>' : '') + '</div>';
     }
+    if (isAdmin()) h += bloqueIngreso((mine && mine.ingresos) || [], id, x.equipo.id); // 1.55
     if (isAdmin()) h += '<button class="btn big" type="button" data-act="ct-abrir" data-id="' + esc(id) + '" style="width:100%;margin-bottom:12px">✅ Terminar y cerrar trabajo</button>'; // 1.54
     if (isAdmin()) h += '<div class="block inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><span>Presupuesto para el cliente</span><button class="btn" type="button" data-act="ps-lista-tr" data-id="' + esc(id) + '">Presupuestos</button></div>';
     if (isAdmin()) h += '<div class="block inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><span>Lo dictado en el reloj (sin registrar)</span><button class="btn" type="button" data-act="nr-ver" data-id="' + esc(id) + '">Notas del reloj</button></div>';
@@ -9460,26 +9637,31 @@ function abrirTrabajo(id, reintento, n){
 var fotoActual = null;
 function comprimirFoto(e){
   var file = e.target.files[0]; if (!file) return;
-  var rd = new FileReader();
-  rd.onload = function(ev){
-    var img = new Image();
-    img.onload = function(){
-      var MAX = 900, w = img.width, h = img.height;
-      if (w > MAX){ h = Math.round(h * MAX / w); w = MAX; } if (h > MAX){ w = Math.round(w * MAX / h); h = MAX; }
-      var c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d').drawImage(img, 0, 0, w, h);
-      fotoActual = c.toDataURL('image/jpeg', 0.72);
-      $('dPrev').src = fotoActual; $('dPrev').style.display = 'block';
+  achicarFoto(file, 900, 0.72).then(function(img){ fotoActual = img; $('dPrev').src = img; $('dPrev').style.display = 'block'; }).catch(function(){ toast('No se pudo leer esa foto.', 'err'); });
+}
+/** Lee una foto y la devuelve en JPEG con el lado más largo de max píxeles. */
+function achicarFoto(file, max, calidad){
+  return new Promise(function(ok, mal){
+    var rd = new FileReader(); rd.onerror = mal;
+    rd.onload = function(){
+      var img = new Image(); img.onerror = mal;
+      img.onload = function(){
+        try {
+          var k = Math.min(1, max / Math.max(img.width, img.height)), c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); ok(c.toDataURL('image/jpeg', calidad));
+        } catch (e) { mal(e); }
+      };
+      img.src = rd.result;
     };
-    img.src = ev.target.result;
-  };
-  rd.readAsDataURL(file);
+    rd.readAsDataURL(file);
+  });
 }
 
-function dictar(){
+function dictar(campo){
   var R = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!R) return toast('El dictado no está disponible en este navegador.', 'err');
   var rec = new R(); rec.lang = 'es-CL'; rec.interimResults = false;
-  rec.onresult = function(e){ var t = e.results[0][0].transcript.trim(); var d = $('dDesc'); d.value = d.value ? d.value + ' ' + t : t; };
+  rec.onresult = function(e){ var t = e.results[0][0].transcript.trim(), d = $(campo || 'dDesc'); if (!d) return; d.value = d.value ? d.value + ' ' + t : t; d.dispatchEvent(new Event('change', { bubbles: true })); };
   rec.onerror = function(){ toast('No se pudo dictar. Reintenta.', 'err'); };
   rec.start(); toast('Habla ahora…');
 }
@@ -9679,16 +9861,16 @@ function bajarContextoIA(){
 }
 
 /* ───── Nuevo trabajo rápido (administración) ───── */
-function elegirVehiculoNT(){
+function elegirVehiculoNT(ingreso){
   var rs = (S.inicio.resumen || []).filter(function(v){ return v.cliente_id; });
   var h = '<input class="i" id="ntBuscar" type="search" placeholder="Patente, vehículo o cliente" autocomplete="off" style="margin-bottom:10px"><div id="ntLista" class="list"></div>' +
     '<p class="s" style="color:var(--acero);margin-top:10px">¿Vehículo nuevo? Créalo primero en Datos → Vehículos y equipos.</p>';
-  abrirHoja('Nuevo trabajo · elegir vehículo', h);
+  abrirHoja((ingreso ? 'Ingreso' : 'Nuevo trabajo') + ' · elegir vehículo', h);
   function pintar(){
     var q = $('ntBuscar').value.trim().toLowerCase(), qp = q.replace(/[\s·.-]/g, '');
     var xs = rs.filter(function(v){ return !q || String(v.nombre_corto).toLowerCase().indexOf(q) >= 0 || String(v.cliente || '').toLowerCase().indexOf(q) >= 0 || (qp && String(v.patente || '').toLowerCase().replace(/[\s·.-]/g, '').indexOf(qp) >= 0); }).slice(0, 30);
     $('ntLista').innerHTML = xs.length ? xs.map(function(v){
-      return '<button class="item" type="button" data-act="nt-vehiculo" data-id="' + esc(v.equipo_id) + '">' + plate(v.patente) + '<div class="body"><div class="t">' + esc(v.nombre_corto) + '</div><div class="s">' + esc(v.cliente || '') + '</div></div></button>';
+      return '<button class="item" type="button" data-act="' + (ingreso ? 'ig-abrir' : 'nt-vehiculo') + '" data-id="' + esc(v.equipo_id) + '">' + plate(v.patente) + '<div class="body"><div class="t">' + esc(v.nombre_corto) + '</div><div class="s">' + esc(v.cliente || '') + '</div></div></button>';
     }).join('') : '<div class="empty">Ningún vehículo coincide.</div>';
   }
   $('ntBuscar').addEventListener('input', pintar); pintar();
@@ -9863,14 +10045,14 @@ function abrirFicha(equipoId){
       return '<div style="' + (i ? 'border-top:1px solid var(--linea);margin-top:12px;padding-top:12px' : '') + '"><div class="s" style="color:var(--acero)">' + esc(t.codigo) + ' · ' + esc(t.estado_ejecucion) + (t.estado_comercial === 'Cotizado' ? ' · Cotizado' : '') + (t.prog_desde ? ' · agendado ' + esc(fmtFecha(t.prog_desde)) : '') + (tt.horas.trabajados_min ? ' · ' + fmtMin(tt.horas.trabajados_min) : '') + '</div><div style="margin:2px 0 8px">' + esc(t.descripcion) + '</div>' +
         '<div class="inline" style="gap:8px;flex-wrap:wrap"><button class="btn go" type="button" data-act="trabajo-f" data-id="' + esc(t.id) + '">Abrir trabajo</button>' + (isAdmin() ? '<button class="btn" type="button" data-act="ps-lista-tr" data-id="' + esc(t.id) + '">Presupuestos</button><button class="btn" type="button" data-act="ct-abrir" data-id="' + esc(t.id) + '">Cerrar trabajo</button>' : '') + '</div></div>';
     }).join('') + '</div>';
-    if (isAdmin() && f.cliente) h += '<div style="display:grid;gap:8px;margin-bottom:12px"><button class="btn big" type="button" data-act="nt-ficha">+ Nuevo trabajo para este vehículo</button><button class="btn big ghost" type="button" data-act="np-ficha">+ Nuevo presupuesto</button></div>';
+    if (isAdmin() && f.cliente) h += '<div style="display:grid;gap:8px;margin-bottom:12px"><button class="btn big go" type="button" data-act="ig-abrir" data-id="' + esc(e.id) + '">🚗 Ingreso</button><button class="btn big" type="button" data-act="nt-ficha">+ Nuevo trabajo para este vehículo</button><button class="btn big ghost" type="button" data-act="np-ficha">+ Nuevo presupuesto</button></div>';
     if (isAdmin() && f.cliente) h += bloqueHistorial(f) + bloqueMantencion(f);
     if (f.pendientes_vigentes.length) h += '<div class="block"><h3>Pendientes vigentes</h3><ul style="margin:0;padding-left:18px">' + f.pendientes_vigentes.map(function(p){ return '<li>' + esc(p.descripcion) + (p.objetivo ? ' · ' + esc(p.objetivo) : '') + ' <span class="chip">' + esc(p.estado) + '</span>' + (p.estado_aporte === 'Borrador' ? ' <span class="chip warn">borrador</span>' : '') + '</li>'; }).join('') + '</ul></div>';
     if (f.referencias.length) h += '<div class="block"><h3>Datos técnicos</h3><ul style="margin:0;padding-left:18px">' + f.referencias.map(function(rf){ return '<li>' + esc(rf.tipo) + (rf.componente ? ' · ' + esc(rf.componente) : '') + ': ' + esc(rf.especificacion || rf.descripcion || '') + (rf.cantidad !== '' && rf.cantidad != null ? ' · ' + esc(rf.cantidad) + ' ' + esc(rf.unidad || '') : '') + (rf.torque ? ' · torque ' + esc(rf.torque) : '') + '</li>'; }).join('') + '</ul></div>';
     h += '<div class="block"><h3>Historia</h3>' + (antiguos.length ? '<div class="history">' + antiguos.map(function(tt){
       var t = tt.trabajo;
       return '<div class="hist' + (t.estado_ejecucion === 'Ejecutado' ? ' ej' : '') + '"><div class="d">' + esc(fmtFecha(t.fecha_fin || t.fecha_inicio || t.prog_desde)) + ' · ' + esc(t.codigo) + ' · ' + esc(t.estado_ejecucion) + (t.km ? ' · ' + fmtKm(t.km) : '') + (tt.horas.trabajados_min ? ' · ' + fmtMin(tt.horas.trabajados_min) : '') + '</div>' +
-        '<div>' + esc(t.descripcion) + '</div>' + (tt.detalle.length ? '<ul>' + tt.detalle.map(function(d){ return '<li>' + esc(d.tipo) + ': ' + esc(d.descripcion) + (d.cantidad !== '' && d.cantidad != null ? ' (' + esc(d.cantidad) + ' ' + esc(d.unidad || '') + ')' : '') + '</li>'; }).join('') + '</ul>' : '') +
+        '<div>' + esc(t.descripcion) + '</div>' + (tt.detalle.length ? '<ul>' + tt.detalle.map(function(d){ return '<li>' + esc(d.tipo) + ': ' + esc(d.descripcion) + (d.cantidad !== '' && d.cantidad != null ? ' (' + esc(d.cantidad) + ' ' + esc(d.unidad || '') + ')' : '') + '</li>'; }).join('') + '</ul>' : '') + (tt.ingresos || []).map(function(g){ return ingresoHtml(g, false); }).join('') +
         (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' ? '<button class="btn ghost" type="button" data-act="msg-cliente" data-id="' + esc(t.id) + '" style="margin-top:8px">Mensaje al cliente' + (t.resumen_cliente ? ' ✓' : '') + '</button>' + (t.publicable === true && t.resumen_cliente ? ' <span class="chip ok">En historial</span>' : '') : '') + (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' ? ' <button class="btn ghost" type="button" data-act="ps-lista-tr" data-id="' + esc(t.id) + '" style="margin-top:8px">Presupuestos</button>' : '') + (isAdmin() && f.cliente && t.estado_ejecucion === 'Ejecutado' && t.estado_pago === 'Por confirmar' ? ' <button class="btn" type="button" data-act="ct-abrir" data-id="' + esc(t.id) + '" style="margin-top:8px">Completar cierre</button>' : '') + '</div>';
     }).join('') + '</div>' : '<p style="margin:0;color:var(--acero)">' + (abiertos.length ? 'Sin trabajos terminados.' : 'Sin trabajos registrados.') + '</p>') + '</div>';
     if (f.pendientes_historicos.length) h += '<div class="block"><h3>Pendientes cerrados</h3><ul style="margin:0;padding-left:18px">' + f.pendientes_historicos.map(function(p){ return '<li>' + esc(p.descripcion) + ' <span class="chip ok">' + esc(p.estado) + '</span></li>'; }).join('') + '</ul></div>';
@@ -11160,10 +11342,10 @@ function revisarLoteYa(d, sel){
 
 
 /* ───── pestaña Datos (administración): formularios generados desde el contrato ───── */
-var TABLAS_DATOS = ['CLIENTES','CONTACTOS','EQUIPOS','TRABAJOS','ASIGNACIONES','REFERENCIAS','DETALLE','PENDIENTES','CONCEPTOS','PAGOS','IMPUTACIONES','DOC_VENTA','DOC_CONCEPTOS','PEDIDOS','RECEPCIONES','PROVEEDORES','CATALOGO','PRECIOS','CUENTAS_COBRO','PRESUPUESTOS','PRESUPUESTO_ITEMS','ENLACES_DIRECTOS','SESIONES','SERVICIOS','TARIFAS','USUARIOS','LISTAS','INVENTARIO','MOV_INVENTARIO','HERRAMIENTAS','BIBLIOTECA','VALORES_TRABAJADOR','RECTIFICACIONES','PAQUETES','CAPTURAS','GASTOS'];
-var NOMBRES = { CUENTAS_COBRO:'Medios de cobro', PRESUPUESTOS:'Presupuestos', PRESUPUESTO_ITEMS:'Ítems de presupuesto', ENLACES_DIRECTOS:'Enlaces directos', CLIENTES:'Clientes', CONTACTOS:'Contactos', EQUIPOS:'Vehículos y equipos', TRABAJOS:'Trabajos', ASIGNACIONES:'Asignaciones', REFERENCIAS:'Datos técnicos por equipo', DETALLE:'Detalle técnico', PENDIENTES:'Pendientes', CONCEPTOS:'Cobros', PAGOS:'Pagos recibidos', IMPUTACIONES:'Imputaciones de pagos', DOC_VENTA:'Documentos de venta', DOC_CONCEPTOS:'Cobros por documento', PEDIDOS:'Pedidos', RECEPCIONES:'Recepciones', PROVEEDORES:'Proveedores', CATALOGO:'Catálogo de repuestos', PRECIOS:'Precios de repuestos', SESIONES:'Sesiones de tiempo', SERVICIOS:'Servicios y precios', TARIFAS:'Tarifas de cobro', USUARIOS:'Usuarios', LISTAS:'Listas', INVENTARIO:'Inventario', MOV_INVENTARIO:'Movimientos de inventario', HERRAMIENTAS:'Herramientas', BIBLIOTECA:'Biblioteca técnica', VALORES_TRABAJADOR:'Pago a trabajadores (valores)', RECTIFICACIONES:'Rectificaciones', PAQUETES:'Paquetes cargados desde IA', CAPTURAS:'Capturas (EG Captura)', GASTOS:'Gastos del taller' };
+var TABLAS_DATOS = ['CLIENTES','CONTACTOS','EQUIPOS','TRABAJOS','INGRESOS','ASIGNACIONES','REFERENCIAS','DETALLE','PENDIENTES','CONCEPTOS','PAGOS','IMPUTACIONES','DOC_VENTA','DOC_CONCEPTOS','PEDIDOS','RECEPCIONES','PROVEEDORES','CATALOGO','PRECIOS','CUENTAS_COBRO','PRESUPUESTOS','PRESUPUESTO_ITEMS','ENLACES_DIRECTOS','SESIONES','SERVICIOS','TARIFAS','USUARIOS','LISTAS','INVENTARIO','MOV_INVENTARIO','HERRAMIENTAS','BIBLIOTECA','VALORES_TRABAJADOR','RECTIFICACIONES','PAQUETES','CAPTURAS','GASTOS'];
+var NOMBRES = { CUENTAS_COBRO:'Medios de cobro', PRESUPUESTOS:'Presupuestos', PRESUPUESTO_ITEMS:'Ítems de presupuesto', ENLACES_DIRECTOS:'Enlaces directos', CLIENTES:'Clientes', CONTACTOS:'Contactos', EQUIPOS:'Vehículos y equipos', TRABAJOS:'Trabajos', INGRESOS:'Ingresos de vehículos', ASIGNACIONES:'Asignaciones', REFERENCIAS:'Datos técnicos por equipo', DETALLE:'Detalle técnico', PENDIENTES:'Pendientes', CONCEPTOS:'Cobros', PAGOS:'Pagos recibidos', IMPUTACIONES:'Imputaciones de pagos', DOC_VENTA:'Documentos de venta', DOC_CONCEPTOS:'Cobros por documento', PEDIDOS:'Pedidos', RECEPCIONES:'Recepciones', PROVEEDORES:'Proveedores', CATALOGO:'Catálogo de repuestos', PRECIOS:'Precios de repuestos', SESIONES:'Sesiones de tiempo', SERVICIOS:'Servicios y precios', TARIFAS:'Tarifas de cobro', USUARIOS:'Usuarios', LISTAS:'Listas', INVENTARIO:'Inventario', MOV_INVENTARIO:'Movimientos de inventario', HERRAMIENTAS:'Herramientas', BIBLIOTECA:'Biblioteca técnica', VALORES_TRABAJADOR:'Pago a trabajadores (valores)', RECTIFICACIONES:'Rectificaciones', PAQUETES:'Paquetes cargados desde IA', CAPTURAS:'Capturas (EG Captura)', GASTOS:'Gastos del taller' };
 var D = { tabla:'TRABAJOS', cliente:'', contrato:{}, filas:[], refs:{} };
-function etiqueta(r){ return (r.codigo ? r.codigo + ' · ' : '') + String(r.nombre || r.nombre_corto || r.descripcion || r.articulo || r.titulo || (r.lista ? r.lista + ': ' + r.valor : '') || r.campo || r.fecha || '').slice(0, 60); }
+function etiqueta(r){ return (r.codigo ? r.codigo + ' · ' : '') + String(r.nombre || r.nombre_corto || r.descripcion || r.articulo || r.titulo || (r.lista ? r.lista + ': ' + r.valor : '') || r.campo || r.pide || r.fecha || '').slice(0, 60); }
 function contratoDe(t){ return D.contrato[t] ? Promise.resolve(D.contrato[t]) : call('contrato', { tabla: t }).then(function(r){ D.contrato[t] = r.data.tablas[t]; return D.contrato[t]; }); }
 function refsDe(t){ return D.refs[t] ? Promise.resolve(D.refs[t]) : call('listar', { tabla: t }).then(function(r){ D.refs[t] = r.data; return r.data; }); }
 function renderDatos(){
@@ -11189,7 +11371,7 @@ function cargarDatos(){
   }, function(e){ if ($('dtLista')) $('dtLista').outerHTML = '<div id="dtLista" class="empty">' + esc(e.message) + '</div>'; });
 }
 function isoALocal(iso){ if (!iso) return ''; var d = new Date(iso); var z = function(n){ return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + 'T' + z(d.getHours()) + ':' + z(d.getMinutes()); }
-function humano(k){ var t = k.replace(/_id$/, '').replace(/_/g, ' '); t = { anio:'año', descripcion:'descripción', fecha_inicio:'inicio real', fecha_fin:'término real', prog_desde:'agendado desde', prog_hasta:'agendado hasta', horas_equipo:'horómetro', proxima_km:'próxima km', proxima_horas:'próximas horas', proxima_fecha:'próxima fecha', min_facturables:'minutos facturables', duracion_min:'duración (min)', valor_hora:'valor hora', monto_cliente:'monto al cliente', movimiento:'qué pasó (transferencia)', motivo:'por qué', fecha_doc:'fecha del pago o documento', contraparte:'proveedor o pagador', folio:'folio o número', visible_tecnico:'visible para técnico', ayudante_min:'minutos del ayudante', aplica_a:'para qué vehículos', precio:'precio (con IVA)', inactivo:'ya no se usa' }[k] || t; return t.charAt(0).toUpperCase() + t.slice(1); }
+function humano(k){ var t = k.replace(/_id$/, '').replace(/_/g, ' '); t = { anio:'año', descripcion:'descripción', fecha_inicio:'inicio real', fecha_fin:'término real', prog_desde:'agendado desde', prog_hasta:'agendado hasta', horas_equipo:'horómetro', proxima_km:'próxima km', proxima_horas:'próximas horas', proxima_fecha:'próxima fecha', min_facturables:'minutos facturables', duracion_min:'duración (min)', valor_hora:'valor hora', monto_cliente:'monto al cliente', movimiento:'qué pasó (transferencia)', motivo:'por qué', fecha_doc:'fecha del pago o documento', contraparte:'proveedor o pagador', folio:'folio o número', visible_tecnico:'visible para técnico', ayudante_min:'minutos del ayudante', aplica_a:'para qué vehículos', precio:'precio (con IVA)', inactivo:'ya no se usa', pide:'qué pide el cliente', danos:'daños a la vista', fotos:'fotos (enlaces de Drive, uno por línea)' }[k] || t; return t.charAt(0).toUpperCase() + t.slice(1); }
 function campo(c, val, refRows){
   var id = 'fx_' + c.k, lbl = '<span>' + esc(humano(c.k)) + (c.req ? ' *' : '') + '</span>';
   var v = val === undefined || val === null ? '' : val;
@@ -11499,6 +11681,173 @@ function ctListo(d, x, ws){
     '<div style="display:grid;gap:8px"><button class="btn big go" type="button" data-act="ct-mensaje" data-id="' + esc(d.trabajo.id) + '" data-eq="' + esc(d.equipo.id) + '">Mensaje al cliente</button><button class="btn big ghost" type="button" data-act="ficha" data-id="' + esc(d.equipo.id) + '">Ver el vehículo</button></div>', null, true);
 }
 function ctMensaje(id, eq, btn){ btn.disabled = true; var hoja = HOJA_N; call('ficha', { equipo_id: eq }).then(function(r){ if (HOJA_N !== hoja) return; S.ficha = r.data; abrirMensajeCliente(id); }).catch(function(){ btn.disabled = false; }); }
+
+/* ───── 1.55: ingreso del vehículo. Primero se guarda lo escrito; las fotos suben después, aunque se cierre la hoja. ───── */
+var IG = null, IG_LADO = 1280, IG_FOTOS = 12, IG_CAMPOS = ['igKm', 'igHoras', 'igTipo', 'igPide', 'igDanos'];
+/** trabajo = viene desde ese trabajo: queda elegido. */
+function abrirIngreso(id, btn, trabajo, denuevo){
+  if (IG && IG.guardando && IG.d.equipo.id === id) { toast('Ese ingreso se está guardando.', 'warn'); return Promise.resolve(); }
+  if (btn) btn.disabled = true;
+  return call('ingreso_datos', { equipo_id: id }).then(function(r){
+    // Si se cerró la hoja sin querer, lo escrito y las fotos siguen ahí al volver a abrirla.
+    var d = r.data, sigue = !denuevo && IG && IG.d.equipo.id === id && (IG.tocado || IG.fotos.length) ? IG : null, u = d.equipo.unidad, una = u === 'km' || u === 'horas', L = S.inicio.listas || {};
+    IG = sigue || { op: opId(), fotos: [], leyendo: 0, v: {}, on: {}, raro: '', rep: '', trabajo: '' };
+    IG.d = d; IG.fecha0 = isoALocal(d.ahora);
+    var hay = d.trabajos.map(function(t){ return t.id; }); if (trabajo && hay.indexOf(trabajo) >= 0) IG.trabajo = trabajo; else if (IG.trabajo !== 'nuevo' && hay.indexOf(IG.trabajo) < 0) IG.trabajo = hay.length === 1 ? hay[0] : '';
+    var ult = function(k){ var l = d.lecturas[k].filter(function(x){ return !x.aprox; }).pop(); return l ? 'Última: ' + maNum(l.n) + ' el ' + fechaDMA(l.fecha) : 'Sin lectura anterior'; }, val = function(k){ return esc(IG.v[k] || ''); }, on = function(k){ return IG.on[k] ? ' checked' : ''; };
+    var h = '<p style="margin-top:0"><b>' + esc(d.equipo.nombre) + '</b>' + (d.equipo.patente ? ' · ' + esc(String(d.equipo.patente).toUpperCase()) : '') + ' · ' + esc(d.cliente.nombre) + (d.cliente.prueba ? ' <span class="chip">Prueba</span>' : '') + '</p>' +
+      (sigue ? '<div class="block inline" style="justify-content:space-between;flex-wrap:wrap"><span>Sigues donde quedaste.</span><button class="btn ghost" type="button" data-act="ig-denuevo" data-id="' + esc(id) + '">Empezar de nuevo</button></div>' : '') + '<div id="igRep"></div>';
+    h += '<div class="block"><h3>1. Con cuánto llega</h3><div' + (una ? '' : ' class="row2"') + '>' +
+      (u !== 'horas' ? '<label class="f"><span>Km *</span><input class="i" id="igKm" inputmode="numeric" autocomplete="off" value="' + val('igKm') + '"><span class="s" style="color:var(--acero)">' + esc(ult('km')) + '</span></label>' : '') +
+      (u !== 'km' ? '<label class="f"><span>Horas de uso' + (u === 'horas' ? ' *' : '') + '</span><input class="i" id="igHoras" inputmode="decimal" autocomplete="off" value="' + val('igHoras') + '"><span class="s" style="color:var(--acero)">' + esc(ult('horas')) + '</span></label>' : '') + '</div>' +
+      '<label class="f inline" style="gap:8px"><input type="checkbox" id="igSinLec"' + on('igSinLec') + '> No se pudo leer</label><div id="igRaro"></div>' +
+      '<label class="f" style="margin:0"><span>Cuándo llegó</span><input class="i" id="igFecha" type="datetime-local" value="' + esc(IG.v.igFecha || IG.fecha0) + '"></label></div>';
+    h += '<div class="block"><h3>2. A qué viene</h3><div id="igTrab"></div><label class="f" id="igTipoL"><span>Tipo de trabajo (opcional)</span><select class="i" id="igTipo">' + options(L.tipos_trabajo, IG.v.igTipo, 'Elegir…') + '</select></label>' +
+      '<label class="f"><span id="igPideT"></span><textarea class="i" id="igPide" maxlength="2000" placeholder="Ej. Suena al frenar, y cambio de aceite">' + val('igPide') + '</textarea></label><button class="btn ghost" type="button" data-act="dictar" data-campo="igPide">Dictar</button></div>';
+    h += '<div class="block"><h3>3. Daños y fotos</h3><p class="s" style="margin:0 0 8px;color:var(--acero)">Solo para el taller: el cliente no lo ve.</p><label class="f inline" style="gap:8px"><input type="checkbox" id="igSano"' + on('igSano') + '> Sin daños a la vista</label>' +
+      '<div id="igDanosL"><label class="f"><span>Daños a la vista</span><textarea class="i" id="igDanos" maxlength="2000" placeholder="Ej. Rayón en la puerta trasera derecha, foco izquierdo trizado">' + val('igDanos') + '</textarea></label><button class="btn ghost" type="button" data-act="dictar" data-campo="igDanos" style="margin-bottom:12px">Dictar</button></div>' +
+      '<div class="inline" style="flex-wrap:wrap"><label class="btn ghost" style="display:inline-flex;align-items:center">📷 Sacar foto<input type="file" accept="image/*" capture="environment" class="igFoto" hidden></label><label class="btn ghost" style="display:inline-flex;align-items:center">Elegir fotos<input type="file" accept="image/*" multiple class="igFoto" hidden></label></div><div class="igF" id="igFotos"></div></div>';
+    h += '<div id="igFalta" role="status" aria-live="polite"></div><button class="btn big go" type="button" data-act="ig-guardar" data-sin-ocupado id="igGuardar">Guardar ingreso</button>';
+    abrirHoja('Ingreso', h, 'ingreso', true); igTrabajos(); igFotosPintar(); igPintar();
+  }).catch(function(){}).then(function(){ if (btn) btn.disabled = false; });
+}
+function igTrabajos(){
+  var l = IG.d.trabajos, fila = function(v, t, s){ return '<label style="display:flex;gap:10px;align-items:flex-start;border-top:1px solid var(--linea);padding:8px 0"><input type="radio" name="igTr" value="' + esc(v) + '"' + (IG.trabajo === v ? ' checked' : '') + ' style="width:22px;height:22px;flex:none"><span style="min-width:0;overflow-wrap:anywhere"><b>' + esc(t) + '</b>' + (s ? '<br><span class="s" style="color:var(--acero)">' + esc(s) + '</span>' : '') + '</span></label>'; };
+  $('igTrab').innerHTML = l.length ? '<div style="margin-bottom:12px">' + l.map(function(t){ return fila(t.id, t.descripcion, t.codigo + (t.prog_desde ? ' · agendado ' + fmtFecha(t.prog_desde) : ' · abierto')); }).join('') + fila('nuevo', 'Otra cosa', 'Se crea un trabajo nuevo') + '</div>' : '';
+}
+/** Lee la pantalla. mal = lo primero que falta. */
+function igLeer(){
+  var d = IG.d, mal = '', falta = function(t){ mal = mal || t; }, q = { equipo_id: d.equipo.id }, r = { raro: '', rep: '' };
+  var km = ctNum(ctVal('igKm')), hr = ctNum(ctVal('igHoras'), true), cu = ctVal('igFecha'), dia = d.hoy;
+  if (ctOn('igSinLec')) q.sin_lectura = true;
+  else {
+    if (km === null) falta('Escribe los km sin decimales, como 125.000.'); if (hr === null) falta('Escribe las horas así: 1250 o 125,5.');
+    if (!km && !hr && km !== null && hr !== null) falta('Escribe los km o las horas, o marca que no se pudo leer.');
+    if (km) q.km = km; if (hr) q.horas = hr;
+  }
+  if (!cu) falta('Falta cuándo llegó.');
+  else if (cu !== IG.fecha0) { q.fecha = new Date(cu).toISOString(); dia = localDate_(q.fecha); if (Date.parse(q.fecha) > Date.now() + 300000) falta('La hora de llegada no puede ser futura.'); }
+  r.raro = ingresoRaro_(d.lecturas, q.km, q.horas, dia);
+  var otros = d.ingresos.filter(function(g){ return g.dia === dia; }); if (otros.length) r.rep = 'Ya hay un ingreso ese día: ' + otros.map(function(g){ return g.codigo + (g.trabajo ? ' en ' + g.trabajo : ''); }).join(', ') + '.';
+  r.nuevo = !d.trabajos.length || IG.trabajo === 'nuevo';
+  if (!r.nuevo && !IG.trabajo) falta('Elige a qué viene.');
+  var pide = ctVal('igPide').trim(), danos = ctOn('igSano') ? 'Sin daños a la vista' : ctVal('igDanos').trim();
+  if (r.nuevo) { if (ctVal('igTipo')) q.tipo_trabajo = ctVal('igTipo'); if (!pide) falta('Escribe qué pide el cliente.'); } else if (IG.trabajo) q.trabajo_id = IG.trabajo;
+  if (pide) q.pide = pide; if (danos) q.danos = danos;
+  r.mal = mal; r.q = q; return r;
+}
+function igAviso(donde, titulo, texto, casilla, si){
+  var c = $(donde), k = texto || ''; if (c.getAttribute('data-k') === k) return; c.setAttribute('data-k', k);
+  c.innerHTML = k ? '<div class="block" style="border-color:var(--freno)"><h3>⚠️ ' + esc(titulo) + '</h3><p style="margin:0 0 8px">' + esc(k) + '</p><label class="f inline" style="gap:8px;margin:0"><input type="checkbox" id="' + casilla + '"> ' + esc(si) + '</label></div>' : '';
+}
+function igPintar(){
+  if (!IG || !$('igGuardar')) return;
+  var l = igLeer(), raro = l.raro || IG.raro, rep = l.rep || IG.rep;
+  $('igTipoL').hidden = !l.nuevo; $('igPideT').textContent = l.nuevo ? 'Qué pide el cliente *' : '¿Pide algo más? (opcional)'; $('igDanosL').hidden = ctOn('igSano');
+  igAviso('igRaro', 'Revisa la lectura', raro, 'igLecOk', 'Está bien así'); igAviso('igRep', 'Ese día ya llegó una vez', rep, 'igRepOk', 'Volvió a llegar: es otro ingreso');
+  IG_CAMPOS.forEach(function(k){ if ($(k)) IG.v[k] = $(k).value; }); ['igSinLec', 'igSano'].forEach(function(k){ IG.on[k] = ctOn(k); }); IG.v.igFecha = l.q.fecha ? ctVal('igFecha') : '';
+  if (raro && ctOn('igLecOk')) l.q.confirmar_lectura = true; if (rep && ctOn('igRepOk')) l.q.confirmar_repetido = true;
+  l.mal = l.mal || (raro && !l.q.confirmar_lectura ? 'Revisa la lectura y corrígela o confírmala.' : rep && !l.q.confirmar_repetido ? 'Confirma arriba que volvió a llegar el mismo día.' : IG.leyendo ? 'Preparando las fotos…' : '');
+  $('igFalta').innerHTML = l.mal ? '<p style="margin:0 0 12px"><b>' + esc(l.mal) + '</b></p>' : '';
+  $('igGuardar').disabled = !!l.mal || !!IG.guardando; $('igGuardar').textContent = IG.guardando ? 'Guardando…' : 'Guardar ingreso' + (IG.fotos.length ? ' con ' + IG.fotos.length + (IG.fotos.length > 1 ? ' fotos' : ' foto') : '');
+  return l;
+}
+['input', 'change'].forEach(function(ev){ document.addEventListener(ev, function(e){
+  var t = e.target;
+  if (ev === 'change' && t.classList && t.classList.contains('foMas')) { foMas(t); return; }
+  if (!IG || !$('igGuardar') || !$('sheetBody').contains(t)) return;
+  if (t.classList.contains('igFoto')) { if (ev === 'change') igFotosLeer(t); return; }
+  if (t.name === 'igTr') IG.trabajo = t.value;
+  if (t.id === 'igKm' || t.id === 'igHoras' || t.id === 'igFecha' || t.id === 'igSinLec') IG.raro = ''; if (t.id === 'igFecha') IG.rep = '';
+  IG.tocado = true; igPintar();
+}); });
+/** Prepara las fotos elegidas, una por una. cada(img) recibe las que se pudieron leer. */
+function fotosPreparar(input, caben, cada){
+  var fs = [].slice.call(input.files || []), malas = 0; input.value = '';
+  if (fs.length > caben) { toast('Máximo ' + IG_FOTOS + ' fotos por vez.', 'warn'); fs = fs.slice(0, Math.max(0, caben)); }
+  return fs.reduce(function(p, f){ return p.then(function(){ return achicarFoto(f, IG_LADO, 0.75); }).then(cada, function(){ malas++; }); }, Promise.resolve()).then(function(){ if (malas) toast(malas > 1 ? malas + ' fotos no se pudieron leer.' : 'Una foto no se pudo leer.', 'err'); });
+}
+function igFotosLeer(input){
+  var yo = IG; yo.leyendo++; igPintar();
+  return fotosPreparar(input, IG_FOTOS - yo.fotos.length, function(img){
+    if (yo.guardado) FO.l.push({ ing: yo.guardado.ingreso_id, tr: yo.guardado.trabajo_id, img: img, url: '', falla: false }); // se guardó mientras se preparaba esta foto
+    else { yo.fotos.push(img); if (IG === yo) igFotosPintar(); }
+  }).then(function(){ yo.leyendo--; if (yo.guardado) foSeguir(); else if (IG === yo) igPintar(); });
+}
+function igFotosPintar(){
+  if ($('igFotos')) $('igFotos').innerHTML = IG.fotos.map(function(f, i){ return '<div class="igT"><img src="' + esc(f) + '" alt="Foto ' + (i + 1) + '"><button type="button" data-act="ig-quitar" data-i="' + i + '" aria-label="Quitar la foto ' + (i + 1) + '">×</button></div>'; }).join('');
+}
+function guardarIngreso(){
+  if (!IG || IG.guardando) return;
+  var l = igPintar(); if (!l || l.mal) return;
+  // Repetir lo mismo usa la misma operación (no se guarda dos veces). Si se cambió algo, es otra.
+  var yo = IG, clave = JSON.stringify(l.q); if (yo.enviado && yo.enviado !== clave) yo.op = opId(); yo.enviado = clave;
+  yo.guardando = true; igPintar(); var hoja = HOJA_N;
+  return call('ingreso_guardar', Object.assign({ op_id: yo.op }, l.q)).then(function(r){
+    var x = yo.guardado = r.data; if (IG === yo) IG = null; S.clientes = null; D.refs = {};
+    yo.fotos.forEach(function(img){ FO.l.push({ ing: x.ingreso_id, tr: x.trabajo_id, img: img, url: '', falla: false }); });
+    toast('Ingreso guardado en ' + x.trabajo + '.' + (yo.fotos.length ? ' Las fotos se suben ahora.' : ''));
+    return cargar().then(function(){ if (HOJA_N === hoja) return abrirTrabajo(x.trabajo_id, false, hoja); }).catch(function(){}).then(foSeguir);
+  }, function(e){
+    yo.guardando = false; if (IG !== yo) return;
+    if (e.code === 'LECTURA_RARA') yo.raro = e.message.replace(' Si está bien, confírmalo.', '');
+    if (e.code === 'INGRESO_REPETIDO') yo.rep = e.message;
+    // Mientras escribías se cerró ese trabajo: se actualiza la lista y lo escrito queda igual.
+    if (e.code === 'TRABAJO_NO_ABIERTO') return call('ingreso_datos', { equipo_id: yo.d.equipo.id }).then(function(r){ yo.d.trabajos = r.data.trabajos; yo.trabajo = ''; if (IG === yo && $('igTrab')) igTrabajos(); }).catch(function(){}).then(function(){ if (IG === yo) igPintar(); });
+    igPintar();
+  });
+}
+
+/* Fotos por subir. Siguen aunque se cierre la hoja; se pierden solo si se cierra la app (y avisa antes). */
+var FO = { l: [], corre: false }, FO_VISTO = {}; // l: { ing, tr, img, url (ya en Drive, falta anotarla), falla }
+function foSeguir(){
+  if (FO.corre) return Promise.resolve();
+  var sigue = function(p, sus){
+    FO.corre = true; foPintar();
+    return p.catch(function(e){
+      // Sin señal o sin sesión se detienen todas; por otro motivo, solo esa.
+      var todas = ['RED', 'SESION_CAMBIADA', 'NO_AUTENTICADO', 'NO_AUTORIZADO'].indexOf(e && e.code) >= 0; (todas ? FO.l : sus).forEach(function(x){ x.falla = true; });
+    }).then(function(){ FO.corre = false; return foSeguir(); });
+  };
+  var x = FO.l.filter(function(y){ return !y.falla && !y.url; })[0];
+  if (x) return sigue(call('subir_foto', { trabajo_id: x.tr, base64: x.img }).then(function(r){ x.url = r.data.url; }), [x]);
+  var z = FO.l.filter(function(y){ return !y.falla; })[0]; if (!z) { foPintar(); return Promise.resolve(); }
+  var g = FO.l.filter(function(y){ return !y.falla && y.ing === z.ing; }); // todas las de ese ingreso se anotan de una vez
+  return sigue(call('ingreso_fotos', { ingreso_id: z.ing, urls: g.map(function(y){ return y.url; }), op_id: opId() }).then(function(r){
+    FO.l = FO.l.filter(function(y){ return g.indexOf(y) < 0; }); if (FO_VISTO[z.ing]) FO_VISTO[z.ing].fotos = r.data.fotos;
+    toast(g.length > 1 ? g.length + ' fotos guardadas en ' + r.data.ingreso + '.' : 'Foto guardada en ' + r.data.ingreso + '.');
+  }), g);
+}
+function foReintentar(){ if (!FO.l.some(function(x){ return x.falla; })) return; FO.l.forEach(function(x){ x.falla = false; }); foSeguir(); }
+function foMas(input){
+  var ing = input.getAttribute('data-ing'), tr = input.getAttribute('data-tr'); toast('Preparando la foto…');
+  return fotosPreparar(input, IG_FOTOS, function(img){ FO.l.push({ ing: ing, tr: tr, img: img, url: '', falla: false }); }).then(foSeguir);
+}
+function foPintar(){
+  var n = FO.l.length, mal = FO.l.filter(function(x){ return x.falla; }).length, b = $('foAviso'), aqui = false;
+  document.querySelectorAll('#sheetBody [data-fo]').forEach(function(e){ var id = e.getAttribute('data-fo'); if (FO.l.some(function(x){ return x.ing === id; })) aqui = true; e.innerHTML = foHtml(id); });
+  b.hidden = !n || (aqui && $('sheet').classList.contains('on')); b.className = 'btn' + (mal ? ' danger' : '');
+  b.textContent = mal ? '⚠ ' + (mal > 1 ? mal + ' fotos sin subir' : '1 foto sin subir') + ' · Reintentar' : n > 1 ? 'Subiendo ' + n + ' fotos…' : 'Subiendo 1 foto…';
+}
+function foHtml(id){
+  var g = FO_VISTO[id], sus = FO.l.filter(function(x){ return x.ing === id; }), mal = sus.filter(function(x){ return x.falla; }).length;
+  return g.fotos.map(function(u, i){ return /^https:\/\//.test(u) ? '<a href="' + esc(u) + '" target="_blank" rel="noopener" style="display:inline-block;padding:6px 12px 6px 0">Foto ' + (i + 1) + '</a>' : ''; }).join('') +
+    (mal ? '<div class="inline" style="flex-wrap:wrap;margin:6px 0"><b style="color:var(--freno)">⚠ ' + (mal > 1 ? mal + ' fotos sin subir' : '1 foto sin subir') + '</b><button class="btn" type="button" data-act="fo-reintentar" data-sin-ocupado>Reintentar</button><button class="btn ghost" type="button" data-act="fo-quitar" data-id="' + esc(id) + '">Quitar</button></div>' : sus.length ? '<div style="margin:6px 0"><b>' + (sus.length > 1 ? 'Subiendo ' + sus.length + ' fotos…' : 'Subiendo 1 foto…') + '</b> No cierres la app.</div>' : '');
+}
+window.addEventListener('online', foReintentar);
+window.addEventListener('beforeunload', function(e){ if (FO.l.length) { e.preventDefault(); e.returnValue = ''; } });
+/** Una llegada: lectura, qué pidió, daños y fotos. mas = se le pueden agregar fotos. */
+function ingresoHtml(g, mas){
+  FO_VISTO[g.id] = g;
+  var lec = [g.km === null ? '' : maNum(g.km) + ' km', g.horas === null ? '' : numEditor(g.horas) + ' horas'].filter(Boolean).join(' y ');
+  return '<div style="border-top:1px solid var(--linea);padding:8px 0;overflow-wrap:anywhere;white-space:pre-line"><b>Llegó el ' + esc(fechaHora(g.fecha)) + (lec ? ' con ' + esc(lec) : '') + '</b>' + (lec ? '' : ' · no se pudo leer el tablero') + (g.aviso ? '<div class="s" style="color:var(--acero)">Lectura confirmada: ' + esc(g.aviso) + '</div>' : '') +
+    (g.pide ? '<div>Pide: ' + esc(g.pide) + '</div>' : '') + '<div>Daños: ' + esc(g.danos || 'sin anotar') + '</div><div data-fo="' + esc(g.id) + '" style="white-space:normal"></div>' +
+    (mas ? '<div class="inline" style="flex-wrap:wrap;margin-top:6px;white-space:normal"><label class="btn ghost" style="display:inline-flex;align-items:center">📷 Agregar foto<input type="file" accept="image/*" capture="environment" class="foMas" data-ing="' + esc(g.id) + '" data-tr="' + esc(g.trabajo_id) + '" hidden></label><label class="btn ghost" style="display:inline-flex;align-items:center">Elegir fotos<input type="file" accept="image/*" multiple class="foMas" data-ing="' + esc(g.id) + '" data-tr="' + esc(g.trabajo_id) + '" hidden></label></div>' : '') + '</div>';
+}
+function bloqueIngreso(l, trabajoId, equipoId){
+  if (!l.length) return '<div class="block inline" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><span>¿Ya llegó el vehículo?</span><button class="btn" type="button" data-act="ig-abrir" data-id="' + esc(equipoId) + '" data-tr="' + esc(trabajoId) + '">🚗 Ingreso</button></div>';
+  return '<div class="block"><h3>Ingreso al taller</h3>' + l.map(function(g){ return ingresoHtml(g, true); }).join('') + '</div>';
+}
 
 /* ───── 1.54: servicios con precio, y cuánto rinde de verdad cada uno ───── */
 var SV = null;
@@ -12037,7 +12386,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'pausar') pedirPausa();
   else if (a === 'pausa-motivo') cerrarSesion(el.getAttribute('data-m'));
   else if (a === 'terminar') cerrarSesion(null);
-  else if (a === 'dictar') dictar();
+  else if (a === 'dictar') dictar(el.getAttribute('data-campo'));
   else if (a === 'guardar-detalle') guardarDetalle(id, el);
   else if (a === 'guardar-pendiente') guardarPendiente(id, el.getAttribute('data-eq'), el);
   else if (a === 'revisar'){
@@ -12132,6 +12481,13 @@ document.addEventListener('click', function(ev){
   else if (a === 'ct-mas') ctMas(el.getAttribute('data-k'), Number(el.getAttribute('data-n')));
   else if (a === 'ct-ped-todos') { CT.d.pedidos.forEach(function(x, i){ var c = document.querySelector('#sheetBody .ctPd[data-i="' + i + '"]'); if (x.de_este || !CT.d.pedidos.some(function(y){ return y.de_este; })) c.checked = true; }); ctPintar(); }
   else if (a === 'ct-mensaje') ctMensaje(id, el.getAttribute('data-eq'), el);
+  else if (a === 'ig-elegir') elegirVehiculoNT(true); // 1.55
+  else if (a === 'ig-abrir') abrirIngreso(id, el, el.getAttribute('data-tr'));
+  else if (a === 'ig-denuevo') preguntar('Empezar de nuevo', 'Se borra lo que escribiste y las fotos que sacaste para este ingreso.', { si: 'Sí, borrar', peligro: true }).then(function(si){ if (si) abrirIngreso(id, null, null, true); });
+  else if (a === 'ig-quitar') { IG.fotos.splice(Number(el.getAttribute('data-i')), 1); igFotosPintar(); igPintar(); }
+  else if (a === 'ig-guardar') guardarIngreso();
+  else if (a === 'fo-reintentar') foReintentar();
+  else if (a === 'fo-quitar') preguntar('Quitar las fotos sin subir', 'Se pierden las fotos de este ingreso que no se alcanzaron a subir. Las ya guardadas quedan.', { si: 'Sí, quitarlas', peligro: true }).then(function(si){ if (si) { FO.l = FO.l.filter(function(x){ return x.ing !== id || !x.falla; }); foPintar(); } });
   else if (a === 'sv-abrir') abrirServicios();
   else if (a === 'sv-nuevo') editarServicio(null);
   else if (a === 'sv-editar') editarServicio(id);
@@ -12218,7 +12574,7 @@ var DemoApi = (function(){
     login: function(correo){ user = store.list('USUARIOS').filter(function(u){ return u.correo === correo; })[0]; },
     call: function(action, p){
       try {
-        if (action === 'subir_foto') return { ok:true, data:{ url:'(foto de demostración, no se sube)' }, warnings:[] };
+        if (action === 'subir_foto') return { ok:true, data:{ url:'https://drive.google.com/file/d/foto-de-demostracion-' + opId() + '/view' }, warnings:[] };
         var r = handle_({ store: store, user: user, config: demoCfg, publico: demoPublico }, action, p);
         return { ok:true, data: JSON.parse(JSON.stringify(r.data)), warnings: r.warnings || [], duplicate: !!r.duplicate };
       } catch (e) { return { ok:false, error:{ code: e.code || 'INTERNO', message: e.message } }; }
