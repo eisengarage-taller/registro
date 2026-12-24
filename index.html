@@ -77,6 +77,10 @@ nav.tabs .in::-webkit-scrollbar{display:none}
 .igT{position:relative;width:88px;height:88px}.igT img{width:100%;height:100%;object-fit:cover;border-radius:8px;border:1px solid var(--linea)}
 .igT button{position:absolute;top:-8px;right:-8px;width:34px;height:34px;border-radius:50%;border:2px solid #fff;background:var(--freno);color:#fff;font:700 18px/1 Barlow,sans-serif;cursor:pointer;padding:0}
 #foAviso{position:fixed;left:10px;bottom:calc(env(safe-area-inset-bottom,0px) + 62px);z-index:60;min-height:0;padding:8px 14px;font-size:14px;box-shadow:0 4px 16px rgba(0,0,0,.3)}
+.ctbF{display:flex;gap:12px;align-items:flex-start;background:var(--chapa);border:1px solid var(--linea);border-radius:var(--radio);padding:12px}label.ctbF{cursor:pointer}
+.ctbF input{width:24px;height:24px;flex:none;margin:0}.ctbF .b{flex:1;min-width:0;overflow-wrap:anywhere}.ctbF .m{font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
+.ctbF .t{font-weight:600;line-height:1.25}.ctbF .s{font-size:14px;color:var(--acero);margin-top:2px}.ctbF .chip{border-radius:8px;padding:3px 9px}.ctbF .a{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+#ctbPie{position:sticky;bottom:0;background:var(--concreto);padding:12px 0;margin-top:14px;border-top:1px solid var(--linea)}
 nav.tabs button{flex:1 0 auto;background:none;border:0;padding:12px 8px 14px;font:600 16px 'Barlow Condensed',sans-serif;color:var(--acero);cursor:pointer;border-top:3px solid transparent}
 nav.tabs button[aria-current="page"]{color:var(--asfalto);border-top-color:var(--senal)}
 .sheet-back{position:fixed;inset:0;background:rgba(31,42,48,.45);z-index:40;display:none}
@@ -260,7 +264,8 @@ var CONTRACT = {
     documento_gasto: ['Factura', 'Boleta', 'Sin documento', 'Otro'],
     categoria_gasto: ['Insumos', 'Herramientas', 'Repuestos para stock', 'Arriendo', 'Servicios básicos', 'Combustible', 'Mantención del local', 'Transporte y envíos', 'Publicidad', 'Honorarios', 'Software y suscripciones', 'Otro'],
     pagado_con: ['Cuenta empresa', 'Dinero personal (reembolsar)', 'Por definir'],
-    factura_concepto: ['Por definir', 'Se factura', 'No se factura']
+    factura_concepto: ['Por definir', 'Se factura', 'No se factura'],
+    estado_contab: ['Enviado', 'Ya estaba', 'Falló', 'No enviar', 'Anulado']
   },
 
   /** Listas editables (hoja LISTAS). Se agregan filas sin cambiar la estructura; se desactivan, no se borran. */
@@ -1040,6 +1045,23 @@ var CONTRACT = {
       ]
     },
 
+    CONTAB_ENVIOS: {
+      file: 'BASE', scope: 'central', prefix: 'CE', tecnico: 'ninguno',
+      d: '1.56: qué documentos de venta y gastos ya están en la planilla de contabilidad (otro archivo), uno por fila. La llena el sistema con el botón "Contabilidad". No cambia cobros, pagos ni saldos.',
+      columns: [
+        { k: 'origen_tabla', t: 'text', req: true, calc: true, d: 'DOC_VENTA o GASTOS.' },
+        { k: 'origen_id', t: 'text', req: true, calc: true },
+        { k: 'origen_codigo', t: 'text', calc: true },
+        { k: 'estado', t: 'enum', e: 'estado_contab', req: true, calc: true, d: 'Ya estaba = alguien lo había escrito a mano en la planilla. Que algo cambió después de enviarse se calcula al mirar, no se guarda.' },
+        { k: 'hoja', t: 'text', calc: true, d: 'Ventas, Compras, Honorarios o Sin documento.' },
+        { k: 'fila_id', t: 'text', calc: true, d: 'ID de la fila en la planilla (ej. C-0055).' },
+        { k: 'datos', t: 'long', calc: true, d: 'Lo que se envió, para saber qué cambió después.' },
+        { k: 'mensaje', t: 'text', calc: true, d: 'Por qué falló o por qué no se envía.' },
+        { k: 'enviado_en', t: 'datetime', calc: true },
+        { k: 'planilla', t: 'text', calc: true, d: 'ID de la planilla a la que se envió. Si se conecta otra, vuelve a quedar pendiente.' }
+      ]
+    },
+
     VALORES_TRABAJADOR: {
       file: 'PAGO', scope: 'central', prefix: 'VT', tecnico: 'ninguno', soloAdministrador: true,
       d: 'Archivo aparte, solo Víctor. Valor que se le paga a cada persona por actividad.',
@@ -1087,7 +1109,11 @@ var CONTRACT = {
     { clave: 'solicitudes_borrar_dias', valor: '30', nota: '1.19: días tras los cuales se borran de PUBLICO el nombre, teléfono, correo y mensaje de solicitudes y respuestas web (1 a 365). Las descartadas se borran al tiro.' },
     { clave: 'recordatorios_calendario', valor: 'Sí', nota: '1.21: Sí = cada recordatorio se copia como evento con aviso en Google Calendar.' },
     { clave: 'calendario_id', valor: '', nota: '1.21: calendario para los recordatorios (vacío = el calendario principal de la cuenta del taller).' },
-    { clave: 'historial_vence_dias', valor: '30', nota: '1.19: días que funciona el enlace del detalle del historial (1 a 365). Al vencer se retira de PUBLICO.' }
+    { clave: 'historial_vence_dias', valor: '30', nota: '1.19: días que funciona el enlace del detalle del historial (1 a 365). Al vencer se retira de PUBLICO.' },
+    { clave: 'contab_planilla_id', valor: '', nota: '1.56: ID o enlace de la planilla de contabilidad (compartida como Editor con esta cuenta). Vacío = sin contabilidad y sin botón.' },
+    { clave: 'contab_desde_ventas', valor: '2026-09-22', nota: '1.56: se envían los documentos de venta desde esta fecha.' },
+    { clave: 'contab_desde_gastos', valor: '2026-10-18', nota: '1.56: se envían los gastos desde esta fecha.' },
+    { clave: 'contab_automatico', valor: 'No', nota: '1.56: Sí = lo pendiente se envía solo, cada 10 minutos. No = solo con el botón Contabilidad.' }
   ]
 };
 
@@ -1577,6 +1603,7 @@ function anularRow_(ctx, table, id, version, motivo, opId, fuente) {
 function checkWrite_(ctx, table, kind, row, prev) {
   if (isSystem_(ctx)) return;
   if (table === 'RECTIFICACIONES') fail_('NO_PERMITIDO', 'Las rectificaciones las escribe el sistema.');
+  if (table === 'CONTAB_ENVIOS') fail_('NO_PERMITIDO', 'Lo enviado a contabilidad lo anota el sistema.'); // 1.56
   if (!canSeeTable_(ctx, table)) fail_('NO_PERMITIDO', 'No tienes acceso a ' + table + '.');
   // Roles y accesos: solo el Administrador. Evita que alguien se eleve el rol a sí mismo.
   if (table === 'USUARIOS' && rol_(ctx) !== 'Administrador') fail_('NO_PERMITIDO', 'Solo el Administrador crea o cambia usuarios.');
@@ -6305,7 +6332,7 @@ function revisarIntegridad_(ctx) {
 var PAQUETE_FORMATO = 'EG-PAQUETE-1';
 var PAQUETE_MAX_OPS = 200;
 var PAQUETE_MAX_TEXTO = 40000;
-var PAQUETE_TABLAS_PROHIBIDAS = ['USUARIOS', 'TARIFAS', 'SERVICIOS', 'VALORES_TRABAJADOR', 'RECTIFICACIONES', 'PAQUETES', 'CUENTAS_COBRO', 'ENLACES_DIRECTOS', 'INGRESOS'];
+var PAQUETE_TABLAS_PROHIBIDAS = ['USUARIOS', 'TARIFAS', 'SERVICIOS', 'VALORES_TRABAJADOR', 'RECTIFICACIONES', 'PAQUETES', 'CUENTAS_COBRO', 'ENLACES_DIRECTOS', 'INGRESOS', 'CONTAB_ENVIOS'];
 var PAQUETE_ACCIONES = ['crear', 'sesion_posterior', 'editar'];
 /** Tablas que un paquete no corrige (tienen su propio flujo en la app). */
 var PAQUETE_EDITAR_PROHIBIDAS = ['SESIONES', 'IMPUTACIONES', 'RECEPCIONES', 'MOV_INVENTARIO', 'LISTAS', 'CAPTURAS'];
@@ -7916,9 +7943,425 @@ function ingresoFotosAgregar_(ctx, p) {
   return { data: { ingreso_id: g.id, ingreso: g.codigo, agregadas: nuevas.length, fotos: ingresoFotos_(g.fotos) }, warnings: [] };
 }
 
+/* ───────────────────────── 1.56: contabilidad ─────────────────────────
+ * Envía documentos de venta (DOC_VENTA) y gastos (GASTOS) a la planilla de contabilidad, que es OTRO archivo.
+ * Va en un solo sentido: nada de lo que hay allá se usa para cuentas de clientes, control económico ni contextos de la IA.
+ * El núcleo no conoce Sheets: ctx.contab = { leer(hoja), escribir(hoja, fila, celdas), confirmar(), url() } (ContabSheet o ContabMemory).
+ *
+ * Qué se envió queda en CONTAB_ENVIOS (una fila por documento). La planilla se escribe ANTES de anotarlo: si se corta en medio,
+ * el próximo intento encuentra el código allá y no lo repite.
+ */
+var CONTAB_FILA_CAB = 5;        // encabezados en la fila 5, datos desde la 6
+var CONTAB_COL_INI = 4;         // A = ID, B = Aviso y C = Mes son de la planilla: se escribe desde la D
+var CONTAB_MAX = 20;            // documentos por envío
+var CONTAB_TABLAS = ['DOC_VENTA', 'GASTOS'];
+/** Columnas blancas de cada hoja, en orden desde la D: [clave, encabezado, tipo]. Las que empiezan con _ las llena una persona. */
+var CONTAB_HOJAS = {
+  'Ventas': [['fecha', 'Fecha', 'fecha'], ['tipo', 'Documento', 'texto'], ['folio', 'Folio', 'folio'], ['rut', 'RUT cliente', 'texto'], ['nombre', 'Cliente o razón social', 'texto'], ['detalle', 'Detalle', 'texto'],
+    ['neto', 'Neto', 'monto'], ['_exento', 'Exento', 'monto'], ['iva', 'IVA', 'monto'], ['total', 'Total', 'monto'], ['_corrige', 'Corrige a (ID)', 'texto'], ['_estado', 'Estado', 'texto'], ['_revisado', '¿Revisado?', 'texto'],
+    ['origen', 'De dónde vino', 'texto'], ['codigo', 'Código en EG Registro', 'texto'], ['enlace', 'Enlace al documento', 'texto'], ['_notas', 'Notas', 'texto']],
+  'Compras': [['fecha', 'Fecha', 'fecha'], ['tipo', 'Documento', 'texto'], ['folio', 'Folio', 'folio'], ['rut', 'RUT proveedor', 'texto'], ['nombre', 'Proveedor', 'texto'], ['detalle', 'Detalle', 'texto'], ['categoria', 'Tipo de gasto', 'texto'],
+    ['neto', 'Neto', 'monto'], ['_exento', 'Exento', 'monto'], ['iva', 'IVA', 'monto'], ['_otros', 'Otros impuestos', 'monto'], ['total', 'Total', 'monto'], ['_corrige', 'Corrige a (ID)', 'texto'], ['_recupera', '¿Recupera el IVA?', 'texto'],
+    ['_mesiva', 'Usar el IVA en otro mes', 'fecha'], ['pagado', 'Pagado con', 'texto'], ['_socio', 'Socio que pagó', 'texto'], ['_vence', 'Vence', 'fecha'], ['_estado', 'Estado', 'texto'], ['_revisado', '¿Revisado?', 'texto'],
+    ['origen', 'De dónde vino', 'texto'], ['codigo', 'Código en EG Registro', 'texto'], ['enlace', 'Enlace al documento', 'texto'], ['_notas', 'Notas', 'texto']],
+  'Honorarios': [['fecha', 'Fecha', 'fecha'], ['tipo', 'Documento', 'texto'], ['folio', 'Folio', 'folio'], ['rut', 'RUT', 'texto'], ['nombre', 'Nombre', 'texto'], ['detalle', 'Servicio', 'texto'], ['_bruto', 'Monto bruto', 'monto'],
+    ['_retiene', 'Quién retiene', 'texto'], ['_estado', 'Estado', 'texto'], ['_revisado', '¿Revisado?', 'texto'], ['origen', 'De dónde vino', 'texto'], ['codigo', 'Código en EG Registro', 'texto'], ['enlace', 'Enlace al documento', 'texto'], ['notas', 'Notas', 'texto']],
+  'Sin documento': [['fecha', 'Fecha', 'fecha'], ['detalle', 'Qué fue', 'texto'], ['nombre', 'Quién lo hizo', 'texto'], ['categoria', 'Tipo de gasto', 'texto'], ['total', 'Monto', 'monto'], ['_motivo', 'Por qué no hay documento', 'texto'],
+    ['pagado', 'Pagado con', 'texto'], ['_socio', 'Socio que pagó', 'texto'], ['_hacer', 'Qué hacer', 'texto'], ['_regulariza', 'Quedó respaldado con (ID)', 'texto'], ['_estado', 'Estado', 'texto'], ['enlace', 'Foto o comprobante', 'texto'],
+    ['_notas', 'Notas', 'texto'], ['codigo', 'Código en EG Registro', 'texto']]
+};
+var CONTAB_NOMBRE_CAMPO = { fecha: 'la fecha', tipo: 'el documento', folio: 'el folio', rut: 'el RUT', nombre: 'el nombre', detalle: 'el detalle', categoria: 'el tipo de gasto', neto: 'el neto', iva: 'el IVA', total: 'el total', pagado: 'con qué se pagó', enlace: 'el enlace', notas: 'el total' };
+
+function contabPesos_(n) { return '$' + String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, '.'); }
+function contabDMA_(f) { return String(f || '').slice(0, 10).split('-').reverse().join('-'); }
+function contabFolio_(v) { return String(isEmpty_(v) ? '' : v).toUpperCase().replace(/[\s.]/g, '').replace(/^(N[°º]|#)/, '').replace(/^0+(?=.)/, ''); }
+function contabRut_(v) { return String(isEmpty_(v) ? '' : v).toUpperCase().replace(/[^0-9K]/g, ''); }
+function contabTipos_(hoja) { var t = {}; CONTAB_HOJAS[hoja].forEach(function (c) { t[c[0]] = c[2]; }); return t; }
+/** Valor para comparar: lo mismo escrito con otro formato no es un cambio. */
+function contabNorm_(tipo, v) {
+  if (isEmpty_(v)) return '';
+  if (tipo === 'folio') return contabFolio_(v);
+  if (tipo === 'monto') { var n = Number(v); return isNaN(n) ? String(v).trim() : String(Math.round(n)); }
+  return String(v).replace(/\s+/g, ' ').trim();
+}
+function contabIgual_(tipo, a, b) { return contabNorm_(tipo, a) === contabNorm_(tipo, b); }
+
+/** Fecha de inicio de CONFIG. Sheets la puede haber convertido en fecha: se acepta AAAA-MM-DD, DD-MM-AAAA o el texto de una fecha. */
+function contabDesde_(ctx, clave) {
+  var v = String((ctx.config || {})[clave] || '').trim(), m;
+  if (isIsoDate_(v)) return v;
+  if ((m = /^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/.exec(v))) { var f = m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2); if (isIsoDate_(f)) return f; }
+  else if (v && !isNaN(Date.parse(v))) return localDate_(new Date(Date.parse(v)).toISOString());
+  fail_('CONFIG', 'Falta la fecha de inicio de la contabilidad: revisa ' + clave + ' en CONFIG (por ejemplo 2026-10-18).');
+}
+
+/** Un documento de venta o gasto, tal como iría a la planilla: { hoja, d (campos), vigente, falta, avisos, titulo, sub, monto }. */
+function contabDoc_(ctx, tabla, r) {
+  var o = { tabla: tabla, id: r.id, codigo: r.codigo, fecha: r.fecha || '', falta: [], avisos: [], d: {} }, d = o.d, t = function (x) { return isEmpty_(x) ? '' : String(x).trim(); }, m = function (x) { return isEmpty_(x) ? '' : Math.round(Number(x)); };
+  d.fecha = t(r.fecha); d.codigo = r.codigo; o.monto = m(r.total);
+  if (tabla === 'DOC_VENTA') {
+    var ct = getRow_(ctx, 'CONTACTOS', r.destinatario_id) || {}, cl = getRow_(ctx, 'CLIENTES', r.cliente_id) || {};
+    var dc = activeRows_(ctx, 'DOC_CONCEPTOS').filter(function (x) { return x.documento_id === r.id; }).sort(function (a, b) { return a.codigo < b.codigo ? -1 : 1; })[0], co = dc ? getRow_(ctx, 'CONCEPTOS', dc.concepto_id) || {} : {};
+    var fo = contabFolio_(r.folio), cp = r.tipo === 'Factura' && fo ? activeRows_(ctx, 'CAPTURAS').filter(function (c) { return c.tipo === 'Factura emitida' && !isEmpty_(c.archivo_url) && contabFolio_(c.folio) === fo && (isEmpty_(c.cliente_id) || c.cliente_id === r.cliente_id); })[0] : null;
+    o.hoja = 'Ventas';
+    o.vigente = r.anulado !== true && r.estado === 'Emitido' && r.tipo !== 'Otro';
+    o.porque = r.anulado === true || r.estado === 'Anulado' ? 'está anulado' : r.estado !== 'Emitido' ? 'dice "' + (r.estado || 'sin estado') + '"' : 'es de tipo "Otro"';
+    d.tipo = r.tipo; d.folio = t(r.folio); d.rut = t(ct.rut); d.nombre = t(ct.razon_social) || t(ct.nombre) || t(cl.nombre); d.detalle = t(co.descripcion).replace(/\s+/g, ' ').slice(0, 80).trim();
+    d.neto = m(r.neto); d.iva = m(r.iva); d.total = m(r.total); d.origen = 'EG Registro'; d.enlace = cp ? cp.archivo_url : '';
+    if (!d.fecha) o.falta.push('la fecha');
+    if (!d.folio) o.falta.push('el folio');
+    if (!(Number(d.total) > 0)) o.falta.push('el total');
+    o.titulo = r.tipo + ' ' + (d.folio || r.codigo); o.sub = d.nombre;
+    return o;
+  }
+  var pv = getRow_(ctx, 'PROVEEDORES', r.proveedor_id) || {}, ca = getRow_(ctx, 'CAPTURAS', r.captura_id) || {}, sin = r.documento === 'Sin documento', hon = r.categoria === 'Honorarios' && (r.documento === 'Boleta' || r.documento === 'Otro');
+  o.vigente = r.anulado !== true; o.porque = 'está anulado';
+  o.hoja = sin ? 'Sin documento' : hon ? 'Honorarios' : 'Compras';
+  d.nombre = t(pv.nombre) || t(r.proveedor_texto); d.detalle = t(r.descripcion); d.enlace = t(ca.archivo_url);
+  if (!hon) { d.categoria = r.categoria; d.total = m(r.total); d.pagado = r.pagado_con || 'Por definir'; }
+  if (!sin) { d.folio = t(r.documento_numero); d.rut = t(pv.rut); d.origen = 'EG Registro'; }
+  if (hon) {
+    // EG Registro no sabe si el total es bruto o líquido: el monto lo pone una persona, para no torcer la retención.
+    d.tipo = r.documento === 'Boleta' ? 'Boleta de honorarios' : ''; d.notas = 'Total en EG Registro: ' + contabPesos_(r.total) + '. Confirma si es bruto o líquido.';
+    o.avisos.push('falta confirmar si el monto es bruto o líquido');
+  } else if (!sin) { d.tipo = r.documento === 'Otro' ? 'Otro comprobante' : r.documento; d.neto = r.documento === 'Factura' ? m(r.neto) : ''; d.iva = r.documento === 'Factura' ? m(r.iva) : ''; }
+  if (!d.fecha) o.falta.push('la fecha');
+  if (!sin && r.documento !== 'Otro' && !d.folio) o.falta.push('el folio');
+  if (!sin && !d.nombre) o.avisos.push('sin proveedor'); else if (!sin && r.documento === 'Factura' && !d.rut) o.avisos.push('proveedor sin RUT');
+  if (!hon && r.pagado_con === 'Dinero personal (reembolsar)') o.avisos.push('allá falta decir qué socio pagó');
+  o.titulo = r.codigo; o.sub = [r.categoria, sin ? '' : r.documento + (d.folio ? ' ' + d.folio : ''), d.detalle].filter(Boolean).join(' · ').slice(0, 120);
+  return o;
+}
+
+/** Lee las hojas una vez por solicitud. No usa ctx para guardarlas: en pruebas y demo, ctx vive más que una solicitud. */
+function contabLibro_(ctx) {
+  if (!ctx.contab) fail_('CONTAB', 'La planilla de contabilidad no está conectada.');
+  var hojas = {}, fallas = {};
+  return {
+    hoja: function (nombre, deNuevo) {
+      if (deNuevo) { delete hojas[nombre]; delete fallas[nombre]; }
+      if (hojas[nombre]) return hojas[nombre];
+      if (fallas[nombre]) throw fallas[nombre];
+      try { hojas[nombre] = contabHoja_(ctx.contab.leer(nombre), nombre); return hojas[nombre]; }
+      catch (e) { fallas[nombre] = e; throw e; }
+    },
+    leidas: function () { return hojas; }
+  };
+}
+function contabHoja_(x, nombre) {
+  if (!x) fail_('CONTAB_HOJA', 'La planilla de contabilidad no tiene la hoja "' + nombre + '".');
+  var cols = CONTAB_HOJAS[nombre], esperados = ['ID', 'Aviso', 'Mes'].concat(cols.map(function (c) { return c[1]; }));
+  esperados.forEach(function (h, i) {
+    var hay = String(isEmpty_(x.encabezados[i]) ? '' : x.encabezados[i]).replace(/\s+/g, ' ').trim();
+    if (hay !== h) fail_('CONTAB_ENCABEZADO', 'En la hoja ' + nombre + ', la columna ' + (i < 26 ? String.fromCharCode(65 + i) : 'A' + String.fromCharCode(39 + i)) + ' debería decir "' + h + '" y dice "' + hay + '". No se escribe ahí hasta que vuelva a su nombre y lugar.');
+  });
+  var filas = [];
+  x.filas.forEach(function (f) {
+    var id = String(isEmpty_(f.v[0]) ? '' : f.v[0]).trim(); if (!/^[A-Z]+-\d+$/.test(id)) return; // fuera de la tabla
+    var v = {}, vacia = true;
+    cols.forEach(function (c, i) { var z = f.v[CONTAB_COL_INI - 1 + i]; v[c[0]] = isEmpty_(z) ? '' : z; if (!isEmpty_(z)) vacia = false; });
+    filas.push({ n: f.n, id: id, v: v, vacia: vacia });
+  });
+  return { nombre: nombre, filas: filas, tipos: contabTipos_(nombre), revisable: cols.some(function (c) { return c[0] === '_revisado'; }) };
+}
+function contabAnulada_(f) { return String(f.v._estado) === 'Anulado'; }
+function contabPorCodigo_(h, codigo, anuladas) { return h.filas.filter(function (f) { return !f.vacia && String(f.v.codigo) === codigo && contabAnulada_(f) === !!anuladas; })[0] || null; }
+
+/**
+ * ¿Ya está escrito a mano? misma = seguro que es el mismo documento. parecida = se le parece: lo decide una persona.
+ * Ventas: tipo + folio. Compras y honorarios: tipo + folio + RUT; si a uno le falta el RUT, tipo + folio + total (en honorarios, el nombre).
+ */
+function contabRepetida_(h, d) {
+  var fo = contabFolio_(d.folio), vivas = h.filas.filter(function (f) { return !f.vacia && !contabAnulada_(f) && (isEmpty_(f.v.codigo) || String(f.v.codigo) !== d.codigo); }), igual = function (k, f) { return contabIgual_(h.tipos[k], f.v[k], d[k]); };
+  if (!fo) {
+    if (h.nombre === 'Honorarios') return {};
+    return { parecida: vivas.filter(function (f) { return isEmpty_(f.v.codigo) && igual('fecha', f) && igual('total', f); })[0] || null };
+  }
+  var mismas = vivas.filter(function (f) { return contabFolio_(f.v.folio) === fo && igual('tipo', f); });
+  if (h.nombre === 'Ventas') return { misma: mismas[0] || null };
+  var rut = contabRut_(d.rut), nom = normTxt_(d.nombre), par = null, si = null;
+  mismas.forEach(function (f) {
+    var r2 = contabRut_(f.v.rut), n2 = normTxt_(f.v.nombre);
+    if (rut && r2) { if (rut === r2) si = si || f; return; }
+    if (h.nombre === 'Honorarios' ? nom && nom === n2 : igual('total', f)) si = si || f;
+    else if (!nom || !n2 || nom === n2) par = par || f;
+  });
+  return { misma: si, parecida: si ? null : par };
+}
+
+/** Lo que está escrito en una fila, solo de los campos que se envían. */
+function contabDeFila_(f, d) { var o = {}; Object.keys(d).forEach(function (k) { o[k] = f.v[k]; }); return o; }
+function contabTexto_(tipo, k, v) {
+  if (k === 'notas') { var p = /\$[\d.]+/.exec(String(v)); return p ? p[0].replace(/\.$/, '') : 'vacío'; }
+  if (isEmpty_(v)) return 'vacío';
+  return tipo === 'monto' ? contabPesos_(v) : tipo === 'fecha' ? contabDMA_(v) : k === 'enlace' ? 'otro archivo' : '"' + String(v).slice(0, 60) + '"';
+}
+
+/**
+ * Cómo está un documento frente a la planilla. tipo: nada, falta, enviar, ok, no_enviar o cambio.
+ * En "cambio", puede = lo que se ofrece hacer allá (actualizar, anular, reenviar, mover) o '' si solo se avisa.
+ */
+function contabSituacion_(L, doc, env, desde) {
+  if (!env || env.estado === 'Falló') {
+    if (!doc.vigente || (doc.fecha || desde.creado(doc)) < desde[doc.tabla]) return { tipo: 'nada' };
+    return { tipo: doc.falta.length ? 'falta' : 'enviar' };
+  }
+  if (env.estado === 'No enviar') return { tipo: doc.vigente ? 'no_enviar' : 'nada' };
+  if (!doc.vigente && env.estado === 'Anulado') return { tipo: 'nada' };
+  var antes = {}; try { antes = JSON.parse(env.datos || '{}'); } catch (e) {}
+  var h = L.hoja(env.hoja), propia = env.estado !== 'Ya estaba';
+  var f = propia ? contabPorCodigo_(h, doc.codigo) : h.filas.filter(function (x) { return x.id === env.fila_id && !x.vacia && !contabAnulada_(x) && contabFolio_(x.v.folio) === contabFolio_(antes.folio); })[0] || contabRepetida_(h, Object.assign({}, antes, { codigo: '' })).misma, anulada = propia && !f ? contabPorCodigo_(h, doc.codigo, true) : null;
+  var libre = propia && f && h.revisable && String(f.v._revisado) !== 'Sí', cambio = function (texto, puede, porque) { return { tipo: 'cambio', fila: f || anulada, texto: texto, puede: puede || '', porque: porque || '' }; };
+  var soloAvisa = !propia ? 'Esa fila se escribió a mano: corrígela en la planilla.' : !h.revisable ? 'En esa hoja lo corriges tú.' : 'Esa fila ya está revisada: corrígela en la planilla.';
+  if (!doc.vigente) {
+    if (!f) return { tipo: 'nada' };
+    return cambio('En EG Registro ' + doc.porque + ' y allá sigue vigente.' + (doc.tabla === 'DOC_VENTA' && doc.d.tipo === 'Factura' ? ' Si la anulaste con una nota de crédito, déjala vigente y envía la nota.' : ''), libre ? 'anular' : '', libre ? '' : soloAvisa);
+  }
+  if (!f) return anulada ? cambio('Allá dice Anulado y aquí sigue vigente.', '', 'Corrige el estado donde esté malo.') : cambio('Ya no está en la planilla.', doc.falta.length ? '' : 'reenviar', doc.falta.length ? 'Falta ' + doc.falta.join(' y ') + '.' : '');
+  if (doc.hoja !== env.hoja) {
+    var va = 'Ahora va en ' + doc.hoja + ' y está en ' + env.hoja + '.';
+    if (doc.falta.length) return cambio(va, '', 'Falta ' + doc.falta.join(' y ') + '.');
+    return libre || !h.revisable ? cambio(va, 'mover') : cambio(va, '', soloAvisa);
+  }
+  var tipos = h.tipos, conflicto = false, difs = Object.keys(doc.d).filter(function (k) {
+    if (contabIgual_(tipos[k], doc.d[k], antes[k]) || contabIgual_(tipos[k], f.v[k], doc.d[k])) return false; // no cambió, o allá ya está corregido
+    if (!contabIgual_(tipos[k], f.v[k], antes[k])) conflicto = true;
+    return true;
+  });
+  if (!libre || conflicto) difs = difs.filter(function (k) { return k !== 'detalle' && k !== 'enlace'; }); // por esto no vale la pena molestar a quien ya revisó
+  if (!difs.length) return { tipo: 'ok', fila: f };
+  var res = cambio(difs.map(function (k) {
+    var x = CONTAB_NOMBRE_CAMPO[k] + ' era ' + contabTexto_(tipos[k], k, antes[k]) + ' y ahora ' + contabTexto_(tipos[k], k, doc.d[k]);
+    return contabIgual_(tipos[k], f.v[k], antes[k]) ? x : x + ' (en la planilla dice ' + contabTexto_(tipos[k], k, f.v[k]) + ')';
+  }).join('; ') + '.', libre && !conflicto && !doc.falta.length ? 'actualizar' : '', doc.falta.length ? 'Falta ' + doc.falta.join(' y ') + '.' : !libre ? soloAvisa : conflicto ? 'Alguien corrigió esa fila en la planilla: no se pisa. Déjala como corresponda allá.' : '');
+  res.texto = res.texto.charAt(0).toUpperCase() + res.texto.slice(1); res.difs = difs;
+  return res;
+}
+function contabFechas_(ctx) {
+  return { DOC_VENTA: contabDesde_(ctx, 'contab_desde_ventas'), GASTOS: contabDesde_(ctx, 'contab_desde_gastos'), creado: function (doc) { return localDate_((getRow_(ctx, doc.tabla, doc.id) || {}).creado_en || now_(ctx)); } };
+}
+/** Acepta el ID o el enlace completo. */
+function contabId_(v) { var m = /\/d\/([-\w]{20,})/.exec(String(v || '')); return m ? m[1] : String(v || '').trim(); }
+/** Lo enviado, por documento. Si se conectó OTRA planilla (por ejemplo, se pasó de la copia PRUEBA a la definitiva), lo que fue a la anterior vuelve a estar pendiente. */
+function contabEnvios_(ctx) {
+  var m = {}, esta = contabId_((ctx.config || {}).contab_planilla_id);
+  activeRows_(ctx, 'CONTAB_ENVIOS').forEach(function (e) { m[e.origen_id] = e.estado === 'No enviar' || e.planilla === esta ? e : Object.assign({}, e, { estado: 'Falló', mensaje: '', enviado_en: '' }); });
+  return m;
+}
+function contabVista_(doc, extra) { return Object.assign({ tabla: doc.tabla, id: doc.id, codigo: doc.codigo, titulo: doc.titulo, fecha: contabDMA_(doc.fecha), sub: doc.sub, monto: doc.monto, hoja: doc.hoja, avisos: doc.avisos }, extra || {}); }
+
+/** Lo que está por enviar, lo que le falta algo y lo que cambió. Solo lee. */
+function contabRevisar_(ctx) {
+  requireAdmin_(ctx);
+  var L = contabLibro_(ctx), desde = contabFechas_(ctx), envs = contabEnvios_(ctx), problemas = [], out = { enviar: [], faltan: [], cambiaron: [], no_enviar: [], enviados: 0 };
+  var problema = function (e) { var t = e.message.charAt(0).toUpperCase() + e.message.slice(1); if (problemas.indexOf(t) < 0) problemas.push(t); };
+  CONTAB_TABLAS.forEach(function (tabla) {
+    rows_(ctx, tabla).forEach(function (r) {
+      var env = envs[r.id]; if (!env && r.anulado === true) return;
+      var doc = contabDoc_(ctx, tabla, r), s;
+      try { s = contabSituacion_(L, doc, env, desde); } catch (e) { if (!(e && e.name === 'AppError')) throw e; problema(e); return; }
+      if (s.tipo === 'enviar') {
+        var v = contabVista_(doc, { error: env ? env.mensaje : '', marcar: true });
+        try {
+          var h = L.hoja(doc.hoja), rep = contabPorCodigo_(h, doc.codigo) || contabRepetida_(h, doc.d), par = rep.parecida;
+          if (rep.id) v.ya = rep.id; else if (rep.misma) v.ya = rep.misma.id;
+          else if (par) { v.marcar = false; v.parecida = par.id; }
+        } catch (e) { if (!(e && e.name === 'AppError')) throw e; problema(e); v.marcar = false; v.bloqueado = true; }
+        out.enviar.push(v);
+      }
+      else if (s.tipo === 'falta') out.faltan.push(contabVista_(doc, { falta: 'falta ' + doc.falta.join(' y ') }));
+      else if (s.tipo === 'cambio') out.cambiaron.push(contabVista_(doc, { texto: s.texto, puede: s.puede, porque: s.porque, fila_id: s.fila ? s.fila.id : env.fila_id, hoja_actual: env.hoja }));
+      else if (s.tipo === 'no_enviar') out.no_enviar.push(contabVista_(doc, { motivo: env.mensaje }));
+      else if (s.tipo === 'ok') out.enviados++;
+    });
+  });
+  ['enviar', 'faltan', 'cambiaron', 'no_enviar'].forEach(function (k) { out[k].sort(function (a, b) { var x = a.fecha.split('-').reverse().join(''), y = b.fecha.split('-').reverse().join(''); return x < y ? -1 : x > y ? 1 : a.codigo < b.codigo ? -1 : 1; }); });
+  var hs = L.leidas(); Object.keys(hs).forEach(function (n) {
+    var tot = hs[n].filas.length, usadas = hs[n].filas.filter(function (f) { return !f.vacia; }).length;
+    if (tot && usadas >= tot * 0.9) problemas.push(usadas >= tot ? 'La hoja ' + n + ' está llena (' + tot + ' filas).' : 'A la hoja ' + n + ' le quedan ' + (tot - usadas) + ' filas de ' + tot + '.');
+  });
+  return { data: Object.assign(out, { problemas: problemas, url: ctx.contab.url(), desde_ventas: contabDMA_(desde.DOC_VENTA), desde_gastos: contabDMA_(desde.GASTOS), automatico: String((ctx.config || {}).contab_automatico || 'No') === 'Sí', maximo: CONTAB_MAX }), warnings: [] };
+}
+
+/** Para el envío automático: lo que se puede enviar sin mirar la planilla. Lo que falló se reintenta después de una hora. */
+function contabPorEnviar_(ctx) {
+  var desde = contabFechas_(ctx), envs = contabEnvios_(ctx), l = [], hace1h = Date.parse(now_(ctx)) - 3600000;
+  CONTAB_TABLAS.forEach(function (tabla) {
+    activeRows_(ctx, tabla).forEach(function (r) {
+      var env = envs[r.id]; if (env && (env.estado !== 'Falló' || Date.parse(env.enviado_en) > hace1h)) return;
+      if (l.length < CONTAB_MAX && contabSituacion_(null, contabDoc_(ctx, tabla, r), env, desde).tipo === 'enviar') l.push({ tabla: tabla, id: r.id });
+    });
+  });
+  return l;
+}
+
+/**
+ * Envía (o actualiza, anula, mueve…) hasta 20 documentos. Cada uno da su propio resultado: si uno falla, los demás siguen.
+ * p.docs = [{ tabla, id, accion }]; accion: enviar (por defecto), reenviar, actualizar, anular, mover o dejar.
+ */
+function contabEnviar_(ctx, p) {
+  requireAdmin_(ctx);
+  var docs = Array.isArray(p.docs) ? p.docs : [], vistos = {};
+  if (!docs.length) fail_('REQUERIDO', 'Marca al menos un documento.');
+  if (docs.length > CONTAB_MAX) fail_('VALOR_INVALIDO', 'Se envían hasta ' + CONTAB_MAX + ' documentos por vez.');
+  docs.forEach(function (x) {
+    if (!x || CONTAB_TABLAS.indexOf(x.tabla) < 0 || isEmpty_(x.id) || ['enviar', 'reenviar', 'actualizar', 'anular', 'mover', 'dejar'].indexOf(x.accion || 'enviar') < 0) fail_('VALOR_INVALIDO', 'Documento no válido.');
+    if (vistos[x.id]) fail_('VALOR_INVALIDO', 'Un documento viene repetido.'); vistos[x.id] = true;
+  });
+  var L = contabLibro_(ctx), desde = contabFechas_(ctx), envs = contabEnvios_(ctx), planes = [], luego = [];
+  var res = docs.map(function (x) {
+    var doc = contabDoc_(ctx, x.tabla, mustGet_(ctx, x.tabla, x.id, 'El documento')), y = { tabla: x.tabla, id: x.id, codigo: doc.codigo, ok: false, texto: '' };
+    try { contabPreparar_(ctx, L, doc, envs[x.id], x.accion || 'enviar', desde, p.automatico === true, y, planes, luego); }
+    catch (e) { contabFallo_(ctx, doc, envs[x.id], y, e && e.message || String(e)); }
+    return y;
+  });
+  contabConfirmar_(ctx, L, planes);
+  // Al mover de hoja, la fila antigua se anula recién cuando la nueva quedó escrita y comprobada.
+  contabConfirmar_(ctx, L, luego.filter(function (x) { return x.y.ok; }).map(function (x) { return x.hacer(); }).filter(Boolean));
+  return { data: { resultados: res, guardados: res.filter(function (y) { return y.ok; }).length, fallas: res.filter(function (y) { return !y.ok; }).length }, warnings: [] };
+}
+
+/** Termina de escribir y vuelve a leer la planilla para comprobar cada documento. */
+function contabConfirmar_(ctx, L, planes) {
+  if (!planes.length) return;
+  // Todo junto es más rápido. Si la planilla rechaza algo, se escribe de a uno para que el resto no se pierda.
+  try { ctx.contab.confirmar(); }
+  catch (e) { planes.forEach(function (q) { try { q.escribir(); ctx.contab.confirmar(); } catch (e2) { q.error = e2 && e2.message || String(e2); } }); }
+  var releidas = {};
+  planes.forEach(function (q) {
+    try { var h = L.hoja(q.hoja, !releidas[q.hoja]); releidas[q.hoja] = true; q.comprobar(h); }
+    catch (e) { if (q.despues) q.y.aviso = q.despues; else contabFallo_(ctx, q.doc, q.env, q.y, q.error || (e && e.message) || String(e)); }
+  });
+}
+
+function contabAnotar_(ctx, doc, env, c) {
+  var f = Object.assign({ origen_tabla: doc.tabla, origen_id: doc.id, origen_codigo: doc.codigo, planilla: contabId_((ctx.config || {}).contab_planilla_id), mensaje: '', enviado_en: now_(ctx) }, c);
+  if (f.datos && typeof f.datos !== 'string') f.datos = JSON.stringify(f.datos);
+  return env ? sysUpdate_(ctx, 'CONTAB_ENVIOS', env.id, f, 'Contabilidad') : insertSystem_(ctx, 'CONTAB_ENVIOS', f);
+}
+/** No se guardó: queda pendiente. Si nunca se había enviado, se anota el motivo para mostrarlo la próxima vez. */
+function contabFallo_(ctx, doc, env, y, motivo) {
+  y.ok = false; y.texto = 'No se guardó: ' + doc.titulo + '. Motivo: ' + String(motivo).replace(/\.$/, '') + '. Sigue pendiente.';
+  if (!env || env.estado === 'Falló') contabAnotar_(ctx, doc, env, { estado: 'Falló', hoja: doc.hoja, fila_id: '', datos: '', mensaje: String(motivo).slice(0, 300) });
+}
+
+function contabPreparar_(ctx, L, doc, env, accion, desde, automatico, y, planes, luego) {
+  var s = contabSituacion_(L, doc, env, desde), listo = function (texto, fila) { y.ok = true; y.ya = true; y.texto = texto; if (fila) y.fila_id = fila; };
+  var donde = env && !isEmpty_(env.fila_id) ? env.fila_id : '';
+  if (accion === 'enviar' && s.tipo !== 'enviar') {
+    if (s.tipo === 'falta') fail_('CONTAB', 'falta ' + doc.falta.join(' y '));
+    if (s.tipo === 'ok') return listo('Enviado: ' + doc.titulo + ' ya estaba como ' + s.fila.id + ' (' + env.hoja + '). No se repitió.', s.fila.id);
+    if (s.tipo === 'no_enviar') return listo('No se envió: ' + doc.titulo + ' está marcado "No enviar".');
+    if (s.tipo === 'nada') return listo('No se envió: ' + doc.titulo + (doc.vigente ? ' es de antes de la fecha de inicio.' : ' ' + doc.porque + '.'));
+  }
+  if (accion !== 'enviar' && s.tipo !== 'cambio') { // la misma orden otra vez (se perdió la respuesta), o alguien ya lo arregló
+    if (s.tipo === 'enviar' || s.tipo === 'falta') fail_('CONTAB', 'cambió mientras lo mirabas. Vuelve a abrir Contabilidad');
+    return listo('Listo: ' + doc.titulo + (donde ? ' (' + donde + ')' : '') + ' ya estaba arreglado.', s.fila ? s.fila.id : donde);
+  }
+  if (accion === 'dejar') {
+    if (s.difs) contabAnotar_(ctx, doc, env, { estado: env.estado, datos: doc.d, mensaje: 'Se dejó como está en la planilla.', enviado_en: env.enviado_en });
+    else contabAnotar_(ctx, doc, env, { estado: doc.vigente ? 'No enviar' : 'Anulado', mensaje: 'Se dejó como está en la planilla' + (donde ? ' (' + donde + ')' : '') + '.', enviado_en: env.enviado_en });
+    y.ok = true; y.texto = 'Listo: ' + doc.titulo + ' queda como está en la planilla.'; return;
+  }
+  if (s.tipo === 'cambio' && s.puede !== accion) fail_('CONTAB', s.texto.replace(/\.$/, '') + '. ' + (s.porque || 'Míralo en "Cambiaron después de enviarse"'));
+
+  var f = s.fila, hoja = env && env.hoja;
+  if (accion === 'actualizar') {
+    planes.push(contabPlan_(ctx, hoja, f, contabSolo_(doc.d, s.difs), { doc: doc, env: env, y: y, buscar: doc.codigo }, function (g) {
+      contabAnotar_(ctx, doc, env, { estado: 'Enviado', fila_id: g.id, datos: doc.d }); y.texto = '✓ ' + doc.titulo + ' actualizado en ' + g.id + ' (' + hoja + ')'; y.fila_id = g.id;
+    })); return;
+  }
+  if (accion === 'anular') {
+    planes.push(contabPlan_(ctx, hoja, f, { _estado: 'Anulado' }, { doc: doc, env: env, y: y, buscar: doc.codigo, anulada: true }, function (g) {
+      contabAnotar_(ctx, doc, env, { estado: 'Anulado', fila_id: g.id }); y.texto = '✓ ' + doc.titulo + ' quedó Anulado en ' + g.id + ' (' + hoja + ')'; y.fila_id = g.id;
+    })); return;
+  }
+
+  // enviar, reenviar o mover: una fila nueva, salvo que ya esté.
+  var h = L.hoja(doc.hoja), cola = '', vieja = accion === 'mover' ? f : null;
+  if (vieja && env.estado !== 'Ya estaba' && L.hoja(hoja).revisable) luego.push({ y: y, hacer: function () {
+    var texto = 'No se pudo dejar Anulado ' + vieja.id + ' en ' + hoja + ': hazlo tú.';
+    try { return contabPlan_(ctx, hoja, vieja, { _estado: 'Anulado' }, { doc: doc, env: env, y: y, buscar: doc.codigo, anulada: true, despues: texto }, function () { y.texto = y.texto.replace(/\.$/, '') + '. La fila ' + vieja.id + ' de ' + hoja + ' quedó Anulado.'; }); }
+    catch (e) { y.aviso = texto; return null; }
+  } });
+  else if (vieja) cola = hoja === 'Sin documento' ? ' En Sin documento, anota esta fila en "Quedó respaldado con (ID)" de ' + vieja.id + '.' : ' Revisa la fila ' + vieja.id + ' de ' + hoja + ': la escribiste a mano y sigue ahí.';
+  var ya = contabPorCodigo_(h, doc.codigo);
+  if (ya) { // un envío anterior alcanzó a escribirse y no a anotarse
+    contabAnotar_(ctx, doc, env, { estado: 'Enviado', hoja: doc.hoja, fila_id: ya.id, datos: contabDeFila_(ya, doc.d) });
+    y.ok = true; y.ya = true; y.fila_id = ya.id; y.texto = 'Enviado: ' + doc.titulo + ' es ' + ya.id + ' (' + doc.hoja + '). No se repitió.' + cola; return;
+  }
+  var rep = contabRepetida_(h, doc.d);
+  if (rep.misma) {
+    contabAnotar_(ctx, doc, env, { estado: 'Ya estaba', hoja: doc.hoja, fila_id: rep.misma.id, datos: doc.d });
+    y.ok = true; y.ya = true; y.fila_id = rep.misma.id; y.texto = 'Ya estaba: ' + doc.titulo + ' es ' + rep.misma.id + ' (' + doc.hoja + '). No se repitió.' + cola;
+    if (h.tipos.total && !contabIgual_('monto', rep.misma.v.total, doc.d.total)) y.aviso = 'Ojo: allá el total ' + (isEmpty_(rep.misma.v.total) ? 'está vacío' : 'es ' + contabPesos_(rep.misma.v.total)) + ' y aquí ' + contabPesos_(doc.d.total) + '. Revísalo.';
+    return;
+  }
+  if (rep.parecida && automatico) fail_('CONTAB', 'se parece a ' + rep.parecida.id + ', que ya está en la planilla. Revísalo y envíalo tú');
+  var libre = h.filas.filter(function (g) { return g.vacia; })[0];
+  if (!libre) fail_('CONTAB', 'la hoja ' + doc.hoja + ' está llena (' + h.filas.length + ' filas)');
+  var todo = {}; CONTAB_HOJAS[doc.hoja].forEach(function (c) { todo[c[0]] = isEmpty_(doc.d[c[0]]) ? '' : doc.d[c[0]]; });
+  planes.push(contabPlan_(ctx, doc.hoja, libre, todo, { doc: doc, env: env, y: y, buscar: doc.codigo }, function (g, distintos) {
+    contabAnotar_(ctx, doc, env, { estado: 'Enviado', hoja: doc.hoja, fila_id: g.id, datos: doc.d });
+    y.fila_id = g.id; y.texto = '✓ ' + doc.titulo + ' → ' + g.id + ' (' + doc.hoja + ')' + (cola ? '.' + cola : '');
+    if (distintos.length) y.aviso = 'Quedó distinto ' + distintos.map(function (k) { return CONTAB_NOMBRE_CAMPO[k] || k; }).join(', ') + '. Revisa ' + g.id + '.';
+  }));
+}
+function contabSolo_(d, claves) { var o = {}; claves.forEach(function (k) { o[k] = isEmpty_(d[k]) ? '' : d[k]; }); return o; }
+
+/** Escribe ahora y deja anotado cómo comprobarlo después, leyendo de nuevo la planilla. La fila se busca por código: alguien pudo ordenar la hoja. */
+function contabPlan_(ctx, hoja, fila, valores, o, alGuardar) {
+  var celdas = []; CONTAB_HOJAS[hoja].forEach(function (c, i) { if (c[0] in valores) celdas.push({ col: CONTAB_COL_INI + i, tipo: c[2], v: valores[c[0]] }); });
+  var escribir = function () { ctx.contab.escribir(hoja, fila.n, celdas); };
+  escribir(); fila.vacia = false; Object.keys(valores).forEach(function (k) { fila.v[k] = valores[k]; });
+  return {
+    hoja: hoja, doc: o.doc, env: o.env, y: o.y, despues: o.despues || '', escribir: escribir,
+    comprobar: function (h) {
+      var g = contabPorCodigo_(h, o.buscar, o.anulada === true); if (!g) fail_('CONTAB', 'no quedó escrito en la planilla');
+      var claves = Object.keys(valores), dist = claves.filter(function (k) { return !contabIgual_(h.tipos[k], g.v[k], valores[k]); });
+      if (dist.length && claves.length < CONTAB_HOJAS[hoja].length) fail_('CONTAB', 'la planilla no aceptó el cambio');
+      o.y.ok = true; alGuardar(g, dist);
+    }
+  };
+}
+
+/** Marca un documento para que no se envíe (con motivo), o lo vuelve a dejar pendiente. */
+function contabNoEnviar_(ctx, p) {
+  requireAdmin_(ctx);
+  if (CONTAB_TABLAS.indexOf(p.tabla) < 0) fail_('VALOR_INVALIDO', 'Documento no válido.');
+  var r = mustGet_(ctx, p.tabla, p.id, 'El documento'), env = contabEnvios_(ctx)[r.id];
+  if (p.volver === true) {
+    if (env && env.estado === 'No enviar') sysUpdate_(ctx, 'CONTAB_ENVIOS', env.id, { anulado: true }, 'Se vuelve a enviar');
+    return { data: { estado: '' }, warnings: [] };
+  }
+  if (isEmpty_(p.motivo) || !String(p.motivo).trim()) fail_('REQUERIDO', 'Indica por qué no se envía.');
+  if (env && env.estado !== 'Falló' && env.estado !== 'No enviar') fail_('CONTAB', r.codigo + ' ya está en contabilidad como ' + env.fila_id + '. Si no corresponde, anúlalo en la planilla.');
+  contabAnotar_(ctx, { tabla: p.tabla, id: r.id, codigo: r.codigo }, env, { estado: 'No enviar', hoja: '', fila_id: '', datos: '', mensaje: String(p.motivo).trim().slice(0, 300) });
+  return { data: { estado: 'No enviar' }, warnings: [] };
+}
+
+/** Aviso dentro del gasto o documento. Solo abre la planilla si algo cambió después de enviarlo. */
+function contabEstado_(ctx, p) {
+  requireAdmin_(ctx);
+  if (!ctx.contab || CONTAB_TABLAS.indexOf(p.tabla) < 0) return { data: { conectada: false }, warnings: [] };
+  var doc = contabDoc_(ctx, p.tabla, mustGet_(ctx, p.tabla, p.id, 'El documento')), env = contabEnvios_(ctx)[p.id], o = { conectada: true, texto: '', no_enviar: false, volver: false, revisar: false };
+  if (!env || env.estado === 'Falló' || env.estado === 'No enviar') {
+    var s = contabSituacion_(null, doc, env, contabFechas_(ctx));
+    if (s.tipo === 'enviar') { o.texto = 'Pendiente de enviar a contabilidad.' + (env && env.mensaje ? ' Último intento: ' + env.mensaje.replace(/\.$/, '') + '.' : ''); o.no_enviar = o.revisar = true; }
+    else if (s.tipo === 'falta') { o.texto = 'Para enviarlo a contabilidad falta ' + doc.falta.join(' y ') + '.'; o.no_enviar = true; }
+    else if (s.tipo === 'no_enviar') { o.texto = 'No se envía a contabilidad: ' + String(env.mensaje).replace(/\.$/, '') + '.'; o.volver = true; }
+    return { data: o, warnings: [] };
+  }
+  var antes = {}, igual; try { antes = JSON.parse(env.datos || '{}'); } catch (e) {}
+  igual = doc.vigente ? doc.hoja === env.hoja && Object.keys(doc.d).every(function (k) { return contabIgual_(contabTipos_(doc.hoja)[k], doc.d[k], antes[k]); }) : env.estado === 'Anulado';
+  if (!igual) { try { igual = contabSituacion_(contabLibro_(ctx), doc, env, contabFechas_(ctx)).tipo !== 'cambio'; } catch (e) { if (!(e && e.name === 'AppError')) throw e; } }
+  o.texto = 'En contabilidad: ' + env.fila_id + (env.hoja ? ' (' + env.hoja + ')' : '') + '.' + (igual ? '' : ' Cambió después de enviarse.'); o.revisar = !igual;
+  return { data: o, warnings: [] };
+}
+
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_registrar_pago', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar', 'cierre_guardar', 'valor_hora_fijar', 'ingreso_guardar', 'ingreso_fotos'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_registrar_pago', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar', 'cierre_guardar', 'valor_hora_fijar', 'ingreso_guardar', 'ingreso_fotos', 'contab_enviar', 'contab_no_enviar'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -8251,7 +8694,8 @@ function handleInner_(ctx, action, p) {
           valor_hora: isAdmin_(ctx) ? (tarifaVigente_(ctx, ctx.user.id, '', today_(ctx)) || {}).valor_hora || '' : '',
           trabajos: vistaMisTrabajos_(ctx, {}).data,
           resumen: vistaResumen_(ctx, {}).data,
-          recordatorios: recordatoriosPendientes_(ctx)
+          recordatorios: recordatoriosPendientes_(ctx),
+          contabilidad: isAdmin_(ctx) && !!ctx.contab // 1.56: muestra el botón solo si hay planilla conectada
         }, warnings: []
       };
     case 'listas': return { data: listasActivas_(ctx), warnings: [] };
@@ -8296,6 +8740,10 @@ function handleInner_(ctx, action, p) {
     case 'ingreso_datos': return ingresoDatos_(ctx, p); // 1.55
     case 'ingreso_guardar': return ingresoGuardar_(ctx, p); // 1.55
     case 'ingreso_fotos': return ingresoFotosAgregar_(ctx, p); // 1.55
+    case 'contab_revisar': return contabRevisar_(ctx); // 1.56
+    case 'contab_estado': return contabEstado_(ctx, p); // 1.56
+    case 'contab_enviar': return contabEnviar_(ctx, p); // 1.56
+    case 'contab_no_enviar': return contabNoEnviar_(ctx, p); // 1.56
     case 'limpieza': return vistaLimpieza_(ctx, p);
     case 'limpieza_lote': return limpiezaLote_(ctx, p);
     case 'presupuestos': return vistaPresupuestos_(ctx, p);
@@ -8475,6 +8923,22 @@ PublicoMemory.prototype.publicacionesRetirar = function (recursoId, tipo) {
   this.PUBLICACIONES.forEach(function (x) { if (x.recurso_id === recursoId && x.tipo === tipo) { x.contenido = ''; x.huella_contenido = ''; x.retirada = true; } });
 };
 
+// 1.56: planilla de contabilidad en memoria (pruebas y modo demo). Misma interfaz que ContabSheet (Store.gs).
+function ContabMemory(filas) {
+  this.hojas = {}; var self = this, letra = { 'Ventas': 'V', 'Compras': 'C', 'Honorarios': 'H', 'Sin documento': 'S' };
+  Object.keys(CONTAB_HOJAS).forEach(function (n) {
+    var h = self.hojas[n] = { encabezados: ['ID', 'Aviso', 'Mes'].concat(CONTAB_HOJAS[n].map(function (c) { return c[1]; })), filas: [] };
+    for (var i = 1; i <= (filas || 30); i++) h.filas.push([letra[n] + '-' + ('000' + i).slice(-4), '', ''].concat(CONTAB_HOJAS[n].map(function () { return ''; })));
+  });
+}
+ContabMemory.prototype.url = function () { return ''; };
+ContabMemory.prototype.leer = function (n) { var h = this.hojas[n]; return h ? { encabezados: h.encabezados.slice(), filas: h.filas.map(function (f, i) { return { n: CONTAB_FILA_CAB + 1 + i, v: f.slice() }; }) } : null; };
+ContabMemory.prototype.escribir = function (n, fila, celdas) { var f = this.hojas[n].filas[fila - CONTAB_FILA_CAB - 1]; celdas.forEach(function (c) { f[c.col - 1] = c.v; }); };
+ContabMemory.prototype.confirmar = function () {};
+/** Una fila como objeto { clave: valor }, y escribir a mano (para pruebas y ejemplos). */
+ContabMemory.prototype.fila = function (n, id) { var f = this.hojas[n].filas.filter(function (x) { return x[0] === id; })[0], o = {}; CONTAB_HOJAS[n].forEach(function (c, i) { o[c[0]] = f[CONTAB_COL_INI - 1 + i]; }); return o; };
+ContabMemory.prototype.aMano = function (n, id, v) { var f = this.hojas[n].filas.filter(function (x) { return x[0] === id; })[0]; CONTAB_HOJAS[n].forEach(function (c, i) { if (c[0] in v) f[CONTAB_COL_INI - 1 + i] = v[c[0]]; }); };
+
 </script>
 <script>
 (function(){
@@ -8503,7 +8967,7 @@ function toast(msg, kind){
  * (y no se puede tocar dos veces). Al reactivarse vuelve su texto. Vale para todos los botones .btn de la app. */
 function verboOcupado(txt){
   var t = String(txt || '').trim(), m = /^(\S+)/.exec(t), v = m ? m[1].toLowerCase() : '';
-  var mapa = { crear:'Creando…', guardar:'Guardando…', aplicar:'Aplicando…', enviar:'Enviando…', subir:'Subiendo…', borrar:'Borrando…', eliminar:'Eliminando…', anular:'Anulando…', cerrar:'Cerrando…', registrar:'Registrando…', agregar:'Agregando…', confirmar:'Confirmando…', publicar:'Publicando…', revocar:'Revocando…', iniciar:'Iniciando…', terminar:'Terminando…', pausar:'Pausando…', marcar:'Marcando…', validar:'Revisando…', revisar:'Revisando…', descartar:'Descartando…', convertir:'Convirtiendo…', asignar:'Asignando…', cambiar:'Cambiando…', copiar:'Copiando…', generar:'Generando…' };
+  var mapa = { crear:'Creando…', guardar:'Guardando…', aplicar:'Aplicando…', enviar:'Enviando…', subir:'Subiendo…', borrar:'Borrando…', eliminar:'Eliminando…', anular:'Anulando…', cerrar:'Cerrando…', registrar:'Registrando…', agregar:'Agregando…', confirmar:'Confirmando…', publicar:'Publicando…', revocar:'Revocando…', iniciar:'Iniciando…', terminar:'Terminando…', pausar:'Pausando…', marcar:'Marcando…', validar:'Revisando…', revisar:'Revisando…', descartar:'Descartando…', convertir:'Convirtiendo…', asignar:'Asignando…', cambiar:'Cambiando…', copiar:'Copiando…', generar:'Generando…', actualizar:'Actualizando…', pasar:'Pasando…', dejar:'Guardando…', volver:'Guardando…' };
   return mapa[v] || 'Procesando…';
 }
 var ULTIMO_CLIC = { b: null, f: 0 };
@@ -11353,7 +11817,7 @@ function renderDatos(){
   $('main').innerHTML = '<h2 class="section-title">Datos</h2><div class="block"><div class="row2"><label class="f"><span>Tabla</span><select class="i" id="dtTabla">' + opts + '</select></label>' +
     '<label class="f"><span>Cliente</span><select class="i" id="dtCliente"><option value="">Todos</option></select></label></div>' +
     '<div class="inline" style="flex-wrap:wrap"><button class="btn go" data-act="pq-abrir">Cargar desde IA</button><button class="btn" data-act="dt-nuevo">Nuevo registro</button><button class="btn ghost" data-act="cat-abrir">Catálogo y precios</button><button class="btn ghost" data-act="sv-abrir">Servicios y precios</button><button class="btn ghost" data-act="dt-control">Control económico</button><button class="btn ghost" data-act="dt-stock">Stock</button><button class="btn ghost" data-act="dt-integridad">Revisar integridad</button></div>' +
-    '<div class="inline" style="flex-wrap:wrap;margin-top:8px"><button class="btn ghost" data-act="cp-nuevas">Capturas nuevas</button><button class="btn ghost" data-act="ga-mes">Gastos del mes</button><button class="btn ghost" data-act="fa-ver">Cuentas con mamá</button><button class="btn ghost" data-act="velocidad">Velocidad</button><button class="btn ghost" data-act="reloj-ver">EG Reloj</button><button class="btn ghost" data-act="pl-abrir">Descartar pendientes</button><button class="btn ghost" data-act="lz-abrir">🧹 Limpieza rápida</button></div></div><div id="dtLista" class="empty">Cargando…</div>';
+    '<div class="inline" style="flex-wrap:wrap;margin-top:8px"><button class="btn ghost" data-act="cp-nuevas">Capturas nuevas</button><button class="btn ghost" data-act="ga-mes">Gastos del mes</button>' + (S.inicio.contabilidad ? '<button class="btn ghost" data-act="ctb-ver">🧾 Contabilidad</button>' : '') + '<button class="btn ghost" data-act="fa-ver">Cuentas con mamá</button><button class="btn ghost" data-act="velocidad">Velocidad</button><button class="btn ghost" data-act="reloj-ver">EG Reloj</button><button class="btn ghost" data-act="pl-abrir">Descartar pendientes</button><button class="btn ghost" data-act="lz-abrir">🧹 Limpieza rápida</button></div></div><div id="dtLista" class="empty">Cargando…</div>';
   $('dtTabla').addEventListener('change', function(){ D.tabla = this.value; cargarDatos(); });
   $('dtCliente').addEventListener('change', function(){ D.cliente = this.value; cargarDatos(); });
   D.refs = {};
@@ -11401,7 +11865,8 @@ function abrirFormulario(fila){
     var cols = ct.columnas.filter(function(c){ return !c.calc && !(t === 'CONTACTOS' && (c.k === 'telefono' || c.k === 'correo') && !(fila && fila[c.k])); });
     var refTabs = cols.filter(function(c){ return c.t === 'ref'; }).map(function(c){ return c.ref; });
     return Promise.all(refTabs.map(refsDe)).then(function(){
-      var h = '<p style="margin-top:0;color:var(--acero)">' + esc(ct.descripcion) + '</p>';
+      var h = '<p style="margin-top:0;color:var(--acero)">' + esc(ct.descripcion) + '</p>', conCtb = fila && S.inicio.contabilidad && (t === 'GASTOS' || t === 'DOC_VENTA');
+      if (conCtb) h += '<div id="ctbDoc"></div>'; // 1.56
       h += cols.map(function(c){
         var val = fila ? fila[c.k] : (c.k === 'cliente_id' ? D.cliente : undefined);
         var rr = c.t === 'ref' ? D.refs[c.ref].filter(function(r){ return !D.cliente || c.ref === 'CLIENTES' || !('cliente_id' in r) || r.cliente_id === D.cliente; }) : null;
@@ -11423,6 +11888,7 @@ function abrirFormulario(fila){
       h += '</div>';
       abrirHoja((fila ? 'Editar ' : 'Nuevo · ') + (fila ? etiqueta(fila) : NOMBRES[t]), h);
       D.formCols = cols; D.formFila = fila;
+      if (conCtb) ctbDocVer(t, fila.id);
     });
   }).catch(function(){});
 }
@@ -12011,6 +12477,114 @@ function mostrarGastos(mes){
     abrirHoja('Gastos del taller · ' + d.mes, h);
   }).catch(function(){});
 }
+/* ───── 1.56: enviar ventas y gastos a la planilla de contabilidad (otro archivo). No cambia cobros, pagos ni saldos. ───── */
+var CTB = null; // { d: lo que dijo el servidor, sel: { id: true }, op, opDe, res, ocupado }
+function ctbNuevaOp(que){ if (CTB.opDe !== que) { CTB.op = opId(); CTB.opDe = que; } return CTB.op; } // la misma orden repetida va con el mismo op_id
+function ctbAbrir(){
+  CTB = { d: null, sel: {} };
+  abrirHoja('Contabilidad', '<div class="empty">Leyendo la planilla de contabilidad…</div>', null, true);
+  return ctbCargar(CTB, HOJA_N);
+}
+function ctbCargar(yo, hoja){
+  return call('contab_revisar', {}).then(function(r){
+    if (HOJA_N !== hoja || CTB !== yo) return;
+    yo.d = r.data; yo.sel = {}; yo.res = null; var n = 0;
+    yo.d.enviar.forEach(function(x){ if (x.marcar && !x.bloqueado && n < yo.d.maximo) { yo.sel[x.id] = true; n++; } });
+    ctbPintar(); $('sheet').scrollTop = 0;
+  }).catch(function(e){
+    if (HOJA_N !== hoja || CTB !== yo) return;
+    $('sheetBody').innerHTML = '<div class="empty">' + esc(e.message || 'No se pudo leer.') + '</div><div class="inline" style="margin-top:12px"><button class="btn" data-act="ctb-ver">Reintentar</button></div>';
+  });
+}
+function ctbLinea(x, medio, extra){
+  return '<div class="b"><div class="t">' + esc(x.titulo) + '</div><div class="s">' + esc([x.fecha || 'sin fecha', x.sub].filter(Boolean).join(' · ')) + '</div>' + medio + (extra || '') + '</div><div class="m">' + (x.monto === '' ? '' : esc(pesos(x.monto))) + '</div>';
+}
+function ctbElegidos(){ return CTB.d.enviar.filter(function(x){ return CTB.sel[x.id]; }); }
+function ctbPintar(){
+  var d = CTB.d, h = '<div class="inline" style="flex-wrap:wrap;justify-content:space-between"><span class="s">Ventas desde el ' + esc(d.desde_ventas) + ' · Gastos desde el ' + esc(d.desde_gastos) + '</span>' + (d.url ? '<a class="btn ghost" href="' + esc(d.url) + '" target="_blank" rel="noopener">Abrir planilla</a>' : '') + '</div>';
+  var titulo = function(txt, l, al){ return '<div class="inline" style="justify-content:space-between;margin:18px 0 8px"><h3 class="section-title" style="font-size:19px;margin:0">' + txt + ' (' + l.length + ')</h3>' + (al || '') + '</div>'; }, boton = function(act, x, txt, cl){ return '<button class="btn ' + (cl || 'ghost') + '" type="button" data-act="' + act + '" data-id="' + esc(x.id) + '" data-t="' + x.tabla + '">' + esc(txt) + '</button>'; };
+  if (d.automatico) h += '<p class="s" style="margin:8px 0 0">Lo pendiente también se envía solo, cada 10 minutos.</p>';
+  if (d.problemas.length) h += '<div class="block" role="alert" style="margin-top:12px;border-color:#E5A3A3;background:#FBEAEA"><b>Hay que revisar la planilla</b><ul style="margin:6px 0 0;padding-left:18px">' + d.problemas.map(function(p){ return '<li>' + esc(p) + '</li>'; }).join('') + '</ul></div>';
+  h += titulo('Para enviar', d.enviar, d.enviar.length > 1 ? '<button class="btn ghost" type="button" data-act="ctb-todos" id="ctbTodos"></button>' : '');
+  h += d.enviar.length ? '<div class="list">' + d.enviar.map(function(x){
+    var va = '<div class="s">va a ' + esc(x.hoja) + (x.avisos.length ? ' · ' + esc(x.avisos.join(' · ')) : '') + '</div>', ch = '';
+    if (x.ya) ch += '<span class="chip ok">Ya está allá como ' + esc(x.ya) + ': no se repite</span>';
+    if (x.parecida) ch += '<span class="chip warn">Se parece a ' + esc(x.parecida) + ', que ya está allá. Míralo antes de marcarlo</span>';
+    if (x.error) ch += '<span class="chip bad">Último intento: ' + esc(x.error) + '</span>';
+    return '<label class="ctbF"><input type="checkbox" class="ctbC" data-id="' + esc(x.id) + '"' + (x.bloqueado ? ' disabled' : '') + '>' + ctbLinea(x, va, ch ? '<div class="chips">' + ch + '</div>' : '') + '</label>';
+  }).join('') + '</div>' : '<div class="empty">Nada por enviar: está todo al día.</div>';
+  if (d.faltan.length) h += titulo('Les falta algo', d.faltan) + '<div class="list">' + d.faltan.map(function(x){ return '<div class="ctbF">' + ctbLinea(x, '<div class="s" style="color:var(--freno)">' + esc(x.falta) + '</div>', '<div class="a">' + boton('ctb-corregir', x, 'Corregir', '') + boton('ctb-noenviar', x, 'No enviar este') + '</div>') + '</div>'; }).join('') + '</div>';
+  if (d.cambiaron.length) h += titulo('Cambiaron después de enviarse', d.cambiaron) + '<div class="list">' + d.cambiaron.map(function(x){
+    var que = { actualizar: 'Actualizar ' + x.fila_id, anular: 'Dejar Anulado ' + x.fila_id, reenviar: 'Enviar de nuevo', mover: 'Pasar a ' + x.hoja }[x.puede];
+    return '<div class="ctbF">' + ctbLinea(x, '<div style="margin-top:4px">' + esc(x.texto) + '</div><div class="s">' + esc((x.fila_id ? 'Allá es ' + x.fila_id + ' de ' + x.hoja_actual + '. ' : '') + x.porque) + '</div>', '<div class="a">' + (que ? '<button class="btn" type="button" data-act="ctb-accion" data-id="' + esc(x.id) + '" data-que="' + x.puede + '">' + esc(que) + '</button>' : '') + '<button class="btn ghost" type="button" data-act="ctb-accion" data-id="' + esc(x.id) + '" data-que="dejar">Dejar como está</button>' + boton('ctb-corregir', x, 'Ver') + '</div>') + '</div>';
+  }).join('') + '</div>';
+  if (d.no_enviar.length) h += '<details style="margin-top:18px"><summary style="cursor:pointer;padding:8px 0">Marcados "No enviar" (' + d.no_enviar.length + ')</summary><div class="list">' + d.no_enviar.map(function(x){ return '<div class="ctbF">' + ctbLinea(x, '<div class="s">' + esc(x.motivo) + '</div>', '<div class="a">' + boton('ctb-volver', x, 'Volver a pendientes') + '</div>') + '</div>'; }).join('') + '</div></details>';
+  if (d.enviar.length) h += '<div id="ctbPie"><button class="btn big go" type="button" data-act="ctb-enviar" id="ctbEnviar"></button></div>';
+  $('sheetBody').innerHTML = h;
+  Array.prototype.forEach.call(document.querySelectorAll('.ctbC'), function(c){ c.addEventListener('change', function(){
+    if (c.checked && ctbElegidos().length >= d.maximo) { c.checked = false; toast('Van hasta ' + d.maximo + ' por vez. Envía estos y sigue con los demás.', 'warn'); return; }
+    if (c.checked) CTB.sel[c.getAttribute('data-id')] = true; else delete CTB.sel[c.getAttribute('data-id')];
+    ctbMarcas();
+  }); });
+  ctbMarcas();
+}
+function ctbMarcas(){
+  var n = ctbElegidos().length, b = $('ctbEnviar'), m = $('ctbTodos');
+  Array.prototype.forEach.call(document.querySelectorAll('.ctbC'), function(c){ c.checked = !!CTB.sel[c.getAttribute('data-id')]; });
+  if (b && !b.classList.contains('ocupado')) { b.textContent = n ? 'Enviar ' + n + ' a contabilidad' : 'Marca lo que quieras enviar'; b.disabled = !n; }
+  if (m) m.textContent = n ? 'Desmarcar todos' : CTB.d.enviar.length > CTB.d.maximo ? 'Marcar ' + CTB.d.maximo : 'Marcar todos';
+}
+function ctbMandar(docs, el){
+  if (CTB.ocupado) return;
+  var yo = CTB, hoja = HOJA_N; yo.ocupado = true; el.disabled = true;
+  return call('contab_enviar', { docs: docs, op_id: ctbNuevaOp(JSON.stringify(docs)) }).then(function(r){
+    yo.ocupado = false; yo.opDe = ''; var d = r.data;
+    if (HOJA_N !== hoja || CTB !== yo) { toast(d.fallas ? d.fallas + ' documento(s) no se guardaron en contabilidad. Ábrela para ver por qué.' : 'Contabilidad: ' + d.guardados + ' listo(s).', d.fallas ? 'err' : ''); return; }
+    ctbResultado(d);
+  }).catch(function(){ yo.ocupado = false; if (el.isConnected) el.disabled = false; });
+}
+function ctbResultado(d){
+  var h = '<div class="list">' + d.resultados.map(function(x){
+    return '<div class="ctbF" style="border-left:5px solid ' + (!x.ok ? 'var(--freno)' : x.aviso ? '#E9C46A' : 'var(--ok)') + '"><div class="b">' + esc(x.texto) + (x.aviso ? '<div class="s" style="color:#7A5200">⚠ ' + esc(x.aviso) + '</div>' : '') + '</div></div>';
+  }).join('') + '</div>' + (d.fallas ? '<p class="s">Lo que no se guardó sigue en "Para enviar". Puedes intentarlo de nuevo sin riesgo de repetirlo.</p>' : '');
+  h += '<div class="inline" style="margin-top:14px;flex-wrap:wrap"><button class="btn" type="button" data-act="ctb-ver">Volver a la lista</button>' + (CTB.d.url ? '<a class="btn ghost" href="' + esc(CTB.d.url) + '" target="_blank" rel="noopener">Abrir planilla</a>' : '') + '</div>';
+  $('sheetTitle').textContent = d.fallas ? d.fallas + ' de ' + d.resultados.length + ' no se guardó' : 'Contabilidad: listo'; $('sheetBody').innerHTML = h; $('sheet').scrollTop = 0; $('sheetTitle').focus({ preventScroll: true });
+}
+function ctbPideMotivo(){ return pedirDato('¿Por qué no se envía?', 'Queda anotado y se puede deshacer.', { valida: function(v){ return v.trim() ? '' : 'Escribe el motivo.'; } }, 'No enviar'); }
+function ctbClic(a, id, el){
+  if (a === 'ctb-ver') { ctbAbrir(); return; }
+  var tabla = el.getAttribute('data-t');
+  if (a === 'ctb-doc-no') { ctbPideMotivo().then(function(m){ if (m === null) return; el.disabled = true; return call('contab_no_enviar', { tabla: tabla, id: id, motivo: m.trim(), op_id: opId() }).then(function(){ ctbDocVer(tabla, id); }); }).catch(function(){ el.disabled = false; }); return; }
+  if (a === 'ctb-doc-volver') { el.disabled = true; call('contab_no_enviar', { tabla: tabla, id: id, volver: true, op_id: opId() }).then(function(){ ctbDocVer(tabla, id); }).catch(function(){ el.disabled = false; }); return; }
+  if (!CTB || !CTB.d || CTB.ocupado) return;
+  var yo = CTB, hoja = HOJA_N, de = function(){ return yo.d.enviar.concat(yo.d.faltan, yo.d.cambiaron, yo.d.no_enviar).filter(function(x){ return x.id === id; })[0]; };
+  if (a === 'ctb-todos') {
+    if (ctbElegidos().length) yo.sel = {}; else yo.d.enviar.filter(function(x){ return !x.bloqueado && !x.parecida; }).slice(0, yo.d.maximo).forEach(function(x){ yo.sel[x.id] = true; });
+    if (yo.d.enviar.some(function(x){ return x.parecida; }) && ctbElegidos().length) toast('Los que se parecen a algo que ya está allá se marcan de a uno.', 'warn');
+    ctbMarcas(); return;
+  }
+  if (a === 'ctb-enviar') { var l = ctbElegidos(); if (l.length) ctbMandar(l.map(function(x){ return { tabla: x.tabla, id: x.id }; }), el); return; }
+  if (a === 'ctb-corregir') { irATabla(tabla, id); return; }
+  if (a === 'ctb-noenviar') { ctbPideMotivo().then(function(m){ if (m === null) return; el.disabled = true; return call('contab_no_enviar', { tabla: tabla, id: id, motivo: m.trim(), op_id: opId() }).then(function(){ return ctbCargar(yo, hoja); }); }).catch(function(){ el.disabled = false; }); return; }
+  if (a === 'ctb-volver') { el.disabled = true; call('contab_no_enviar', { tabla: tabla, id: id, volver: true, op_id: opId() }).then(function(){ return ctbCargar(yo, hoja); }).catch(function(){ el.disabled = false; }); return; }
+  if (a === 'ctb-accion') {
+    var x = de(), que = el.getAttribute('data-que'), mandar = function(){ ctbMandar([{ tabla: x.tabla, id: x.id, accion: que }], el); };
+    if (que === 'actualizar' || que === 'reenviar') { mandar(); return; }
+    var p = que === 'anular' ? ['¿Dejar ' + x.fila_id + ' como Anulado?', 'La fila no se borra: queda en la planilla con Estado = Anulado y deja de sumar.' + (/nota de crédito/.test(x.texto) ? '\n\nSi anulaste la factura con una nota de crédito, cancela: déjala vigente y envía la nota.' : ''), 'Dejar Anulado'] :
+      que === 'mover' ? ['¿Pasar ' + x.titulo + ' a ' + x.hoja + '?', x.hoja_actual === 'Sin documento' ? 'Se escribe en ' + x.hoja + '. La fila ' + x.fila_id + ' de Sin documento sigue ahí: anota en ella con qué quedó respaldada.' : 'Se escribe en ' + x.hoja + ' y la fila ' + x.fila_id + ' de ' + x.hoja_actual + ' queda Anulado.', 'Pasar'] :
+      ['¿Dejar la planilla como está?', 'No se cambia nada allá y deja de avisar por esto. Hazlo si ya lo arreglaste tú o si no corresponde cambiarlo.', 'Dejar como está'];
+    preguntar(p[0], p[1], { si: p[2] }).then(function(si){ if (si && HOJA_N === hoja && CTB === yo) mandar(); });
+  }
+}
+/** Aviso dentro del gasto o documento de venta. */
+function ctbDocVer(tabla, id){
+  var hoja = HOJA_N;
+  return api('contab_estado', { tabla: tabla, id: id }).then(function(r){
+    var c = $('ctbDoc'); if (!c || HOJA_N !== hoja || !r || !r.ok || !r.data.texto) return; var d = r.data;
+    c.innerHTML = '<div class="block"><div>🧾 ' + esc(d.texto) + '</div>' + (d.revisar || d.no_enviar || d.volver ? '<div class="inline" style="flex-wrap:wrap;margin-top:8px">' + (d.revisar ? '<button class="btn ghost" type="button" data-act="ctb-ver">Ver en Contabilidad</button>' : '') +
+      (d.no_enviar ? '<button class="btn ghost" type="button" data-act="ctb-doc-no" data-t="' + tabla + '" data-id="' + esc(id) + '">No enviar este</button>' : '') + (d.volver ? '<button class="btn ghost" type="button" data-act="ctb-doc-volver" data-t="' + tabla + '" data-id="' + esc(id) + '">Volver a pendientes</button>' : '') + '</div>' : '') + '</div>';
+  });
+}
 var FA_CORTE = 0, FA_DATOS = null;
 function mostrarFamilia(){
   call('familia_resumen', {}).then(function(r){
@@ -12409,6 +12983,7 @@ document.addEventListener('click', function(ev){
     call('editar', { tabla: 'CAPTURAS', id: id, version: Number(el.getAttribute('data-v')), cambios: { estado: 'Descartada' }, op_id: opId() }).then(function(){ toast('Captura descartada.'); mostrarCapturas(); }).catch(function(){});
   }
   else if (a === 'ga-mes') mostrarGastos();
+  else if (a.indexOf('ctb-') === 0) ctbClic(a, id, el); // 1.56
   else if (a === 'ga-ver') mostrarGastos($('gaMes') ? $('gaMes').value : '');
   else if (a === 'ga-nuevo') { D.tabla = 'GASTOS'; cerrarHoja(); renderDatos(); abrirFormulario(null); }
   else if (a === 'fa-ver') { FA_CORTE = 0; mostrarFamilia(); }
@@ -12509,7 +13084,8 @@ $('who').addEventListener('click', function(){ if (DEMO){ S.inicio = null; rende
 
 /* ───── modo demostración: misma lógica de negocio que el servidor, datos ficticios en memoria ───── */
 var demoPublico = typeof PublicoMemory === 'function' ? new PublicoMemory() : null;
-var demoCfg = { administracion_ve_pago_trabajadores: 'No', publico_url_base: 'https://eisengarage-clientes.github.io/historial/', iva_pct: '19' };
+var demoCfg = { administracion_ve_pago_trabajadores: 'No', publico_url_base: 'https://eisengarage-clientes.github.io/historial/', iva_pct: '19', contab_planilla_id: 'demo', contab_desde_ventas: '2026-01-01', contab_desde_gastos: '2026-01-01', contab_automatico: 'No' };
+var demoContab = typeof ContabMemory === 'function' ? new ContabMemory(60) : null; // 1.56: planilla de contabilidad inventada
 var DemoApi = (function(){
   if (!DEMO || typeof handle_ !== 'function') return { call: function(){ return { ok:false, error:{ code:'DEMO', message:'Modo demo no disponible.' } }; }, login: function(){} };
   var store = new MemoryStore();
@@ -12570,12 +13146,23 @@ var DemoApi = (function(){
   function iso(d, h){ return new Date(Date.UTC(y, m, d, h, 0)).toISOString(); }
   try { H(vic, 'sesion_posterior', { trabajo_id:t1.id, usuario_id:juan.id, actividad:'Desarme', inicio: iso(1, 12), fin: iso(1, 15) }); } catch (e) {}
   try { H(vic, 'sesion_posterior', { trabajo_id:t1.id, usuario_id:vic.id, actividad:'Diagnóstico', duracion_min:45, fecha: iso(1, 12).slice(0, 10), precision:'Estimada' }); } catch (e) {}
+  if (demoContab) { // 1.56: ventas y gastos inventados
+    var pv3 = H(vic, 'crear', { tabla:'PROVEEDORES', datos:{ nombre:'Ferretería Demo', rut:'76.543.210-3' } });
+    var dv = function(o){ return H(vic, 'crear', { tabla:'DOC_VENTA', datos:Object.assign({ cliente_id:c1.id, fecha:isoD(6), estado:'Emitido' }, o) }); }, ga = function(o){ return H(vic, 'crear', { tabla:'GASTOS', datos:Object.assign({ fecha:isoD(5), categoria:'Insumos', documento:'Factura', pagado_con:'Cuenta empresa' }, o) }); };
+    dv({ tipo:'Factura', folio:'24', neto:100000, iva:19000, total:119000 }); dv({ tipo:'Boleta', folio:'31', fecha:isoD(4), total:35000 }); dv({ tipo:'Boleta', fecha:isoD(3), total:20000 });
+    ga({ descripcion:'Guantes y desengrasante', documento_numero:'8812', proveedor_id:pv3.id, total:71420 }); ga({ descripcion:'Filtros', categoria:'Repuestos para stock', documento_numero:'501', proveedor_texto:'Repuestos sin RUT', total:47600 });
+    ga({ descripcion:'Vulcanización', documento:'Sin documento', proveedor_texto:'Vulcanización del pueblo', fecha:isoD(2), total:15000 });
+    demoContab.aMano('Ventas', 'V-0001', { fecha:isoD(4), tipo:'Boleta', folio:31, total:35000 }); // ya escrita a mano
+    var gaV = ga({ descripcion:'Lubricante', documento:'Boleta', documento_numero:'77', total:20000 });
+    handle_({ store: store, user: vic, config: demoCfg, contab: demoContab }, 'contab_enviar', { op_id: opId(), docs:[{ tabla:'GASTOS', id:gaV.id }] });
+    H(vic, 'editar', { tabla:'GASTOS', id:gaV.id, version:gaV.version, cambios:{ total:22000 }, motivo:'Estaba mal digitado', fuente:'boleta' });
+  }
   return {
     login: function(correo){ user = store.list('USUARIOS').filter(function(u){ return u.correo === correo; })[0]; },
     call: function(action, p){
       try {
         if (action === 'subir_foto') return { ok:true, data:{ url:'https://drive.google.com/file/d/foto-de-demostracion-' + opId() + '/view' }, warnings:[] };
-        var r = handle_({ store: store, user: user, config: demoCfg, publico: demoPublico }, action, p);
+        var r = handle_({ store: store, user: user, config: demoCfg, publico: demoPublico, contab: demoContab }, action, p);
         return { ok:true, data: JSON.parse(JSON.stringify(r.data)), warnings: r.warnings || [], duplicate: !!r.duplicate };
       } catch (e) { return { ok:false, error:{ code: e.code || 'INTERNO', message: e.message } }; }
     }
