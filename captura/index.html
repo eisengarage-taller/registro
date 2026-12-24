@@ -34,7 +34,7 @@ h2{font:600 18px/1.2 'Barlow Condensed',sans-serif;letter-spacing:.03em;text-tra
 .tile.rec svg{stroke:#fff}
 .card{background:var(--chapa);border:1px solid var(--linea);border-radius:var(--radio);padding:14px;margin-top:12px}
 label{display:block;font-size:14px;color:var(--acero);margin:10px 0 4px}
-input[type=text],input[type=url],textarea{width:100%;font:16px Barlow,sans-serif;border:1px solid var(--linea);border-radius:8px;padding:10px;background:#fff;color:var(--asfalto)}
+input[type=text],input[type=url],input[type=date],textarea{width:100%;font:16px Barlow,sans-serif;border:1px solid var(--linea);border-radius:8px;padding:10px;background:#fff;color:var(--asfalto)}
 textarea{min-height:110px;resize:vertical}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:8px;padding:12px 18px;font:600 16px Barlow,sans-serif;cursor:pointer;background:var(--asfalto);color:#fff;text-decoration:none}
 .btn.go{background:var(--senal);color:var(--asfalto)}
@@ -56,6 +56,10 @@ textarea{min-height:110px;resize:vertical}
 .seg button.on{background:var(--asfalto);color:#fff;border-color:var(--asfalto)}
 .dos{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 select{width:100%;font:16px Barlow,sans-serif;border:1px solid var(--linea);border-radius:8px;padding:10px;background:#fff;color:var(--asfalto)}
+.pend{display:block;width:100%;text-align:left;border:1px solid var(--linea);background:#fff;border-radius:8px;padding:9px 12px;margin-top:6px;font:15px Barlow,sans-serif;color:var(--asfalto);cursor:pointer}
+.pend.on{border:2px solid var(--asfalto)}
+.pend.calza{border-color:#A7D3B5;background:#EAF6EE}
+.ayuda{color:var(--acero);font-size:13px;margin:4px 0 0}
 .empty{color:var(--acero);background:var(--chapa);border:1px dashed var(--linea);border-radius:var(--radio);padding:16px}
 .aviso{background:#FFF6DD;border:1px solid #E9C46A;border-radius:var(--radio);padding:12px 14px;margin-top:12px}
 .toast{position:fixed;left:16px;right:16px;bottom:calc(16px + env(safe-area-inset-bottom,0px));max-width:560px;margin:0 auto;background:var(--asfalto);color:#fff;border-radius:10px;padding:12px 14px;opacity:0;transform:translateY(10px);transition:.2s;pointer-events:none;z-index:30}
@@ -225,7 +229,8 @@ function procesarItem(item) {
         if (a && i === 0 && item.tipo === 'Nota' && !item.tipoDoc) c.tipo = tipoDe(a.mime);
         // Destino para todas las partes; montos solo en la primera (un mismo documento no se cuenta dos veces).
         var ex = item.extra || {};
-        Object.keys(ex).forEach(function (k) { if (i === 0 || k === 'destino' || k === 'cliente_id') c[k] = ex[k]; });
+        // 1.53: quién pagó y por qué también van solo en la primera: un comprobante de dos fotos es un solo pago.
+        Object.keys(ex).forEach(function (k) { if (i === 0 || EN_TODAS.indexOf(k) >= 0) c[k] = ex[k]; });
         if (i > 0 && ex.destino === 'Personal') c.destino = 'Por definir';
         return api('captura_crear', { captura: c, archivo_id: a ? a.drive_id : '', op_id: item.id + '#' + i });
       }).then(function (r) {
@@ -292,6 +297,78 @@ function pintar() {
   pintarListas();
 }
 
+/* 1.53: cada documento pregunta lo suyo. Todo opcional: sin contestar nada, se guarda igual. */
+var EN_TODAS = ['destino', 'cliente_id', 'equipo_id', 'trabajo_id', 'fecha_doc', 'contraparte', 'folio'];
+var PAGO_RECIBIDO = 'El cliente me pagó';
+var MOVIMIENTOS = [
+  { v: PAGO_RECIBIDO, motivos: ['Cotización aprobada', 'Trabajo terminado', 'Abono o anticipo', 'Repuestos por encargo', 'Saldo pendiente', 'No sé'], destino: 'Cliente', quien: '¿Quién transfirió? (si no fue el mismo cliente)' },
+  { v: 'Yo pagué', motivos: ['Repuestos para un cliente', 'Gasto del taller', 'Servicio externo', 'Otro'], quien: '¿A quién le pagaste?' },
+  { v: 'Le devolví al cliente', motivos: [], destino: 'Cliente' },
+  { v: 'Me devolvió el proveedor', motivos: [], quien: 'Proveedor' }
+];
+var DESTINO_MOTIVO = { 'Repuestos para un cliente': 'Cliente', 'Gasto del taller': 'Taller' };
+var CAMPOS_DOC = {
+  'Transferencia': { fecha: 'Fecha del pago', monto: 'Monto' },
+  'Factura recibida': { quien: 'Proveedor', folio: 'Folio', fecha: 'Fecha de la factura', monto: 'Total con IVA' },
+  'Factura emitida': { folio: 'Folio', fecha: 'Fecha de la factura', monto: 'Total con IVA' },
+  'Cotización recibida': { quien: 'Proveedor', folio: 'N° de cotización', fecha: 'Fecha', monto: 'Total' }
+};
+function movActual() { return F.tipoDoc === 'Transferencia' && F.destino !== 'Personal' ? MOVIMIENTOS.filter(function (m) { return m.v === F.movimiento; })[0] || null : null; }
+/** Destino que se deduce de lo contestado ('' = hay que preguntarlo). */
+function destinoFijo() { var m = movActual(); return m ? m.destino || DESTINO_MOTIVO[F.motivo] || '' : ''; }
+function destinoDe() { return destinoFijo() || F.destino || ''; }
+function camposDoc() {
+  var c = F.destino === 'Personal' ? null : CAMPOS_DOC[F.tipoDoc || ''], m = movActual(); if (!c) return null;
+  return { quien: m ? m.quien || '' : c.quien || '', folio: c.folio || '', fecha: c.fecha, monto: c.monto };
+}
+function chips(lista, actual, accion) { return '<div class="seg">' + lista.map(function (x) { return '<button type="button" data-a="' + accion + '" data-v="' + esc(x) + '" aria-pressed="' + (actual === x) + '" class="' + (actual === x ? 'on' : '') + '">' + esc(x) + '</button>'; }).join('') + '</div>'; }
+function campoTexto(id, label, v) { return '<div><label for="' + id + '">' + esc(label) + '</label><input type="text" id="' + id + '" value="' + esc(v || '') + '"></div>'; }
+function formMovimiento() {
+  if (F.tipoDoc !== 'Transferencia' || F.destino === 'Personal') return '';
+  var m = movActual();
+  return '<label>¿Qué pasó?</label>' + chips(MOVIMIENTOS.map(function (x) { return x.v; }), F.movimiento, 'movimiento') + (m && m.motivos.length ? '<label>¿Por qué?</label>' + chips(m.motivos, F.motivo, 'motivo') : '');
+}
+function hoyLocal() { var d = new Date(), z = function (n) { return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()); }
+function formDoc() {
+  var c = camposDoc(); if (!c) return '';
+  return '<div class="dos">' + montoInput('cMonto', c.monto, F.monto) + '<div><label for="cFecha">' + esc(c.fecha) + '</label><input type="date" id="cFecha" max="' + hoyLocal() + '" value="' + esc(F.fecha_doc || '') + '"></div></div>' +
+    (c.quien && c.folio ? '<div class="dos">' + campoTexto('cQuien', c.quien, F.contraparte) + campoTexto('cFolio', c.folio, F.folio) + '</div>' : c.quien ? campoTexto('cQuien', c.quien, F.contraparte) : c.folio ? campoTexto('cFolio', c.folio, F.folio) : '');
+}
+/* 1.53: vehículos, trabajos y lo pendiente del cliente. Vienen del servidor y quedan solo en memoria (no en el celular). */
+var SUG = {};
+function sugDe() { var u = usuarioGuardado(), s = u && F.cliente_id ? SUG[u.id + '|' + F.cliente_id] : null; return s && s.d ? s.d : null; }
+function cargarSug() {
+  var u = usuarioGuardado(), cid = F.cliente_id; if (destinoDe() !== 'Cliente' || !cid || !esAdmin(u) || !navigator.onLine || !llave()) return;
+  var k = u.id + '|' + cid, s = SUG[k];
+  if (s && (s.pidiendo || Date.now() - s.en < 120000)) return;
+  SUG[k] = { d: s && s.d, en: s ? s.en : 0, pidiendo: true };
+  var listo = function (d, error) {
+    SUG[k] = { d: d || (s && s.d), en: error ? 0 : Date.now(), error: error };
+    if (mismoUsuario(u, usuarioGuardado()) && F.cliente_id === cid) pintarCliente();
+  };
+  api('captura_sugerencias', { cliente_id: cid }).then(function (d) { listo(d, ''); }, function (e) { listo(null, e.message || 'error'); });
+}
+/** Repinta solo lo del cliente: no toca lo que se está escribiendo. */
+function pintarCliente() { if ($('cVeh')) $('cVeh').innerHTML = formVehiculo(); if ($('cPend')) $('cPend').innerHTML = formPendientes(); }
+function formVehiculo() {
+  if (!F.cliente_id) return '';
+  var d = sugDe(), u = usuarioGuardado(), s = u ? SUG[u.id + '|' + F.cliente_id] : null;
+  if (!d) return '<p class="ayuda">' + (!navigator.onLine ? 'Sin señal: no puedo mostrar sus vehículos ni trabajos. Puedes guardar igual.' : s && s.error ? 'No pude traer sus vehículos y trabajos. Puedes guardar igual.' : 'Buscando sus vehículos y trabajos…') + '</p>';
+  var op = function (l, v, vacio, txt) { return '<option value="">' + vacio + '</option>' + l.map(function (x) { return '<option value="' + esc(x.id) + '"' + (v === x.id ? ' selected' : '') + '>' + esc(txt(x)) + '</option>'; }).join(''); };
+  var trs = d.trabajos.filter(function (t) { return !F.equipo_id || !t.equipo_id || t.equipo_id === F.equipo_id; });
+  return (d.equipos.length ? '<label for="cEquipo">Vehículo</label><select id="cEquipo">' + op(d.equipos, F.equipo_id, '—', function (x) { return x.nombre; }) + '</select>' : '') +
+    (trs.length ? '<label for="cTrabajo">Trabajo</label><select id="cTrabajo">' + op(trs, F.trabajo_id, '—', function (x) { return x.codigo + ' · ' + x.texto + (x.fecha ? ' · ' + x.fecha.split('-').reverse().slice(0, 2).join('-') : ''); }) + '</select>' : '');
+}
+function pesos(n) { return '$' + String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, '.'); }
+function formPendientes() {
+  var d = sugDe(); if (!d || F.movimiento !== PAGO_RECIBIDO || !movActual()) return '';
+  if (!d.pendientes.length) return '<p class="ayuda">Este cliente no tiene cobros pendientes en EG Registro.</p>';
+  var m = Number(F.monto) || 0, l = d.pendientes.map(function (x, i) { return { x: x, i: i, calza: m > 0 && x.monto === m }; }).sort(function (a, b) { return (b.calza ? 1 : 0) - (a.calza ? 1 : 0) || a.i - b.i; }).slice(0, 6);
+  return '<label>¿A qué corresponde? (toca para elegir)</label>' + l.map(function (o) {
+    return '<button type="button" class="pend' + (o.calza ? ' calza' : '') + (F.pend === o.x.texto ? ' on' : '') + '" aria-pressed="' + (F.pend === o.x.texto) + '" data-a="usar" data-i="' + o.i + '"><b>' + (o.x.desde ? 'desde ' : '') + pesos(o.x.monto) + '</b>' + (o.x.mas_iva ? ' + IVA' : '') + ' · ' + esc(o.x.texto) + (o.x.sin_confirmar ? ' · sin confirmar' : '') + (o.calza ? '<br>✓ Calza con el monto' : '') + '</button>';
+  }).join('');
+}
+
 /* 1.13: para qué es (Taller, Cliente, Personal = cuentas con mamá) y montos. Todo opcional. */
 var DESTINOS = ['Taller', 'Cliente', 'Personal', 'Por definir'];
 function clientesGuardados() {
@@ -304,7 +381,7 @@ function cargarClientes() {
     var c = l.filter(function (x) { return x.estado !== 'Inactivo'; }).map(function (x) { return { id: x.id, nombre: x.nombre, codigo: x.codigo }; }).sort(function (a, b) { return a.nombre < b.nombre ? -1 : 1; });
     var u = usuarioGuardado();
     try { if (u) localStorage.setItem('eg_captura_clientes', JSON.stringify({ usuario: u.id, lista: c })); } catch (e) {}
-    if (F.destino === 'Cliente') pintar();
+    if (destinoDe() === 'Cliente') { leerForm(); pintar(); }
   }).catch(function () {});
 }
 function montoInput(id, label, v) { return '<div><label for="' + id + '">' + label + '</label><input type="text" inputmode="numeric" id="' + id + '" value="' + esc(v == null ? '' : v) + '" placeholder="$"></div>'; }
@@ -312,7 +389,7 @@ function montoInput(id, label, v) { return '<div><label for="' + id + '">' + lab
 var TIPOS_DOC = ['Factura recibida', 'Factura emitida', 'Cotización recibida', 'Transferencia', 'Diagnóstico'];
 function formTipoDoc() {
   return '<label>¿Es un documento? (opcional)</label><div class="seg">' + TIPOS_DOC.map(function (d) { return '<button type="button" data-a="tipodoc" data-v="' + d + '" class="' + (F.tipoDoc === d ? 'on' : '') + '">' + d + '</button>'; }).join('') + '</div>' +
-    (/^Factura/.test(F.tipoDoc || '') ? '<p class="s" style="margin:4px 0 0">Las facturas se guardan siempre (no se borran).</p>' : '');
+    (/^Factura/.test(F.tipoDoc || '') ? '<p class="s" style="margin:4px 0 0">Las facturas se guardan siempre (no se borran).</p>' : '') + formMovimiento() + formDoc();
 }
 /* 1.39: fotos más livianas (lado mayor 1600 px, JPEG): una foto del celular baja de ~4 MB a ~300 KB. Si algo falla, va la original. */
 function comprimir(f) {
@@ -325,14 +402,17 @@ function comprimir(f) {
   }).catch(function () { return f; });
 }
 function formDestino() {
-  var h = '<label>¿Para qué es?</label><div class="seg">' + DESTINOS.map(function (d) { return '<button type="button" data-a="destino" data-v="' + d + '" class="' + (F.destino === d ? 'on' : '') + '">' + (d === 'Personal' ? 'Personal (mamá)' : d) + '</button>'; }).join('') + '</div>';
-  if (F.destino === 'Cliente') {
+  var fijo = destinoFijo(), destino = destinoDe(), doc = !!camposDoc();
+  // 1.53: si lo contestado ya dice que es de un cliente o del taller, no se pregunta de nuevo.
+  var h = fijo ? '' : '<label>¿Para qué es?</label><div class="seg">' + DESTINOS.filter(function (d) { return d !== 'Personal' || !movActual(); }).map(function (d) { return '<button type="button" data-a="destino" data-v="' + d + '" class="' + (F.destino === d ? 'on' : '') + '">' + (d === 'Personal' ? 'Personal (mamá)' : d) + '</button>'; }).join('') + '</div>';
+  if (destino === 'Cliente') {
     var cs = clientesGuardados();
     h += '<label for="cCliente">Cliente</label><select id="cCliente"><option value="">Otro / no sé (lo dice la nota)</option>' + cs.map(function (c) { return '<option value="' + esc(c.id) + '"' + (F.cliente_id === c.id ? ' selected' : '') + '>' + esc(c.nombre) + '</option>'; }).join('') + '</select>';
-    h += '<div class="dos">' + montoInput('cMonto', 'Monto', F.monto) + '<div><label for="cMontoTipo">Ese monto es</label><select id="cMontoTipo">' + ['', 'A cobrar', 'Costo real', 'Por definir'].map(function (x) { return '<option value="' + x + '"' + (F.monto_tipo === x ? ' selected' : '') + '>' + (x || '—') + '</option>'; }).join('') + '</select></div></div>';
-  } else if (F.destino === 'Taller') {
-    h += montoInput('cMonto', 'Monto total (gasto del taller)', F.monto);
-  } else if (F.destino === 'Personal') {
+    h += '<div id="cPend">' + formPendientes() + '</div><div id="cVeh">' + formVehiculo() + '</div>';
+    if (!doc) h += '<div class="dos">' + montoInput('cMonto', 'Monto', F.monto) + '<div><label for="cMontoTipo">Ese monto es</label><select id="cMontoTipo">' + ['', 'A cobrar', 'Costo real', 'Por definir'].map(function (x) { return '<option value="' + x + '"' + (F.monto_tipo === x ? ' selected' : '') + '>' + (x || '—') + '</option>'; }).join('') + '</select></div></div>';
+  } else if (destino === 'Taller') {
+    if (!doc) h += montoInput('cMonto', 'Monto total (gasto del taller)', F.monto);
+  } else if (destino === 'Personal') {
     h += '<label>¿Quién pagó? <span style="font-size:13px">(desde la cuenta de mamá = Mamá)</span></label><div class="seg">' + ['Yo', 'Mamá'].map(function (x) { return '<button type="button" data-a="pago" data-v="' + x + '" class="' + (F.pago_por === x ? 'on' : '') + '">' + x + '</button>'; }).join('') + '</div>';
     h += '<div class="dos">' + montoInput('cMio', 'Lo mío', F.monto_mio) + montoInput('cMama', 'Lo de mamá', F.monto_mama) + '</div><div class="s" style="font-size:13px">Escribe las dos partes (0 si no tiene).</div>';
   }
@@ -371,6 +451,8 @@ function pintarAvance(id, i, f) { var b = $('bar-' + id + '-' + i); if (b) b.sty
 function leerForm() {
   if ($('cTitulo')) F.titulo = $('cTitulo').value.trim(); if ($('cTexto')) F.texto = $('cTexto').value.trim(); if ($('cUrl')) F.url = $('cUrl').value.trim();
   if ($('cCliente')) F.cliente_id = $('cCliente').value; if ($('cMonto')) F.monto = numero($('cMonto').value); if ($('cMontoTipo')) F.monto_tipo = $('cMontoTipo').value;
+  if ($('cFecha')) F.fecha_doc = $('cFecha').value; if ($('cQuien')) F.contraparte = $('cQuien').value.trim(); if ($('cFolio')) F.folio = $('cFolio').value.trim();
+  if ($('cEquipo')) F.equipo_id = $('cEquipo').value; if ($('cTrabajo')) F.trabajo_id = $('cTrabajo').value;
   if ($('cMio')) F.monto_mio = numero($('cMio').value); if ($('cMama')) F.monto_mama = numero($('cMama').value);
 }
 function agregarArchivos(lista, origen) {
@@ -397,6 +479,7 @@ function guardar() {
   leerForm();
   if (!F.archivos.length && !F.texto && !F.url) { toast('Escribe una nota, un enlace o adjunta un archivo.', true); return; }
   if ([F.monto, F.monto_mio, F.monto_mama].some(function (x) { return x === null; })) { toast('Monto no válido: usa solo pesos enteros (ej. 15000 o 15.000), sin signo ni decimales.', true); return; }
+  if (camposDoc() && F.fecha_doc && F.fecha_doc > hoyLocal()) { toast('La fecha del pago o documento no puede ser futura.', true); return; }
   if (F.destino === 'Personal' && !F.pago_por && (F.monto_mio !== '' || F.monto_mama !== '')) { toast('Indica quién pagó (Yo o Mamá).', true); return; }
   var tipo = F.archivos.length ? tipoDe(F.archivos[0].mime) : (F.url && !F.texto ? 'Enlace' : 'Nota');
   var u = usuarioGuardado();
@@ -417,10 +500,19 @@ function guardar() {
 
 /** Campos de destino que van al servidor (solo los que corresponden). */
 function extraDestino() {
-  var x = {}; if (!F.destino) return x;
-  x.destino = F.destino;
-  if (F.destino === 'Cliente') { if (F.cliente_id) x.cliente_id = F.cliente_id; if (F.monto !== '' && F.monto != null) x.monto = F.monto; if (F.monto_tipo) x.monto_tipo = F.monto_tipo; }
-  if (F.destino === 'Taller' && F.monto !== '' && F.monto != null) x.monto = F.monto;
+  var x = {}, d = destinoDe(), c = camposDoc(), m = movActual(), pon = function (k, v) { if (v !== '' && v != null) x[k] = v; };
+  pon('destino', d);
+  if (d === 'Cliente' && F.cliente_id) {
+    x.cliente_id = F.cliente_id;
+    // Con el trabajo elegido, el vehículo lo pone el servidor (así nunca chocan).
+    var s = sugDe(), t = s && s.trabajos.filter(function (y) { return y.id === F.trabajo_id; })[0];
+    pon('trabajo_id', F.trabajo_id); if (!(t && t.equipo_id)) pon('equipo_id', F.equipo_id);
+  }
+  if (c || d === 'Cliente' || d === 'Taller') pon('monto', F.monto);
+  if (d === 'Cliente' && !c) pon('monto_tipo', F.monto_tipo);
+  if (d === 'Cliente' && F.tipoDoc === 'Factura recibida' && x.monto !== undefined) x.monto_tipo = 'Costo real';
+  if (m) { x.movimiento = m.v; if (m.motivos.indexOf(F.motivo) >= 0) x.motivo = F.motivo; }
+  if (c) { pon('fecha_doc', F.fecha_doc); if (c.quien) pon('contraparte', F.contraparte); if (c.folio) pon('folio', F.folio); }
   if (F.destino === 'Personal') { if (F.pago_por) x.pago_por = F.pago_por; if (F.monto_mio !== '' && F.monto_mio != null) x.monto_mio = F.monto_mio; if (F.monto_mama !== '' && F.monto_mama != null) x.monto_mama = F.monto_mama; }
   return x;
 }
@@ -503,13 +595,29 @@ document.addEventListener('click', function (ev) {
   else if (a === 'quitar') { leerForm(); F.archivos.splice(Number(el.getAttribute('data-i')), 1); pintar(); }
   else if (a === 'limpiar') { var cs = F.compartidos || []; F = formNuevo(); cs.forEach(function (id) { cola.sacar(id, 'compartido'); }); pintar(); }
   else if (a === 'guardar') guardar();
-  else if (a === 'tipodoc') { leerForm(); var td = el.getAttribute('data-v'); F.tipoDoc = F.tipoDoc === td ? '' : td; pintar(); }
-  else if (a === 'destino') { var v = el.getAttribute('data-v'); F.destino = F.destino === v ? '' : v; if (F.destino === 'Cliente' && !clientesGuardados().length) cargarClientes(); pintar(); }
+  else if (a === 'tipodoc') { leerForm(); var td = el.getAttribute('data-v'); F.tipoDoc = F.tipoDoc === td ? '' : td; if (F.tipoDoc === 'Factura emitida' && !F.destino) F.destino = 'Cliente'; verCliente(); }
+  else if (a === 'movimiento') { var mv = el.getAttribute('data-v'); F.movimiento = F.movimiento === mv ? '' : mv; var mm = movActual(); if (!mm || mm.motivos.indexOf(F.motivo) < 0) F.motivo = ''; F.pend = ''; verCliente(); }
+  else if (a === 'motivo') { var mo = el.getAttribute('data-v'); F.motivo = F.motivo === mo ? '' : mo; verCliente(); }
+  else if (a === 'usar') { var sg = sugDe(), px = sg && sg.pendientes[Number(el.getAttribute('data-i'))]; if (px) { if (F.pend === px.texto) { F.pend = ''; F.trabajo_id = ''; F.equipo_id = ''; } else { F.pend = px.texto; F.trabajo_id = px.trabajo_id || ''; F.equipo_id = px.equipo_id || ''; if (px.motivo) F.motivo = px.motivo; if (!F.monto && F.monto !== null && !px.desde && !px.mas_iva) F.monto = px.monto; } pintar(); } }
+  else if (a === 'destino') { var v = el.getAttribute('data-v'); F.destino = F.destino === v ? '' : v; verCliente(); }
   else if (a === 'pago') { F.pago_por = el.getAttribute('data-v'); pintar(); }
   else if (a === 'subir') procesar();
   else if (a === 'resuelto') { var rid = el.getAttribute('data-id'); cola.todos().then(function (l) { var it = l.filter(function (x) { return x.id === rid; })[0]; if (!it) return; var cods = it.archivos.map(function (x) { return x.codigo; }).filter(Boolean); return cola.poner({ id: it.id, usuario: it.usuario || '', creado: it.creado, tipo: it.tipo, titulo: (it.titulo || it.tipo) + ' (revisada a mano)', codigos: cods.length ? cods : [String(it.conflicto || '').split(':')[0]] }, 'hechas').then(function () { return cola.sacar(it.id); }); }).then(pintar); }
   else if (a === 'recargar') location.reload();
 });
+/** 1.53: repinta y, si toca elegir cliente, trae la lista y lo suyo. */
+function verCliente() { if (destinoDe() === 'Cliente') { if (!clientesGuardados().length) cargarClientes(); cargarSug(); } pintar(); }
+document.addEventListener('change', function (ev) {
+  var id = ev.target.id; if (['cCliente', 'cEquipo', 'cTrabajo'].indexOf(id) < 0) return;
+  leerForm(); var d = sugDe(), t = d && d.trabajos.filter(function (x) { return x.id === F.trabajo_id; })[0];
+  if (id === 'cCliente') { F.equipo_id = F.trabajo_id = F.pend = ''; cargarSug(); }
+  if (id === 'cEquipo' && t && t.equipo_id && F.equipo_id && t.equipo_id !== F.equipo_id) F.trabajo_id = '';
+  if (id === 'cTrabajo' && t && t.equipo_id) F.equipo_id = t.equipo_id;
+  if (id !== 'cCliente') F.pend = '';
+  pintarCliente();
+  if (id !== 'cCliente' && $(id)) $(id).focus();
+});
+document.addEventListener('input', function (ev) { if (ev.target.id === 'cMonto' && $('cPend')) { F.monto = numero(ev.target.value); $('cPend').innerHTML = formPendientes(); } });
 ['fFoto', 'fVideo', 'fArchivo'].forEach(function (id) { $(id).addEventListener('change', function (e) { leerForm(); agregarArchivos(e.target.files); e.target.value = ''; }); });
 window.addEventListener('online', function () { pintarEstado(); procesar(); });
 window.addEventListener('offline', pintarEstado);
