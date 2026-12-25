@@ -136,6 +136,7 @@ table.h td.n,table.h th.n{text-align:right;font-variant-numeric:tabular-nums;whi
 .roles{display:flex;flex-direction:column;gap:10px;max-width:360px;margin:20px auto 0}
 .demo-note{font-size:14px;background:#FFF6DD;border:1px solid #E9C46A;border-radius:8px;padding:8px 12px;margin:0 16px}
 .pcG,.pgR{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+[data-copia] button:not([data-copia-ok]){opacity:.55}.copiaN{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;background:#FFF6DD;border:1px solid var(--senal);border-radius:var(--radio);padding:10px 12px;margin-bottom:12px;font-size:15px}
 .pcG{background:var(--asfalto);color:#fff;border-radius:var(--radio);padding:12px 16px;margin-bottom:16px}.pcG b{font:700 32px/1 'Barlow Condensed',sans-serif}
 .pcS{margin-bottom:20px}.pcS h3{font:600 20px/1.2 'Barlow Condensed',sans-serif;margin:0 0 8px}.pcS>.s{margin:-4px 0 8px;color:var(--acero);font-size:14px}
 .pcT{background:var(--chapa);border:1px solid var(--linea);border-radius:var(--radio);padding:12px;margin-bottom:10px}.pcT .s{margin:6px 0 0;font-size:14px;color:var(--acero)}
@@ -10328,7 +10329,7 @@ function api(action, payload){
     ocupado = ocupado || 0;
     return fetch(APP_CONFIG.API_URL, { method:'POST', headers:{ 'Content-Type':'text/plain;charset=utf-8' }, body: body, redirect:'follow' })
       .then(function(r){ return r.json(); })
-      .then(function(r){ anotarTiempo(action, Date.now() - t0, r && r.ms, n, r && r.ok === false ? ((r.error && r.error.code) || 'ERROR') : null);
+      .then(function(r){ anotarTiempo(action, Date.now() - t0, r && r.ms, n, r && r.ok === false ? ((r.error && r.error.code) || 'ERROR') : null, r && r.partes);
         // 1.46: el servidor atiende un guardado por turno. "Ocupado" = no hizo nada: se espera y se repite con el mismo op_id.
         if (r && r.ok === false && r.error && r.error.code === 'OCUPADO' && ocupado < 3) {
           if (!ocupado && !callado) toast('Se está guardando otra cosa. Espero mi turno y sigo solo…', 'warn');
@@ -10344,8 +10345,28 @@ function api(action, payload){
       });
   }
   VUELO++;
-  return intento(1).then(function(r){ VUELO--; return r; }, function(e){ VUELO--; throw e; });
+  return intento(1).then(function(r){ VUELO--; fondoSeguir(); return r; }, function(e){ VUELO--; fondoSeguir(); throw e; });
 }
+/* ───── 1.58: lo de segundo plano (Por hacer, Bandeja) no se pone delante de lo que estás mirando ─────
+ * El servidor atiende de a una consulta: esto espera a que no quede ninguna en camino, va de a una, y con la app fuera de la vista no pide nada.
+ * Si la app lleva 30 segundos ocupada, sale igual. */
+var FONDO = [], FONDO_T = null, FONDO_ESPERA = 150, FONDO_MAX = 30000;
+function aLaVista(){ return document.visibilityState !== 'hidden'; }
+function enFondo(clave, f){
+  var x = FONDO.filter(function(y){ return y.k === clave; })[0];
+  if (x) x.f = f; else FONDO.push({ k: clave, f: f, t: Date.now() });
+  fondoSeguir();
+}
+function fondoSeguir(){
+  clearTimeout(FONDO_T); FONDO_T = null;
+  if (!FONDO.length || !aLaVista()) return;
+  FONDO_T = setTimeout(function(){
+    FONDO_T = null; if (!FONDO.length || !aLaVista()) return;
+    if (VUELO > 0 && Date.now() - FONDO[0].t < FONDO_MAX) return fondoSeguir();
+    FONDO.shift().f(); fondoSeguir();
+  }, VUELO > 0 ? 2000 : FONDO_ESPERA);
+}
+document.addEventListener('visibilitychange', function(){ if (aLaVista()) fondoSeguir(); });
 /* ───── 1.51: el archivo de contexto para la IA se rehace aparte, un rato después del último guardado ─────
  * El servidor responde apenas el cambio quedó guardado y verificado, y anota qué archivos faltan. Si la app se cierra antes,
  * los rehace el proceso del servidor que corre cada 10 minutos. */
@@ -10360,18 +10381,19 @@ function contextosAlDia(yaSale){
 document.addEventListener('visibilitychange', function(){ if (document.visibilityState === 'hidden' && CTX_T) contextosAlDia(true); });
 /* ───── 1.15 velocidad: tiempos medidos y lecturas guardadas en el equipo ───── */
 var TIEMPOS_KEY = 'eg_tiempos';
-function anotarTiempo(accion, total, servidor, intentos, error){
+var TIEMPOS_MAX = 150;
+function anotarTiempo(accion, total, servidor, intentos, error, partes){
   try {
     var l = JSON.parse(localStorage.getItem(TIEMPOS_KEY) || '[]');
     // 1.17 (D-7): 0 ms del servidor es un dato (no "sin dato"); los errores se anotan aparte.
-    l.push({ a: accion, t: total, s: typeof servidor === 'number' ? servidor : null, n: intentos, e: error || null, f: new Date().toISOString() });
-    localStorage.setItem(TIEMPOS_KEY, JSON.stringify(l.slice(-60)));
+    l.push({ a: accion, t: total, s: typeof servidor === 'number' ? servidor : null, n: intentos, e: error || null, f: new Date().toISOString(), p: partes || undefined }); // 1.58: p = ms por etapa en el servidor
+    localStorage.setItem(TIEMPOS_KEY, JSON.stringify(l.slice(-TIEMPOS_MAX)));
   } catch (e) {}
 }
 // Solo lectura: se pueden mostrar al tiro desde lo guardado y actualizar por detrás.
-var LECTURAS = { inicio:1, ficha:1, clientes:1, listar:1 };
+var LECTURAS = { inicio:1, ficha:1, clientes:1, listar:1, por_cobrar:1, presupuestos:1 };
 var MEMO = {};               // lecturas de esta sesión (se borran al guardar cualquier cosa)
-var MEMO_PERSISTE = { inicio:1, clientes:1 }; // estas quedan guardadas en el equipo para abrir la app al tiro
+var MEMO_PERSISTE = { inicio:1, clientes:1, por_cobrar:1 }; // estas quedan guardadas en el equipo para abrir la app al tiro
 var MEMO_TTL = 12 * 3600000; // 1.16 (R-9): ninguna copia sirve después de 12 horas (ni en memoria ni en el equipo)
 // 1.16 (R-2, R-5): "generaciones". GEN.s sube al cambiar de sesión; GEN.d sube con cada cambio guardado.
 // Una respuesta pedida en otra generación se descarta: no pinta ni se guarda. SEQ: la respuesta más nueva por clave gana.
@@ -10416,8 +10438,9 @@ function esAccesoPerdido(e){ return e && (e.code === 'NO_AUTENTICADO' || e.code 
  * Lectura rápida: si hay una copia vigente, se muestra al tiro (render(r, true)) y se pide la versión nueva por detrás;
  * si cambió, se vuelve a mostrar (render(r, false, true)). Sin copia, espera la respuesta como siempre.
  * Si la actualización falla, la copia queda marcada "sin actualizar"; si se perdió el acceso, se borra todo (lo hace call).
+ * 1.58: con avisar = true se avisa siempre cómo terminó: render(r, false, true) aunque no haya cambiado nada, y onError aunque quede la copia.
  */
-function leer(action, payload, render, onError){
+function leer(action, payload, render, onError, avisar){
   if (DEMO) return call(action, payload).then(function(r){ render(r, false); }).catch(onError || function(){});
   var k = memoClave(action, payload), m = memoLeer(k, action);
   var g = { s: GEN.s, d: GEN.d, q: (SEQ[k] = (SEQ[k] || 0) + 1) };
@@ -10431,7 +10454,7 @@ function leer(action, payload, render, onError){
     if (!vigente()) return;
     if (esAccesoPerdido(e)) return; // call ya cerró la sesión y borró lo guardado
     // 1.17 (R2-4): con copia en pantalla, se deja la copia con su aviso (no se reemplaza por "no se pudo cargar").
-    if (m) { if (ACTIVA[action] === k) copiaMarcar(action, k, m.f); return; }
+    if (m) { if (ACTIVA[action] === k) copiaMarcar(action, k, m.f); if (avisar && onError) onError(e); return; }
     if (onError) onError(e);
   };
   var traer = function(){
@@ -10440,7 +10463,7 @@ function leer(action, payload, render, onError){
       if (g.d !== GEN.d) { g.d = GEN.d; return traer(); } // se guardó algo mientras tanto: se pide de nuevo
       var nuevo = !m || JSON.stringify(r.data) !== m.j;
       memoGuardar(k, action, r); copiaQuitar(action, k);
-      if (!m) mostrar(r, false); else if (nuevo) mostrar(r, false, true);
+      if (!m) mostrar(r, false); else if (nuevo || avisar) mostrar(r, false, true);
     });
   };
   if (m) {
@@ -10449,6 +10472,35 @@ function leer(action, payload, render, onError){
     return traer().catch(fallo).then(function(){ syncVer(-1); });
   }
   return traer().catch(fallo);
+}
+/* ───── 1.58: pantallas que muestran la última copia mientras llega lo actual (Por cobrar y las listas de presupuestos) ─────
+ * La copia se ve al tiro, con su hora, pero con los botones detenidos: nadie cobra, escribe ni edita sobre datos viejos. Se activan solos cuando llega
+ * lo actual; si no llega, siguen detenidos y se puede reintentar. pintar(datos, e): e = { copia, f, fallo }; datos null = no hay nada que mostrar. */
+var ULTIMA = {}, RECIEN = 10000;
+function leerConCopia(action, payload, pintar){
+  var k = memoClave(action, payload), m = DEMO ? null : memoLeer(k, action), u = DEMO ? null : ULTIMA[k];
+  if (m && (!u || m.f > u.f)) u = { d: m.r.data, f: m.f };
+  if (u && Date.now() - u.f >= MEMO_TTL) { delete ULTIMA[k]; u = null; }
+  // Llegó hace unos segundos y no se ha guardado nada desde entonces: es lo actual.
+  if (u && u.g === GEN.d && Date.now() - u.f < RECIEN) { pintar(u.d, { copia: false, f: u.f }); return Promise.resolve(); }
+  if (u) pintar(u.d, { copia: true, f: u.f });
+  return leer(action, payload, function(r, copia){
+    if (copia) return;
+    if (!DEMO) ULTIMA[k] = { d: r.data, f: Date.now(), g: GEN.d };
+    pintar(r.data, { copia: false, f: Date.now() });
+  }, function(){ if (u) pintar(u.d, { copia: true, f: u.f, fallo: true }); else pintar(null, { copia: true, fallo: true }); }, true);
+}
+function copiaDe(f){ var d = new Date(f), z = function(n){ return (n < 10 ? '0' : '') + n; }; return d.toDateString() === new Date().toDateString() ? 'de las ' + z(d.getHours()) + ':' + z(d.getMinutes()) : 'del ' + fechaHora(d.toISOString()); }
+/** Envuelve lo que se dibuja: con copia, el aviso arriba y todo lo demás detenido (lo revisa el clic general). */
+function copiaMarco(h, e, reintentar){
+  if (!e || !e.copia) return h;
+  return '<div class="copiaN" role="status">' + (e.fallo ? '<span>⚠️ No se pudo actualizar. Esto es ' + esc(copiaDe(e.f)) + '.</span><button class="btn" type="button" data-act="' + reintentar + '">Reintentar</button>'
+    : '<span>⏳ Copia ' + esc(copiaDe(e.f)) + '. Actualizando: los botones se activan solos.</span>') + '</div><div data-copia="' + (e.fallo ? 'fallo' : 'si') + '">' + h + '</div>';
+}
+/** true = el botón está sobre una copia: no hace nada y explica por qué. */
+function copiaDetiene(el){
+  var c = el.closest('[data-copia]'); if (!c || el.hasAttribute('data-copia-ok')) return false;
+  toast(c.getAttribute('data-copia') === 'fallo' ? 'Estos datos no están al día. Toca Reintentar.' : 'Un momento: se está actualizando.', 'warn'); return true;
 }
 // 1.18 EG Reloj: llaves del reloj (solo Administrador). La llave nueva se muestra una sola vez.
 var RELOJ_NUEVA = null;
@@ -10476,7 +10528,33 @@ function mostrarTiempos(){
     '<div class="tw"><table class="h"><thead><tr><th>Acción</th><th class="n">Veces</th><th class="n">Promedio</th><th class="n">Servidor</th><th class="n">Máx.</th><th class="n">Errores</th></tr></thead><tbody>' +
     Object.keys(por).sort().map(function(a){ var p = por[a]; return '<tr><td>' + esc(a) + '</td><td class="n">' + p.n + '</td><td class="n">' + (p.n ? seg(p.t / p.n) : '—') + '</td><td class="n">' + (p.sn ? seg(p.s / p.sn) : '—') + '</td><td class="n">' + (p.n ? seg(p.max) : '—') + '</td><td class="n">' + (p.err ? p.err + (p.red ? ' (' + p.red + ' sin conexión)' : '') : '0') + '</td></tr>'; }).join('') +
     '</tbody></table></div>';
+  // 1.58: en qué se va el tiempo de cada acción, para saber qué conviene acelerar.
+  var et = etapasResumen(l);
+  if (et.length) h += '<h3 style="margin:18px 0 4px">En qué se va el tiempo</h3><p class="s">Promedio en segundos, de la más lenta a la más rápida. <b>Turno</b>: esperar a que termine otra consulta. <b>Preparar</b>: leer la planilla y armar el resultado. <b>Guardar</b>: anotar y escribir. <b>Revisar</b>: comprobar que quedó guardado. <b>Otros</b>: Drive y entrada. <b>Red</b>: internet y Google.</p>' +
+    '<div class="tw"><table class="h"><thead><tr><th>Acción</th>' + ETAPAS.map(function(e){ return '<th class="n">' + e[1] + '</th>'; }).join('') + '<th class="n">Total</th></tr></thead><tbody>' +
+    et.map(function(x){ return '<tr><td>' + esc(x.a) + ' <span class="s">×' + x.n + '</span></td>' + ETAPAS.map(function(e){ return '<td class="n">' + (x[e[0]] === null ? '—' : (x[e[0]] / 1000).toFixed(1)) + '</td>'; }).join('') + '<td class="n"><b>' + (x.t / 1000).toFixed(1) + '</b></td></tr>'; }).join('') + '</tbody></table></div>' +
+    '<button class="btn ghost" type="button" data-act="velocidad-copiar" style="margin-top:10px">Copiar tiempos</button><p class="s" style="margin-top:6px">Copia solo nombres de acciones y segundos: sin clientes ni montos.</p>';
   abrirHoja('Velocidad de la app', h);
+}
+var ETAPAS = [['turno', 'Turno'], ['preparar', 'Preparar'], ['guardar', 'Guardar'], ['revisar', 'Revisar'], ['otros', 'Otros'], ['red', 'Red']];
+/** De los ms acumulados que manda el servidor a lo que duró cada etapa. null = no hay dato. */
+function etapasDe(x){
+  var p = x.p, num = function(v){ return typeof v === 'number' && isFinite(v); }; if (!p || !num(p.espera) || !num(p.accion) || !num(p.verificar) || !num(x.s)) return null;
+  var g = num(p.armado) && num(p.escrito) && p.escrito >= p.armado, no = function(v){ return Math.max(0, v); };
+  return { turno: p.espera, preparar: no((g ? p.armado : p.accion) - p.espera), guardar: g ? p.escrito - p.armado : null, revisar: no(p.verificar - (g ? p.escrito : p.accion)), otros: no(x.s - p.verificar), red: no(x.t - x.s), t: x.t };
+}
+function etapasResumen(l){
+  var por = {};
+  l.forEach(function(x){ var e = x.e ? null : etapasDe(x); if (!e) return; (por[x.a] = por[x.a] || []).push(e); });
+  return Object.keys(por).map(function(a){
+    var es = por[a], o = { a: a, n: es.length };
+    ETAPAS.map(function(e){ return e[0]; }).concat('t').forEach(function(k){ var v = es.map(function(e){ return e[k]; }).filter(function(z){ return z !== null; }); o[k] = v.length ? v.reduce(function(s, z){ return s + z; }, 0) / v.length : null; });
+    return o;
+  }).sort(function(a, b){ return b.t - a.t; });
+}
+function tiemposTexto(){
+  var l = []; try { l = JSON.parse(localStorage.getItem(TIEMPOS_KEY) || '[]'); } catch (e) {}
+  return ['accion;veces;' + ETAPAS.map(function(e){ return e[0]; }).join(';') + ';total'].concat(etapasResumen(l).map(function(x){ return [x.a, x.n].concat(ETAPAS.map(function(e){ return x[e[0]] === null ? '' : (x[e[0]] / 1000).toFixed(1); }), (x.t / 1000).toFixed(1)).join(';'); })).join('\n');
 }
 
 function call(action, payload){
@@ -10594,6 +10672,7 @@ function renderTabs(){
 
 function render(){
   if (isAdmin()) { pintarNovedades(); porHacer(); }
+  if (S.tab !== 'cobrar') vistaCerrar('por_cobrar'); // 1.58
   if (S.tab === 'trabajos') return renderTrabajos();
   if (S.tab === 'cobrar' && isAdmin()) return renderPorCobrar();
   if (S.tab === 'vehiculos') return renderVehiculos();
@@ -10641,7 +10720,7 @@ function renderTrabajos(){
       (x.asignados.length ? '<span class="chip">' + esc(x.asignados.join(', ')) + '</span>' : '') + (live ? '<span class="chip live">Tu sesión corre aquí</span>' : '') + '</div></div></button>';
   }).join('') + '</div>';
   $('main').innerHTML = h;
-  if (isAdmin()) { avisoBandeja(); porHacer(); }
+  if (isAdmin()) { porHacer(); avisoBandeja(); }
 }
 
 /* ───── 1.36: panel "Por hacer" al abrir: cuántas cosas esperan en cada pestaña (toca para ir) ───── */
@@ -10668,13 +10747,16 @@ function porHacerHtml(){
 function porHacer(forzar){
   if (DEMO || !isAdmin()) return;
   if (!forzar && Date.now() - PORHACER.f < 120000) return;
-  PORHACER.f = Date.now();
   var gs = GEN.s; // 1.43 (I2): respuesta de una sesión anterior: no se pinta
-  api('por_hacer', { dias: cierreDias() }).then(function(r){
-    if (!r.ok || gs !== GEN.s || !S.inicio) return;
-    PORHACER.d = r.data;
-    var el = $('porHacer'); if (el) el.innerHTML = porHacerHtml();
-    pintarNovedades();
+  enFondo('por_hacer', function(){ // 1.58: después de lo que estás mirando
+    if (gs !== GEN.s || !S.inicio || !isAdmin()) return;
+    PORHACER.f = Date.now();
+    api('por_hacer', { dias: cierreDias() }).then(function(r){
+      if (!r.ok || gs !== GEN.s || !S.inicio) return;
+      PORHACER.d = r.data;
+      var el = $('porHacer'); if (el) el.innerHTML = porHacerHtml();
+      pintarNovedades();
+    });
   });
 }
 /* ───── 1.37: franja 🔔 siempre visible arriba (todas las pestañas) con lo que respondieron o pidieron los clientes ───── */
@@ -10853,19 +10935,21 @@ function crearInvitacion(el){
 /* 1.43 (I2): al cerrar sesión (o perderla) la franja 🔔, el panel Por hacer y el aviso de paquetes se borran,
  * y una respuesta que llegue tarde de la sesión anterior ya no se pinta. */
 function franjaLimpiar(){
+  FONDO = []; ULTIMA = {}; PC.d = null; PC.e = null; SG.d = null; // 1.58
   PORHACER = { f: 0, d: null }; BANDEJA = { f: 0, l: null }; ACC.pedidos = {}; ACC.personas = {}; quitarEditorPortal();
   ['novedades', 'porHacer', 'bandejaAviso'].forEach(function(k){ var el = $(k); if (el) { el.innerHTML = ''; el.style.padding = ''; } });
 }
 function pintarNovedades(){ var el = $('novedades'); if (el) { el.innerHTML = novedadesHtml(); el.style.padding = el.innerHTML ? '10px 12px 0' : ''; } }
 function revisarYConfirmar(psId, respId){
-  cargarApoyoPs().then(function(){ return asegurarClientes().catch(function(){}); }).then(function(){ return call('presupuestos', { presupuesto_id: psId }); }).then(function(r){
-    var x = r.data[0]; if (!x) return;
+  traerPresupuesto(psId).then(function(x){
+    if (!x) return;
     editorPresupuesto(x);
     if ((x.respuestas || []).some(function(z){ return z.id === respId; })) abrirConfirmarPs(respId);
   }).catch(function(){});
 }
 // Se actualiza sola cada 2 minutos y al volver a la app.
-setInterval(function(){ if (S.inicio && !DEMO && isAdmin()) porHacer(true); }, 120000);
+// 1.58: con la app fuera de la vista no pregunta nada; al volver se pone al día.
+setInterval(function(){ if (S.inicio && !DEMO && isAdmin() && aLaVista()) porHacer(true); }, 120000);
 document.addEventListener('visibilitychange', function(){ if (!document.hidden && S.inicio && !DEMO && isAdmin() && Date.now() - PORHACER.f > 30000) porHacer(true); });
 
 /* ───── 1.31: aviso al entrar de los paquetes por revisar (Bandeja EG) y de qué cliente es cada uno ───── */
@@ -10879,12 +10963,16 @@ function avisoBandejaHtml(){
 function avisoBandeja(forzar){
   if (DEMO || !isAdmin()) return;
   if (!forzar && Date.now() - BANDEJA.f < 120000) return;
-  BANDEJA.f = Date.now();
   var gs = GEN.s; // 1.43 (I2)
-  api('bandeja_listar', {}).then(function(r){
-    if (!r.ok || gs !== GEN.s || !S.inicio) return;
-    BANDEJA.l = r.data;
-    var el = $('bandejaAviso'); if (el) el.innerHTML = avisoBandejaHtml();
+  enFondo('bandeja', function(){ // 1.58: es la consulta más lenta (lee Drive): siempre al final, y sirve para el aviso y para el botón de Datos
+    if (gs !== GEN.s || !S.inicio || !isAdmin()) return;
+    BANDEJA.f = Date.now();
+    api('bandeja_listar', {}).then(function(r){
+      if (!r.ok || gs !== GEN.s || !S.inicio) return;
+      BANDEJA.l = r.data;
+      var el = $('bandejaAviso'); if (el) el.innerHTML = avisoBandejaHtml();
+      bandejaBoton();
+    });
   });
 }
 
@@ -11067,26 +11155,30 @@ function marcarMantAvisado(btn, items, avisado){
 }
 
 /* ───── 1.57: pestaña "Por cobrar": lo que toca hacer con la plata, en tarjetas. Reemplaza a la hoja Seguimiento (1.52). Nada se envía solo. ───── */
-var SG = { d: null }, PC = { d: null, n: 0 };
+var SG = { d: null }, PC = { d: null, e: null }; // PC.e (1.58): si lo que se ve es una copia
 function sgHace(n){ return n === null || n === undefined ? '' : n <= 0 ? 'hoy' : n === 1 ? 'ayer' : 'hace ' + n + ' días'; }
 function sgPrueba(x){ return x.prueba ? ' <span class="chip">Prueba</span>' : ''; }
 function irPorCobrar(){ cerrarHoja(); S.tab = 'cobrar'; renderTabs(); renderPorCobrar(); }
 function renderPorCobrar(){
   $('main').innerHTML = '<h2 class="section-title">Por cobrar</h2><div id="pcBody" class="empty">Cargando…</div>';
-  if (PC.d) pintarPorCobrar();
   return pcCargar();
 }
+/** 1.58: la última copia al tiro (con los botones detenidos) y lo actual apenas llega. */
 function pcCargar(){
-  var n = ++PC.n, gs = GEN.s;
-  return Promise.all([call('por_cobrar', {}), asegurarClientes().catch(function(){})]).then(function(r){ if (n !== PC.n || gs !== GEN.s) return; pcPoner(r[0].data); })
-    .catch(function(){ var b = $('pcBody'); if (b && !PC.d) b.innerHTML = 'No se pudo cargar. <button class="btn ghost" type="button" data-act="pc-recargar">Reintentar</button>'; });
+  var p = leerConCopia('por_cobrar', {}, function(d, e){
+    if (d) return pcPoner(d, e);
+    var b = $('pcBody'); if (b) b.innerHTML = 'No se pudo cargar. <button class="btn ghost" type="button" data-act="pc-recargar">Reintentar</button>';
+  });
+  asegurarClientes().catch(function(){}); // para los mensajes; no frena la lista
+  return p;
 }
 /** Si la pestaña está a la vista, trae lo actual; si no, se pedirá al entrar. */
-function pcRefrescar(){ if (S.tab === 'cobrar' && $('pcBody')) pcCargar(); else PC.d = null; porHacer(true); }
-function pcPoner(d){
-  PC.d = d; var co = function(l){ return l.filter(function(x){ return x.tipo === 'cobro'; }); };
+function pcRefrescar(){ if (S.tab === 'cobrar' && $('pcBody')) pcCargar(); porHacer(true); }
+function pcPoner(d, e){
+  PC.d = d; PC.e = e || null; var co = function(l){ return l.filter(function(x){ return x.tipo === 'cobro'; }); };
   SG.d = { hoy: d.hoy, pausa_dias: d.pausa_dias, cobros: co(d.por_enviar).concat(d.esperando_pago), presupuestos: d.esperando_respuesta.filter(function(x){ return !x.respuesta_id; }) };
-  sgContar(); pintarPorCobrar();
+  if (!e || !e.copia) sgContar(); // una copia no cambia el aviso de Por hacer
+  pintarPorCobrar();
 }
 /** 1.52.1: el aviso de Por hacer sigue a la lista, sin otra consulta. */
 function sgContar(){
@@ -11125,11 +11217,11 @@ function pintarPorCobrar(){
   if (d.sin_aperturas) h += '<div class="block" style="border-left:5px solid var(--senal)">Ahora no se puede saber quién abrió su enlace.</div>';
   h += sec('📤', 'Por enviar', d.por_enviar, function(x){ return x.tipo === 'cobro' ? pcCobro(x) : pcPs(x, true); }) + sec('⏳', 'Esperando respuesta', esp, function(x){ return pcPs(x); }) + sec('💰', 'Esperando pago', d.esperando_pago, function(x){ return pcCobro(x, true); });
   h += sec('🏷️', 'Falta poner precio', d.falta_precio.slice(0, PC.todos ? 999 : 5), function(x){ return pcTarjeta({ icono: '🔧', quien: x.cliente, prueba: x.prueba, que: x.descripcion + ' · ' + x.codigo, abre: pcAbre({ cli: x.cliente_id, tr: x.trabajo_id, nuevo: '1' }), chips: [['Terminado ' + sgHace(x.dias)]], botones: '<button class="btn go" type="button" ' + pcAbre({ cli: x.cliente_id, tr: x.trabajo_id, nuevo: '1' }) + '>Poner precio</button>' }); }, 'Terminados sin cobro anotado: ' + d.falta_precio.length + '. No salen como deuda hasta que anotes cuánto se cobra.');
-  if (!PC.todos && d.falta_precio.length > 5) h += '<button class="btn ghost" type="button" data-act="pc-todos" style="width:100%;margin-bottom:16px">Ver los otros ' + (d.falta_precio.length - 5) + '</button>';
+  if (!PC.todos && d.falta_precio.length > 5) h += '<button class="btn ghost" type="button" data-act="pc-todos" data-copia-ok style="width:100%;margin-bottom:16px">Ver los otros ' + (d.falta_precio.length - 5) + '</button>';
   if (!d.por_enviar.length && !esp.length && !d.esperando_pago.length && !d.falta_precio.length) h += '<div class="empty" style="margin-bottom:12px">✅ Nada por enviar ni por cobrar.</div>';
   if (d.revisar.length) h += '<div class="block"><h3>⚠️ Revisar antes de cobrar</h3><p class="s" style="margin:0 0 6px">Hay algo que aclarar primero, para no cobrar de más.</p>' + d.revisar.map(function(x){ return '<div style="margin-bottom:10px"><b>' + esc(x.cliente) + '</b>' + (x.monto ? ' · ' + pesos(x.monto) : '') + sgPrueba(x) + x.motivos.map(function(m){ return '<div class="s">' + esc(m) + '</div>'; }).join('') + pcBoton('cli-control', x.cliente_id, 'Ver cuentas') + '</div>'; }).join('') + '</div>';
   if (d.en_curso.length) h += '<div class="block"><h3>Todavía no toca cobrar</h3><p class="s" style="margin:0 0 6px">Cobros de trabajos sin terminar.</p>' + d.en_curso.map(function(x){ return '<div class="s" style="margin-top:4px">' + esc(x.cliente) + ' · ' + pesos(x.monto) + sgPrueba(x) + '</div>'; }).join('') + '</div>';
-  b.className = ''; b.innerHTML = h + '<p class="s" style="color:var(--acero)">Nada se envía solo. Después de escribirle a alguien, el recordatorio vuelve a los ' + d.pausa_dias + ' días, o antes si la deuda sube.</p>';
+  b.className = ''; b.innerHTML = copiaMarco(h + '<p class="s" style="color:var(--acero)">Nada se envía solo. Después de escribirle a alguien, el recordatorio vuelve a los ' + d.pausa_dias + ' días, o antes si la deuda sube.</p>', PC.e, 'pc-recargar');
 }
 function mensajeCobro(x, nombre){
   return 'Hola' + (nombre ? ' ' + nombre : '') + ', le escribimos de Eisen Garage. Según nuestro registro queda un saldo pendiente de ' + pesos(x.monto) + ':\n\n' + x.lineas.map(function(l){ return '• ' + l.texto + (x.lineas.length > 1 ? ': ' + pesos(l.monto) : ''); }).join('\n') +
@@ -11586,6 +11678,7 @@ function estadoRecordatorio(btn, estado){
 
 function abrirHoja(titulo, html, id, arriba){
   HOJA_ID = id || null; HOJA_PEDIDA = id || null; HOJA_N++;
+  if (id !== 'presupuestos') vistaCerrar('presupuestos'); // 1.58
   if (String(id || '').indexOf('ficha:') !== 0) vistaCerrar('ficha'); // 1.17 (R2-4) / 1.17.1 (R3-2): la ficha ya no está a la vista
   $('sheetTitle').textContent = titulo; $('sheetBody').innerHTML = html;
   $('sheet').className = 'sheet on'; $('sheetBack').className = 'sheet-back on'; foPintar(); // 1.55
@@ -11594,7 +11687,7 @@ function abrirHoja(titulo, html, id, arriba){
   var f = $('sheetBody').querySelector('button, input, select, textarea'); if (f) f.focus();
 }
 var HOJA_ID = null, HOJA_PEDIDA = null, HOJA_N = 0; // HOJA_N (1.51): cambia cada vez que se abre o cierra una hoja
-function cerrarHoja(){ pgFormCerrar(); HOJA_N++; HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; foPintar(); if (PE && PE.alVolver) refrescarEditor(); /* 1.49 */ }
+function cerrarHoja(){ pgFormCerrar(); HOJA_N++; HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); vistaCerrar('presupuestos'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; foPintar(); if (PE && PE.alVolver) refrescarEditor(); /* 1.49 */ }
 
 /* 1.47: del vehículo a sus trabajos abiertos y de vuelta. */
 function trabajosAbiertos(f){ return f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion !== 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; }); }
@@ -12320,7 +12413,15 @@ function hojaEnlace(titulo, intro, texto, url, clienteId, pie){
   abrirHoja(titulo, h);
   $('enTexto').addEventListener('input', function(){ $('enWa').href = 'https://wa.me/' + num + '?text=' + encodeURIComponent(this.value); });
 }
-function asegurarClientes(){ return S.clientes ? Promise.resolve(S.clientes) : call('clientes', {}).then(function(r){ S.clientes = r.data; return r.data; }); }
+/** 1.58: si ya se están pidiendo (y no se ha guardado nada entremedio), se espera esa misma respuesta en vez de pedirlos otra vez. */
+var CLI_P = null;
+function asegurarClientes(){
+  if (S.clientes) return Promise.resolve(S.clientes);
+  if (CLI_P && CLI_P.d === GEN.d && CLI_P.s === GEN.s) return CLI_P.p;
+  var yo = CLI_P = { d: GEN.d, s: GEN.s }, fin = function(){ if (CLI_P === yo) CLI_P = null; };
+  yo.p = call('clientes', {}).then(function(r){ fin(); S.clientes = r.data; return r.data; }, function(e){ fin(); throw e; });
+  return yo.p;
+}
 
 function renderWeb(){
   $('main').innerHTML = '<h2 class="section-title">Web</h2><p style="margin:-6px 0 12px;color:var(--acero)">Lo que llega de los clientes por los enlaces: solicitudes de trabajo y respuestas a presupuestos. Nada cambia en el registro hasta que lo confirmes.</p><div id="webBody" class="empty">Cargando…</div>';
@@ -12540,7 +12641,7 @@ function editarDesdePortal(tipo, id){
   var yo = PE; if (!yo) return;
   if (tipo === 'nombre') { abrirHoja('Nombre que ve el cliente', '<label class="f"><span>Nombre o apodo (vacío = solo "Hola")</span><input class="i" id="peNombre" maxlength="60" value="' + esc(yo.opc.nombre_publico || '') + '"></label><button class="btn big go" type="button" data-act="pe-guardar">Guardar</button>'); yo.edita = { tipo: 'nombre' }; return; }
   if (!id) return;
-  if (tipo === 'presupuesto') { yo.alVolver = true; asegurarClientes().then(function(){ abrirPresupuesto(id); }).catch(function(){}); return; }
+  if (tipo === 'presupuesto') { yo.alVolver = true; abrirPresupuesto(id); return; }
   if (tipo === 'historial') { yo.alVolver = true; abrirFicha(id); toast('En "Historial para el cliente": edita con 👁 Vista previa y publícalo ahí mismo.'); return; }
   var c = PE_CAMPOS[tipo]; if (!c) return;
   call('obtener', { tabla: c.tabla, id: id }).then(function(r){
@@ -12733,27 +12834,33 @@ function accionDirecto(a, id, el){
 var PSU = { lista:null, filtro:null, cat:null, cobros:null };
 function chipPs(e){ return '<span class="chip' + (e === 'Publicado' ? ' warn' : e === 'Autorizado' ? ' live' : '') + '">' + esc(e) + '</span>'; }
 function abrirPresupuestos(filtro){
-  PSU.filtro = filtro;
-  call('presupuestos', filtro).then(function(r){
-    PSU.lista = r.data;
+  PSU.filtro = filtro; var hoja = null;
+  return leerConCopia('presupuestos', filtro, function(d, e){ // 1.58: la última copia al tiro. Abrir uno siempre trae lo actual
+    if (!d || (hoja !== null && HOJA_N !== hoja)) return;
+    PSU.lista = d;
     var h = (filtro.trabajo_id ? (S.volverEq && S.ficha && S.ficha.equipo.id === S.volverEq && S.ficha.trabajos.some(function(tt){ return tt.trabajo.id === filtro.trabajo_id; }) ? volverHtml(S.volverEq) : '') + '<button class="btn big go" type="button" data-act="ps-nuevo" style="width:100%;margin-bottom:12px">Nuevo presupuesto</button>' : '<p class="s" style="color:var(--acero)">Para un presupuesto nuevo, ábrelo desde el trabajo o desde la ficha del vehículo.</p>') +
-      (r.data.length ? '<div class="list">' + r.data.map(function(x){
+      (d.length ? '<div class="list">' + d.map(function(x){
         var tm = tiempoPsTotales_(x.tiempo, Date.now(), S.inicio.valor_hora);
         var p = x.presupuesto, g = x.ganancia, m = g && g.venta && g.costo && !g.sin_costo ? Math.round(g.ganancia / g.venta * 100) : null; // 1.57: con alternativas no se suman los costos de todas
-        return '<button class="item" type="button" data-act="ps-abrir" data-id="' + esc(p.id) + '"><div class="body"><div class="t">' + esc(p.codigo) + ' · ' + esc(p.titulo) + '</div>' +
+        return '<button class="item" type="button" data-act="ps-abrir" data-copia-ok data-id="' + esc(p.id) + '"><div class="body"><div class="t">' + esc(p.codigo) + ' · ' + esc(p.titulo) + '</div>' +
           '<div class="s">' + esc(x.trabajo.codigo || '') + ' · ' + (x.totales.necesario.desde ? 'desde ' : '') + pesos(x.totales.necesario.total) + ' con IVA' + (x.totales.opcional.neto ? ' + opcional ' + pesos(x.totales.opcional.total) : '') + (m !== null ? ' · margen ' + m + ' %' : '') + '</div>' +
           '<div class="chips">' + chipPs(p.estado) + (tm.minutos ? '<span class="chip">' + fmtMin(tm.minutos) + ' presupuestando</span>' : '') + (p.vence_en && p.estado === 'Publicado' ? '<span class="chip">hasta ' + esc(fmtFecha(p.vence_en)) + '</span>' : '') + (x.respuestas.filter(function(z){ return z.estado === 'Nueva'; }).length ? '<span class="chip warn">respuesta nueva</span>' : '') + '</div></div></button>';
       }).join('') + '</div>' : '<div class="empty">Sin presupuestos.</div>');
-    abrirHoja('Presupuestos', h);
-  }).catch(function(){});
+    h = copiaMarco(h, e, 'ps-lista-rec');
+    if (hoja === null) { abrirHoja('Presupuestos', h, 'presupuestos'); hoja = HOJA_N; } else $('sheetBody').innerHTML = h;
+  });
 }
 function cargarApoyoPs(){
-  var a = PSU.cat ? Promise.resolve() : call('catalogo', {}).then(function(r){ PSU.cat = r.data.items; }).catch(function(){ PSU.cat = []; });
+  var a = PSU.cat ? Promise.resolve() : call('catalogo', { sin_drive: true }).then(function(r){ PSU.cat = r.data.items; }).catch(function(){ PSU.cat = []; });
   var b = PSU.cobros ? Promise.resolve() : call('listar', { tabla: 'CUENTAS_COBRO' }).then(function(r){ PSU.cobros = r.data.filter(function(x){ return x.activo === true; }); }).catch(function(){ PSU.cobros = []; });
   return Promise.all([a, b]);
 }
+/** 1.58: el presupuesto, el catálogo, los medios de cobro y los clientes se piden juntos. El presupuesto siempre viene del servidor, nunca de una copia. */
+function traerPresupuesto(id){
+  return Promise.all([call('presupuestos', { presupuesto_id: id }), cargarApoyoPs(), asegurarClientes().catch(function(){})]).then(function(r){ return r[0].data[0]; });
+}
 function abrirPresupuesto(id){
-  cargarApoyoPs().then(function(){ return call('presupuestos', { presupuesto_id: id }); }).then(function(r){ var x = r.data[0]; if (x) editorPresupuesto(x); }).catch(function(){});
+  traerPresupuesto(id).then(function(x){ if (x) editorPresupuesto(x); }).catch(function(){});
 }
 function nuevoPresupuesto(titulo){
   var tid = PSU.filtro && PSU.filtro.trabajo_id; if (!tid) return;
@@ -13394,10 +13501,10 @@ function renderDatos(){
     '<div class="inline" style="flex-wrap:wrap;margin-top:8px"><button class="btn ghost" data-act="cp-nuevas">Capturas nuevas</button><button class="btn ghost" data-act="ga-mes">Gastos del mes</button>' + (S.inicio.contabilidad ? '<button class="btn ghost" data-act="ctb-ver">🧾 Contabilidad</button>' : '') + '<button class="btn ghost" data-act="fa-ver">Cuentas con mamá</button><button class="btn ghost" data-act="velocidad">Velocidad</button><button class="btn ghost" data-act="reloj-ver">EG Reloj</button><button class="btn ghost" data-act="pl-abrir">Descartar pendientes</button><button class="btn ghost" data-act="lz-abrir">🧹 Limpieza rápida</button></div></div><div id="dtLista" class="empty">Cargando…</div>';
   $('dtTabla').addEventListener('change', function(){ D.tabla = this.value; cargarDatos(); });
   $('dtCliente').addEventListener('change', function(){ D.cliente = this.value; cargarDatos(); });
-  D.refs = {};
-  contarBandeja();
+  D.refs = {}; bandejaBoton();
   refsDe('CLIENTES').then(function(cs){ $('dtCliente').innerHTML = '<option value="">Todos</option>' + cs.map(function(c){ return '<option value="' + esc(c.id) + '"' + (c.id === D.cliente ? ' selected' : '') + '>' + esc(c.nombre) + '</option>'; }).join(''); }).catch(function(){});
   cargarDatos();
+  contarBandeja(); // 1.58: al final, para no frenar las listas
 }
 function cargarDatos(){
   var p = { tabla: D.tabla };
@@ -14288,13 +14395,8 @@ function abrirPaquete(){
     }).join('') + '</div>';
   });
 }
-function contarBandeja(){
-  if (DEMO || !isAdmin()) return;
-  api('bandeja_listar', {}).then(function(r){
-    var b = document.querySelector('[data-act="pq-abrir"]');
-    if (b && r.ok) b.textContent = 'Cargar desde IA' + (r.data.length ? ' (' + r.data.length + ')' : '');
-  });
-}
+function contarBandeja(){ avisoBandeja(true); }
+function bandejaBoton(){ var b = S.tab === 'datos' && document.querySelector('#main [data-act="pq-abrir"]'); if (b && BANDEJA.l) b.textContent = 'Cargar desde IA' + (BANDEJA.l.length ? ' (' + BANDEJA.l.length + ')' : ''); }
 /** Acepta el JSON solo o rodeado de texto o de ``` (lo que suele copiarse desde un chat). */
 function leerPaquete(txt){
   var a = txt.indexOf('{'), b = txt.lastIndexOf('}');
@@ -14415,6 +14517,7 @@ function aplicarPaquete(btn){
 document.addEventListener('click', function(ev){
   var el = ev.target.closest('[data-act]'); if (!el) return;
   var a = el.getAttribute('data-act'), id = el.getAttribute('data-id');
+  if (copiaDetiene(el)) return; // 1.58
   if (a === 'tab'){ S.volverEq = null; S.tab = el.getAttribute('data-tab'); vistaCerrar('clientes'); vistaCerrar('listar'); renderTabs(); render(); } // 1.17.1 (R3-2)
   else if (a === 'trabajo') { S.volverEq = null; abrirTrabajo(id); }
   else if (a === 'trabajo-f') abrirTrabajo(id);
@@ -14489,7 +14592,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'ap-abrir') abrirAcepto(id);
   else if (a === 'ap-trabajo') aceptoTrabajo(id, el);
   else if (a === 'ap-ok') apGuardar(el);
-  else if (a === 'sg-mensaje') abrirSegMensaje(el.getAttribute('data-tipo'), id);
+  else if (a === 'sg-mensaje') { var sgT = el.getAttribute('data-tipo'), sgH = HOJA_N; asegurarClientes().catch(function(){}).then(function(){ if (HOJA_N === sgH) abrirSegMensaje(sgT, id); }); } // 1.58: con el teléfono a mano
   else if (a === 'sg-copiar') copiarTexto($('sgTexto').value, 'Mensaje copiado.');
   else if (a === 'sg-escrito') marcarSeg(el, el.getAttribute('data-tipo'), id, true);
   else if (a === 'sg-quitar') marcarSeg(el, el.getAttribute('data-tipo'), id, false);
@@ -14502,9 +14605,10 @@ document.addEventListener('click', function(ev){
   else if (a === 'sol-hecho-ok') confirmarSolHecho(id, el);
   else if (a === 'po-revocar') abrirRevocarPortal();
   else if (a === 'po-revocar-ok') { var pm = $('prMotivo').value.trim(); if (!pm) { toast('Indica el motivo.', 'err'); return; } el.disabled = true; call('portal_revocar', { cliente_id: S.portal.cliente_id, motivo: pm, op_id: opId() }).then(function(){ toast('Portal revocado.'); abrirPortal(S.portal.cliente_id); }).catch(function(){ el.disabled = false; }); }
-  else if (a === 'ps-lista-tr') asegurarClientes().then(function(){ abrirPresupuestos({ trabajo_id: id }); }).catch(function(){ abrirPresupuestos({ trabajo_id: id }); });
+  else if (a === 'ps-lista-tr') { abrirPresupuestos({ trabajo_id: id }); asegurarClientes().catch(function(){}); }
+  else if (a === 'ps-lista-rec') abrirPresupuestos(PSU.filtro);
   else if (a === 'ps-lista-cli') abrirPresupuestos({ cliente_id: id });
-  else if (a === 'ps-abrir') asegurarClientes().then(function(){ abrirPresupuesto(id); }).catch(function(){ abrirPresupuesto(id); });
+  else if (a === 'ps-abrir') abrirPresupuesto(id);
   else if (a === 'ps-nuevo') nuevoPresupuesto();
   else if (a === 'ps-item') { leerItemsPs(); PSU.items.push({ tipo: 'Repuesto', cantidad: 1, opcional: false }); pintarItemsPs(); }
   else if (a === 'ps-mg') tocarMargen(el, el.closest('.psItem').querySelector('.piMargen'));
@@ -14596,6 +14700,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'ga-nuevo') { D.tabla = 'GASTOS'; cerrarHoja(); renderDatos(); abrirFormulario(null); }
   else if (a === 'fa-ver') { FA_CORTE = 0; mostrarFamilia(); }
   else if (a === 'velocidad') mostrarTiempos();
+  else if (a === 'velocidad-copiar') copiarTexto(tiemposTexto(), 'Tiempos copiados.');
   else if (a === 'reloj-ver') mostrarReloj();
   else if (a === 'reloj-crear') {
     var nom = $('relNombre') ? $('relNombre').value.trim() : '';
