@@ -10324,7 +10324,7 @@ function api(action, payload){
   // Con llave de acceso no se manda el token de Google (salvo para sacar la llave).
   var usarLlave = S.acceso && action !== 'acceso_abrir';
   var body = JSON.stringify({ action: action, payload: payload, id_token: usarLlave ? null : S.token, sesion: usarLlave ? S.acceso : null, ctx_luego: true });
-  var t0 = Date.now(), callado = action === 'contextos_al_dia', gs = GEN.s;
+  var t0 = Date.now(), callado = action === 'contextos_al_dia', gs = GEN.s, gr = GEN.r, perdido = false;
   function intento(n, ocupado){
     ocupado = ocupado || 0;
     return fetch(APP_CONFIG.API_URL, { method:'POST', headers:{ 'Content-Type':'text/plain;charset=utf-8' }, body: body, redirect:'follow' })
@@ -10338,6 +10338,7 @@ function api(action, payload){
         if (r && r.ctx_pend && gs === GEN.s) contextosLuego();
         return r; })
       .catch(function(e){
+        perdido = true; // 1.58.1: este intento quedó sin respuesta: el servidor pudo haberlo hecho
         // Reintento con el mismo op_id: el servidor no lo aplica dos veces.
         if (n < 2) return new Promise(function(res){ setTimeout(res, 1200); }).then(function(){ return intento(n + 1, ocupado); });
         anotarTiempo(action, Date.now() - t0, null, n, 'RED');
@@ -10345,7 +10346,11 @@ function api(action, payload){
       });
   }
   VUELO++;
-  return intento(1).then(function(r){ VUELO--; fondoSeguir(); return r; }, function(e){ VUELO--; fondoSeguir(); throw e; });
+  return intento(1).then(function(r){ VUELO--; fondoSeguir();
+    // 1.58.1: una consulta pedida con el rol anterior no se usa ni se guarda. Un guardado sí se informa: ya quedó hecho.
+    if (r && r.ok && gr !== GEN.r && r.w !== true && action !== 'inicio') return { ok: false, error: { code: 'ROL_CAMBIADO', message: 'Cambiaron tus permisos.' } };
+    if (r && r.ok === false && perdido) r.perdido = true;
+    return r; }, function(e){ VUELO--; fondoSeguir(); throw e; });
 }
 /* ───── 1.58: lo de segundo plano (Por hacer, Bandeja) no se pone delante de lo que estás mirando ─────
  * El servidor atiende de a una consulta: esto espera a que no quede ninguna en camino, va de a una, y con la app fuera de la vista no pide nada.
@@ -10396,8 +10401,9 @@ var MEMO = {};               // lecturas de esta sesión (se borran al guardar c
 var MEMO_PERSISTE = { inicio:1, clientes:1, por_cobrar:1 }; // estas quedan guardadas en el equipo para abrir la app al tiro
 var MEMO_TTL = 12 * 3600000; // 1.16 (R-9): ninguna copia sirve después de 12 horas (ni en memoria ni en el equipo)
 // 1.16 (R-2, R-5): "generaciones". GEN.s sube al cambiar de sesión; GEN.d sube con cada cambio guardado.
+// 1.58.1: GEN.r sube cuando a la persona le cambian el rol (ver rolBorrar).
 // Una respuesta pedida en otra generación se descarta: no pinta ni se guarda. SEQ: la respuesta más nueva por clave gana.
-var GEN = { s: 0, d: 0 }, SEQ = {};
+var GEN = { s: 0, d: 0, r: 0 }, SEQ = {};
 function memoClave(action, payload){ return 'egc:' + String(S.acceso || '').slice(0, 12) + ':' + action + ':' + JSON.stringify(payload || {}); }
 function memoLeer(k, action){
   var x = MEMO[k];
@@ -10412,7 +10418,8 @@ function memoGuardar(k, action, r){
 }
 function memoBorrar(){
   // 1.17 (R2-3): SEQ no se borra: así una lectura pedida antes de un guardado sigue viva, nota el cambio (GEN.d) y pide la versión nueva.
-  MEMO = {};
+  // 1.58.1: también la última copia de Por cobrar y Presupuestos: después de guardar, lo anterior no se vuelve a mostrar.
+  MEMO = {}; ULTIMA = {};
   try { Object.keys(localStorage).forEach(function(k){ if (k.indexOf('egc:') === 0) localStorage.removeItem(k); }); } catch (e) {}
 }
 // 1.17 (R2-4): el aviso "sin actualizar" es por vista (inicio, clientes, listar, ficha) y por lo que esa vista muestra (clave):
@@ -10464,6 +10471,11 @@ function leer(action, payload, render, onError, avisar){
       var nuevo = !m || JSON.stringify(r.data) !== m.j;
       memoGuardar(k, action, r); copiaQuitar(action, k);
       if (!m) mostrar(r, false); else if (nuevo || avisar) mostrar(r, false, true);
+    }, function(e){
+      // 1.58.1: cambió el rol mientras venía: se pide de nuevo solo si esa vista sigue abierta (el servidor decide si la puede ver).
+      if (e.code !== 'ROL_CAMBIADO') throw e;
+      if (!vigente() || ACTIVA[action] !== k) return;
+      m = null; g.d = GEN.d; return traer();
     });
   };
   if (m) {
@@ -10475,21 +10487,30 @@ function leer(action, payload, render, onError, avisar){
 }
 /* ───── 1.58: pantallas que muestran la última copia mientras llega lo actual (Por cobrar y las listas de presupuestos) ─────
  * La copia se ve al tiro, con su hora, pero con los botones detenidos: nadie cobra, escribe ni edita sobre datos viejos. Se activan solos cuando llega
- * lo actual; si no llega, siguen detenidos y se puede reintentar. pintar(datos, e): e = { copia, f, fallo }; datos null = no hay nada que mostrar. */
+ * lo actual; si no llega, siguen detenidos y se puede reintentar. pintar(datos, e): e = { copia, f, fallo }; datos null = no hay nada que mostrar.
+ * 1.58.1: si se guardó algo desde esa copia (o no hay ninguna), pintar(null, { espera: true }): dice "Actualizando…" y no deja en pantalla lo anterior. */
 var ULTIMA = {}, RECIEN = 10000;
 function leerConCopia(action, payload, pintar){
-  var k = memoClave(action, payload), m = DEMO ? null : memoLeer(k, action), u = DEMO ? null : ULTIMA[k];
+  var k = memoClave(action, payload), m = DEMO ? null : memoLeer(k, action), u = DEMO ? null : ULTIMA[k], gd = GEN.d;
   if (m && (!u || m.f > u.f)) u = { d: m.r.data, f: m.f };
   if (u && Date.now() - u.f >= MEMO_TTL) { delete ULTIMA[k]; u = null; }
   // Llegó hace unos segundos y no se ha guardado nada desde entonces: es lo actual.
   if (u && u.g === GEN.d && Date.now() - u.f < RECIEN) { pintar(u.d, { copia: false, f: u.f }); return Promise.resolve(); }
-  if (u) pintar(u.d, { copia: true, f: u.f });
+  if (u) pintar(u.d, { copia: true, f: u.f }); else pintar(null, { espera: true });
   return leer(action, payload, function(r, copia){
     if (copia) return;
     if (!DEMO) ULTIMA[k] = { d: r.data, f: Date.now(), g: GEN.d };
     pintar(r.data, { copia: false, f: Date.now() });
-  }, function(){ if (u) pintar(u.d, { copia: true, f: u.f, fallo: true }); else pintar(null, { copia: true, fallo: true }); }, true);
+  }, function(err){
+    // 1.58.1: ya no tiene permiso para verlo (le cambiaron el rol): no queda ninguna copia, ni en pantalla ni en el equipo.
+    if (err && err.code === 'NO_PERMITIDO') { u = null; copiaQuitar(action); rolBorrar(); }
+    // Si se guardó algo mientras se pedía, la copia de antes tampoco sirve.
+    if (u && gd === GEN.d) pintar(u.d, { copia: true, f: u.f, fallo: true }); else { copiaQuitar(action, k); pintar(null, { copia: true, fallo: true }); }
+  }, true);
 }
+/** 1.58.1: cambió lo que la persona puede ver: se borra lo leído con el rol anterior, y lo que venga en camino no se guarda (ver api). */
+function rolBorrar(){ GEN.r++; memoBorrar(); franjaLimpiar(); S.clientes = null; CLI_P = null; }
+function textoEspera(){ return GEN.d ? 'Actualizando…' : 'Cargando…'; }
 function copiaDe(f){ var d = new Date(f), z = function(n){ return (n < 10 ? '0' : '') + n; }; return d.toDateString() === new Date().toDateString() ? 'de las ' + z(d.getHours()) + ':' + z(d.getMinutes()) : 'del ' + fechaHora(d.toISOString()); }
 /** Envuelve lo que se dibuja: con copia, el aviso arriba y todo lo demás detenido (lo revisa el clic general). */
 function copiaMarco(h, e, reintentar){
@@ -10533,30 +10554,39 @@ function mostrarTiempos(){
   if (et.length) h += '<h3 style="margin:18px 0 4px">En qué se va el tiempo</h3><p class="s">Promedio en segundos, de la más lenta a la más rápida. <b>Turno</b>: esperar a que termine otra consulta. <b>Preparar</b>: leer la planilla y armar el resultado. <b>Guardar</b>: anotar y escribir. <b>Revisar</b>: comprobar que quedó guardado. <b>Otros</b>: Drive y entrada. <b>Red</b>: internet y Google.</p>' +
     '<div class="tw"><table class="h"><thead><tr><th>Acción</th>' + ETAPAS.map(function(e){ return '<th class="n">' + e[1] + '</th>'; }).join('') + '<th class="n">Total</th></tr></thead><tbody>' +
     et.map(function(x){ return '<tr><td>' + esc(x.a) + ' <span class="s">×' + x.n + '</span></td>' + ETAPAS.map(function(e){ return '<td class="n">' + (x[e[0]] === null ? '—' : (x[e[0]] / 1000).toFixed(1)) + '</td>'; }).join('') + '<td class="n"><b>' + (x.t / 1000).toFixed(1) + '</b></td></tr>'; }).join('') + '</tbody></table></div>' +
+    (function(l){ return l.length ? '<h3 style="margin:18px 0 4px">Qué hace al preparar un guardado</h3><p class="s">Parte de la columna "Preparar". <b>Diario</b>: revisar que no quede un guardado a medias. <b>Tablas</b>: leer la planilla (entre paréntesis, cuántas). <b>Web</b>: leer lo publicado a clientes. <b>Calcular</b>: el resto.</p><div class="tw"><table class="h"><thead><tr><th>Acción</th>' + PREP.map(function(e){ return '<th class="n">' + e[1] + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      l.map(function(x){ return '<tr><td>' + esc(x.a) + '</td>' + PREP.map(function(e){ return '<td class="n">' + (x[e[0]] / 1000).toFixed(1) + (e[0] === 'tablas' && x.n_tablas !== null ? ' (' + Math.round(x.n_tablas) + ')' : '') + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>' : ''; })(et.filter(function(x){ return x.calcular !== null; })) + // 1.58.1
     '<button class="btn ghost" type="button" data-act="velocidad-copiar" style="margin-top:10px">Copiar tiempos</button><p class="s" style="margin-top:6px">Copia solo nombres de acciones y segundos: sin clientes ni montos.</p>';
-  abrirHoja('Velocidad de la app', h);
+  abrirHoja('Velocidad de la app', h, null, true); // 1.58.1: desde arriba (el primer botón está al final)
 }
 var ETAPAS = [['turno', 'Turno'], ['preparar', 'Preparar'], ['guardar', 'Guardar'], ['revisar', 'Revisar'], ['otros', 'Otros'], ['red', 'Red']];
+var PREP = [['abrir', 'Abrir planilla'], ['diario', 'Diario'], ['tablas', 'Tablas'], ['publico', 'Web'], ['calcular', 'Calcular']]; // 1.58.1
 /** De los ms acumulados que manda el servidor a lo que duró cada etapa. null = no hay dato. */
 function etapasDe(x){
   var p = x.p, num = function(v){ return typeof v === 'number' && isFinite(v); }; if (!p || !num(p.espera) || !num(p.accion) || !num(p.verificar) || !num(x.s)) return null;
   var g = num(p.armado) && num(p.escrito) && p.escrito >= p.armado, no = function(v){ return Math.max(0, v); };
-  return { turno: p.espera, preparar: no((g ? p.armado : p.accion) - p.espera), guardar: g ? p.escrito - p.armado : null, revisar: no(p.verificar - (g ? p.escrito : p.accion)), otros: no(x.s - p.verificar), red: no(x.t - x.s), t: x.t };
+  // 1.58.1: en un guardado, qué hizo mientras preparaba. calcular = lo que queda.
+  var q = g && p.prep && PREP.every(function(z){ return z[0] === 'calcular' || num(p.prep[z[0]]); }) ? p.prep : null, prep = no(p.armado - p.espera);
+  return { abrir: q ? q.abrir : null, diario: q ? q.diario : null, tablas: q ? q.tablas : null, publico: q ? q.publico : null, calcular: q ? no(prep - q.abrir - q.diario - q.tablas - q.publico) : null, n_tablas: q && num(q.n) ? q.n : null,
+    turno: p.espera, preparar: no((g ? p.armado : p.accion) - p.espera), guardar: g ? p.escrito - p.armado : null, revisar: no(p.verificar - (g ? p.escrito : p.accion)), otros: no(x.s - p.verificar), red: no(x.t - x.s), t: x.t };
 }
 function etapasResumen(l){
   var por = {};
   l.forEach(function(x){ var e = x.e ? null : etapasDe(x); if (!e) return; (por[x.a] = por[x.a] || []).push(e); });
   return Object.keys(por).map(function(a){
     var es = por[a], o = { a: a, n: es.length };
-    ETAPAS.map(function(e){ return e[0]; }).concat('t').forEach(function(k){ var v = es.map(function(e){ return e[k]; }).filter(function(z){ return z !== null; }); o[k] = v.length ? v.reduce(function(s, z){ return s + z; }, 0) / v.length : null; });
+    ETAPAS.concat(PREP).map(function(e){ return e[0]; }).concat('t', 'n_tablas').forEach(function(k){ var v = es.map(function(e){ return e[k]; }).filter(function(z){ return z !== null; }); o[k] = v.length ? v.reduce(function(s, z){ return s + z; }, 0) / v.length : null; });
     return o;
   }).sort(function(a, b){ return b.t - a.t; });
 }
 function tiemposTexto(){
   var l = []; try { l = JSON.parse(localStorage.getItem(TIEMPOS_KEY) || '[]'); } catch (e) {}
-  return ['accion;veces;' + ETAPAS.map(function(e){ return e[0]; }).join(';') + ';total'].concat(etapasResumen(l).map(function(x){ return [x.a, x.n].concat(ETAPAS.map(function(e){ return x[e[0]] === null ? '' : (x[e[0]] / 1000).toFixed(1); }), (x.t / 1000).toFixed(1)).join(';'); })).join('\n');
+  var s = function(x){ return function(e){ return x[e[0]] === null ? '' : (x[e[0]] / 1000).toFixed(1); }; }, k = function(e){ return e[0]; };
+  return ['accion;veces;' + ETAPAS.map(k).join(';') + ';total;' + PREP.map(k).join(';') + ';n_tablas'].concat(etapasResumen(l).map(function(x){ return [x.a, x.n].concat(ETAPAS.map(s(x)), (x.t / 1000).toFixed(1), PREP.map(s(x)), x.n_tablas === null ? '' : x.n_tablas.toFixed(1)).join(';'); })).join('\n');
 }
 
+// 1 = solo si era un guardado (lleva op_id); una consulta sin señal conserva su copia. 2 = siempre es un guardado.
+var DUDA = { RED: 1, INTERNO: 1, NO_VERIFICADO: 2, GUARDADO_INTERRUMPIDO: 2 };
 function call(action, payload){
   var gs = GEN.s; // 1.17 (R2-5): sesión con la que se pidió
   return api(action, payload).then(function(r){
@@ -10565,13 +10595,19 @@ function call(action, payload){
     // 1.16 (R-11): lo decide el servidor (w = fue un cambio); con un servidor anterior, se usa la lista local.
     if (r && r.ok && (r.w === true || (r.w === undefined && !LECTURAS[action]))) { GEN.d++; memoBorrar(); }
     if (!r.ok){
-      var e = r.error || {};
+      var e = r.error || {}, msj = e.message || 'Error';
       // 1.16 (R-4): sesión vencida o cuenta dada de baja: se borra todo lo guardado y se vuelve al inicio de sesión.
       if (e.code === 'NO_AUTENTICADO' || (e.code === 'NO_AUTORIZADO' && action !== 'acceso_abrir')) { S.token = null; borrarAcceso(); S.inicio = null; cerrarHoja(); renderLogin(); }
-      toast(e.message || 'Error', 'err');
+      // 1.58.1: guardado en duda (se cortó la señal, o no se pudo confirmar): pudo quedar hecho, así que lo leído antes ya no se da por actual.
+      // También si se perdió la respuesta de un intento y el reintento terminó en error (por ejemplo OCUPADO).
+      if (DUDA[e.code] === 2 || (payload && payload.op_id && (DUDA[e.code] || r.perdido))) {
+        GEN.d++; memoBorrar(); pcDetener();
+        if (DUDA[e.code] !== 2) msj = (e.code === 'RED' || e.code === 'OCUPADO' ? 'No llegó la respuesta del servidor.' : msj) + ' Puede haber quedado guardado: revisa antes de repetir.';
+      }
+      if (e.code !== 'ROL_CAMBIADO') toast(msj, 'err');
       // Guardado cortado o no verificado: se recarga para no repetir sobre datos viejos.
       if (e.code === 'GUARDADO_INTERRUMPIDO' || e.code === 'NO_VERIFICADO') { cerrarHoja(); setTimeout(function(){ cargar(); }, 1500); }
-      var err = new Error(e.message); err.code = e.code; err.details = e.details; throw err;
+      var err = new Error(msj); err.code = e.code; err.details = e.details; throw err;
     }
     showWarnings(r.warnings);
     return r;
@@ -10652,7 +10688,9 @@ function cargar(){
   return new Promise(function(ok, mal){
     CARGA_ESPERAN.push({ ok: ok, mal: mal, s: GEN.s });
     leer('inicio', {}, function(r){
-      S.inicio = r.data;
+      var rol = S.inicio && S.inicio.rol; S.inicio = r.data;
+      // 1.58.1: le cambiaron el rol: lo guardado con el rol anterior se borra y, si ahora es técnico, sale de lo que ya no puede ver.
+      if (rol && rol !== r.data.rol) { rolBorrar(); if (!isAdmin()) { cerrarHoja(); vistaCerrar('clientes'); vistaCerrar('listar'); if (['trabajos', 'vehiculos', 'horas'].indexOf(S.tab) < 0) S.tab = 'trabajos'; } }
       $('who').textContent = r.data.usuario.nombre;
       $('who').title = r.data.rol === 'Tecnico' ? 'Técnico' : r.data.rol === 'Administracion' ? 'Administración' : 'Administrador';
       // Si hay una hoja abierta (ficha, formulario), la pantalla de fondo se actualiza sin cerrarla.
@@ -11167,11 +11205,15 @@ function renderPorCobrar(){
 function pcCargar(){
   var p = leerConCopia('por_cobrar', {}, function(d, e){
     if (d) return pcPoner(d, e);
-    var b = $('pcBody'); if (b) b.innerHTML = 'No se pudo cargar. <button class="btn ghost" type="button" data-act="pc-recargar">Reintentar</button>';
+    PC.e = { vacia: true }; // 1.58.1: mientras no llegue lo actual, nada vuelve a dibujar lo anterior
+    var b = $('pcBody'); if (!b) return;
+    b.className = 'empty'; b.innerHTML = e.espera ? textoEspera() : 'No se pudo cargar. <button class="btn ghost" type="button" data-act="pc-recargar">Reintentar</button>';
   });
   asegurarClientes().catch(function(){}); // para los mensajes; no frena la lista
   return p;
 }
+/** 1.58.1: un guardado quedó en duda: lo que está en pantalla pasa a copia detenida, con Reintentar. */
+function pcDetener(){ if (S.tab === 'cobrar' && PC.d && PC.e && !PC.e.copia && !PC.e.vacia) pcPoner(PC.d, { copia: true, f: PC.e.f, fallo: true }); }
 /** Si la pestaña está a la vista, trae lo actual; si no, se pedirá al entrar. */
 function pcRefrescar(){ if (S.tab === 'cobrar' && $('pcBody')) pcCargar(); porHacer(true); }
 function pcPoner(d, e){
@@ -11209,7 +11251,7 @@ function pcPs(x, enviar){
     botones: pcBoton('ap-abrir', x.presupuesto_id, '👍 Aceptó por WhatsApp', 'go') + pcBoton('sg-mensaje', x.presupuesto_id, 'Recordar', x.espera ? 'ghost' : '', ' data-tipo="presupuesto"') + (x.espera === 'escrito' ? pcBoton('sg-quitar', x.presupuesto_id, 'Quitar marca', 'ghost', ' data-tipo="presupuesto"') : '') }));
 }
 function pintarPorCobrar(){
-  var d = PC.d, b = $('pcBody'); if (!b || !d) return;
+  var d = PC.d, b = $('pcBody'); if (!b || !d || (PC.e && PC.e.vacia)) return;
   var sec = function(icono, titulo, l, f, nota){ return l.length ? '<section class="pcS"><h3>' + icono + ' ' + titulo + ' <span class="chip">' + l.length + '</span></h3>' + (nota ? '<p class="s">' + nota + '</p>' : '') + l.map(f).join('') + '</section>' : ''; };
   var deuda = SG.d.cobros.filter(function(x){ return !x.prueba; }).reduce(function(s, x){ return s + x.monto; }, 0), esp = d.esperando_respuesta.slice().sort(function(a, c){ return (c.respuesta_id ? 1 : 0) - (a.respuesta_id ? 1 : 0); });
   var h = '<div class="pcG"><span>Te deben</span><b>' + pesos(deuda) + '</b></div>';
@@ -12836,7 +12878,12 @@ function chipPs(e){ return '<span class="chip' + (e === 'Publicado' ? ' warn' : 
 function abrirPresupuestos(filtro){
   PSU.filtro = filtro; var hoja = null;
   return leerConCopia('presupuestos', filtro, function(d, e){ // 1.58: la última copia al tiro. Abrir uno siempre trae lo actual
-    if (!d || (hoja !== null && HOJA_N !== hoja)) return;
+    if (hoja !== null && HOJA_N !== hoja) return;
+    if (!d) { // 1.58.1: sin copia que sirva, la hoja se abre igual y dice qué pasa
+      var v = '<div class="empty">' + (e.espera ? textoEspera() : 'No se pudo cargar. <button class="btn ghost" type="button" data-act="ps-lista-rec">Reintentar</button>') + '</div>';
+      if (hoja === null) { abrirHoja('Presupuestos', v, 'presupuestos'); hoja = HOJA_N; } else $('sheetBody').innerHTML = v;
+      return;
+    }
     PSU.lista = d;
     var h = (filtro.trabajo_id ? (S.volverEq && S.ficha && S.ficha.equipo.id === S.volverEq && S.ficha.trabajos.some(function(tt){ return tt.trabajo.id === filtro.trabajo_id; }) ? volverHtml(S.volverEq) : '') + '<button class="btn big go" type="button" data-act="ps-nuevo" style="width:100%;margin-bottom:12px">Nuevo presupuesto</button>' : '<p class="s" style="color:var(--acero)">Para un presupuesto nuevo, ábrelo desde el trabajo o desde la ficha del vehículo.</p>') +
       (d.length ? '<div class="list">' + d.map(function(x){
