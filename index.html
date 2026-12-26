@@ -241,6 +241,7 @@ var CONTRACT = {
     tipo_cantidad: ['Capacidad', 'Cargado', 'Consumido', 'Medido', 'Comprado', 'Informado'],
     estado_comercial: ['Por confirmar', 'Propuesto', 'Cotizado', 'Autorizado', 'Anulado'],
     estado_ejecucion: ['Pendiente', 'En curso', 'Ejecutado'],
+    en_reloj: ['Sí', 'No'], // 1.58.3
     estado_revision: ['Sin revisar', 'Revisado', 'Observado'],
     estado_pago_trabajo: ['Por confirmar', 'No aplica', 'Pendiente', 'Parcial', 'Pagado'],
     modalidad_sesion: ['En vivo', 'Posterior'],
@@ -447,7 +448,9 @@ var CONTRACT = {
         { k: 'resumen_cliente', t: 'long' },
         { k: 'fuente', t: 'text' },
         { k: 'notas', t: 'long' },
-        { k: 'fecha_aproximada', t: 'bool', tec: 'r', d: 'Sí = trabajo del historial con fecha estimada (ej. "hace 3 años": usa una fecha aproximada). Se muestra como "aprox. año". No lleva cobros, salvo que Víctor los autorice en la vista previa de un paquete.' }
+        { k: 'fecha_aproximada', t: 'bool', tec: 'r', d: 'Sí = trabajo del historial con fecha estimada (ej. "hace 3 años": usa una fecha aproximada). Se muestra como "aprox. año". No lleva cobros, salvo que Víctor los autorice en la vista previa de un paquete.' },
+        { k: 'en_reloj', t: 'enum', e: 'en_reloj', d: '1.58.3: si se ve en EG Reloj. Vacío = automático: se ve, salvo las cotizaciones y lo «Cotizado» sin empezar.' },
+        { k: 'en_reloj_v', t: 'text', calc: true, d: '1.58.3: versiones que solo cambiaron en_reloj (ej. v5a7), para que elegir qué se ve en el reloj no choque con quien está editando el trabajo.' }
       ]
     },
     ASIGNACIONES: {
@@ -1542,7 +1545,7 @@ function updateRow_(ctx, table, id, version, changes, meta) {
   if (!meta.system && !rowVisible_(ctx, table, prev)) fail_('NO_EXISTE', table + ' no existe: ' + id);
   if (meta.opId && prev.ultima_op === meta.opId) { checkSameOp_(ctx, prev, meta.opId); return { row: prev, duplicate: true, warnings: [] }; }
   if (prev.anulado === true && !meta.system) fail_('ANULADO', 'El registro ' + prev.codigo + ' está anulado.');
-  if (!meta.skipVersion && Number(version) !== Number(prev.version)) {
+  if (!meta.skipVersion && !versionAlDia_(prev, version)) {
     fail_('CONFLICTO', 'Otra persona modificó ' + prev.codigo + ' mientras lo editabas. Revisa la versión actual.', { actual: project_(ctx, table, prev) });
   }
   var cols = colMap_(table);
@@ -3091,7 +3094,7 @@ function limpiezaLote_(ctx, p) {
     var r = getRow_(ctx, tabla, it.id);
     if (!r || r.anulado === true) { salta(r && r.codigo, 'no existe o está anulado'); return; }
     if (r.ultima_op === p.op_id) { hechos.push(r.codigo); return; } // reintento de la misma solicitud
-    if (Number(it.version) !== Number(r.version)) { salta(r.codigo, 'cambió mientras lo revisabas'); return; }
+    if (!versionAlDia_(r, it.version)) { salta(r.codigo, 'cambió mientras lo revisabas'); return; }
     if (tabla === 'PEDIDOS') {
       // 1.41 (C3): "Hecho" no decide si un pedido quedó en inventario o se instaló: eso se elige en Cierre.
       if (accion === 'hecho') { salta(r.codigo, 'elígelo en Cierre: Recibido (queda en inventario) o Recibido e instalado'); return; }
@@ -6674,6 +6677,38 @@ function vistaHoras_(ctx, p) {
   return { data: data, warnings: [] };
 }
 
+/* ───── 1.58.3: qué trabajos se ven en EG Reloj ───── */
+var RELOJ_TIPO_OCULTO = 'Cotización';
+/** Si nadie eligió: no se ven las cotizaciones (1.28) ni lo «Cotizado» sin empezar (lo crea solo un presupuesto); al autorizarlo, aparece. */
+function relojVeSolo_(t) { return t.tipo_trabajo !== RELOJ_TIPO_OCULTO && !(t.estado_comercial === 'Cotizado' && t.estado_ejecucion === 'Pendiente'); }
+/** Lo elegido en la app o en el reloj manda. El trabajo con tiempo corriendo se ve siempre (lo agrega relojInicio_). */
+function relojVe_(t) { return t.en_reloj === 'Sí' || (t.en_reloj !== 'No' && relojVeSolo_(t)); }
+/** Versiones seguidas que solo cambiaron en_reloj, hasta la actual: "v5a7" → [5, 7]. Si después hubo otro cambio, ya no vale (null). */
+function relojVersiones_(r) { var m = /^v(\d+)a(\d+)$/.exec(String(r.en_reloj_v || '')); return m && Number(m[2]) === Number(r.version) ? [Number(m[1]), Number(m[2])] : null; }
+/** ¿La versión con que se abrió el registro sigue al día? Si desde entonces solo se eligió si se ve en el reloj, sí: nadie pisa a nadie. */
+function versionAlDia_(r, version) { var v = Number(version), m = relojVersiones_(r); return v === Number(r.version) || (!!m && v >= m[0] && v < m[1]); }
+/**
+ * Elige qué trabajos se ven en el reloj: p.cambios = [{ trabajo_id, ver }]. No cambia nada más del trabajo. Gana el último que elige, así
+ * que no compara versión, y no es una corrección (sin motivo ni RECTIFICACIONES). Los que ya se cerraron se saltan y se informan.
+ */
+function trabajosEnReloj_(ctx, p) {
+  requireAdmin_(ctx);
+  if (ctx._opRepetida) return { data: { cambiados: 0, no_abiertos: [] }, warnings: [], duplicate: true }; // se perdió la respuesta: ya quedó
+  var l = p.cambios, vistos = {}, n = 0, no = [];
+  if (!Array.isArray(l) || !l.length || l.length > 200) fail_('VALOR_INVALIDO', 'Indica entre 1 y 200 trabajos.');
+  l.forEach(function (x) {
+    if (!x || typeof x.trabajo_id !== 'string' || !x.trabajo_id || typeof x.ver !== 'boolean' || vistos[x.trabajo_id]) fail_('VALOR_INVALIDO', 'Cada trabajo va una vez, con ver = sí o no.');
+    vistos[x.trabajo_id] = true;
+    var t = mustGet_(ctx, 'TRABAJOS', x.trabajo_id, 'Trabajo');
+    if (t.anulado === true || t.estado_ejecucion === 'Ejecutado' || t.estado_comercial === 'Anulado') { no.push(t.codigo); return; }
+    if (relojVe_(t) === x.ver) return;
+    var m = relojVersiones_(t);
+    updateRow_(ctx, 'TRABAJOS', t.id, null, { en_reloj: relojVeSolo_(t) === x.ver ? '' : (x.ver ? 'Sí' : 'No'), en_reloj_v: 'v' + (m ? m[0] : Number(t.version)) + 'a' + (Number(t.version) + 1) }, { opId: p.op_id, skipVersion: true, noRect: true, allowCalc: true });
+    n++;
+  });
+  return { data: { cambiados: n, no_abiertos: no }, warnings: [] };
+}
+
 /** Trabajos para la pantalla principal: técnico = asignados abiertos; administración = abiertos de todos. */
 function vistaMisTrabajos_(ctx, p) {
   var equipos = {};
@@ -6693,7 +6728,8 @@ function vistaMisTrabajos_(ctx, p) {
       return {
         trabajo: project_(ctx, 'TRABAJOS', t),
         equipo: { id: e.id, codigo: e.codigo, nombre_corto: e.nombre_corto, marca: e.marca, modelo: e.modelo, patente: e.patente },
-        asignados: (asign[t.id] || []).map(function (u) { return usuarios[u] || u; })
+        asignados: (asign[t.id] || []).map(function (u) { return usuarios[u] || u; }),
+        reloj: relojVe_(t) // 1.58.3
       };
     }), warnings: []
   };
@@ -6819,8 +6855,8 @@ var PAQUETE_MAX_CAPTURAS = 50;
 var PAQUETE_MAX_IMAGENES = 20;
 var PAQUETE_IMAGEN_CLAVES = ['archivo_id', 'descripcion', 'tipo', 'trabajo', 'cliente', 'patente'];
 /** Columnas que una IA nunca carga, aunque la tabla se pueda cargar: la autorización del dueño para publicar su historial la registra una persona en la app. */
-function paqueteMotivoProhibida_(tabla) { return tabla === 'EQUIPOS' ? 'la autorización del historial se registra en la app' : tabla === 'CLIENTES' ? 'el portal y la autorización del historial del cliente se manejan en la app' : 'el estado del presupuesto cambia con Publicar o Confirmar en la app'; }
-function paqueteColumnaProhibida_(tabla, k) { return (tabla === 'EQUIPOS' && /^historial_/.test(String(k))) || (tabla === 'CLIENTES' && /^(portal_|historial_)/.test(String(k))) || (tabla === 'PRESUPUESTOS' && k === 'estado'); }
+function paqueteMotivoProhibida_(tabla) { return tabla === 'EQUIPOS' ? 'la autorización del historial se registra en la app' : tabla === 'CLIENTES' ? 'el portal y la autorización del historial del cliente se manejan en la app' : tabla === 'TRABAJOS' ? 'qué se ve en el reloj lo elige una persona' : 'el estado del presupuesto cambia con Publicar o Confirmar en la app'; }
+function paqueteColumnaProhibida_(tabla, k) { return (tabla === 'EQUIPOS' && /^historial_/.test(String(k))) || (tabla === 'CLIENTES' && /^(portal_|historial_)/.test(String(k))) || (tabla === 'PRESUPUESTOS' && k === 'estado') || (tabla === 'TRABAJOS' && /^en_reloj/.test(String(k))); }
 
 /** Revisa la forma del paquete antes de tocar datos. */
 function paqueteForma_(pq) {
@@ -8204,7 +8240,7 @@ function cierreGuardar_(ctx, p) {
   requireAdmin_(ctx);
   var t = cierreTrabajo_(ctx, p.trabajo_id), w = [], op = p.op_id, hoy = today_(ctx);
   if (ctx._opRepetida) return { data: { trabajo: t.codigo, repetido: true }, warnings: [], duplicate: true };
-  if (Number(p.version) !== Number(t.version)) fail_('CONFLICTO', 'El trabajo ' + t.codigo + ' cambió mientras lo cerrabas. No se guardó nada: vuelve a abrir el cierre.');
+  if (!versionAlDia_(t, p.version)) fail_('CONFLICTO', 'El trabajo ' + t.codigo + ' cambió mientras lo cerrabas. No se guardó nada: vuelve a abrir el cierre.');
   var e = mustGet_(ctx, 'EQUIPOS', t.equipo_id, 'Vehículo'), fuente = CIERRE_FUENTE, motivo = 'Cierre de ' + t.codigo, r = { trabajo: t.codigo };
   var meta = { opId: op, motivo: motivo, fuente: fuente }, lista = function (v) { return Array.isArray(v) ? v : []; };
   var avisos = function (res, menos) { (res.warnings || []).forEach(function (x) { if ((menos || []).indexOf(x.code) < 0) w.push(x); }); return res; };
@@ -9018,7 +9054,7 @@ function contabEstado_(ctx, p) {
 
 /* ───────────────────────── punto de entrada ───────────────────────── */
 
-var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_registrar_pago', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar', 'cierre_guardar', 'valor_hora_fijar', 'ingreso_guardar', 'ingreso_fotos', 'contab_enviar', 'contab_no_enviar', 'pagina_guardar', 'pago_registrar'];
+var ACCIONES_ESCRITURA = ['crear', 'editar', 'anular', 'trabajos_en_reloj', 'sesion_iniciar', 'sesion_pausar', 'sesion_terminar', 'sesion_posterior', 'concepto_desde_sesiones', 'aporte_revisar', 'aporte_revisar_lote', 'pendientes_descartar_lote', 'pedidos_lote', 'limpieza_lote', 'presupuesto_guardar', 'presupuesto_publicar', 'presupuesto_cerrar', 'presupuesto_retirar', 'portal_publicar', 'portal_preparar', 'portal_pausar', 'portal_revocar', 'portal_invitar', 'portal_ver_como', 'portal_acceso_revocar', 'portal_acceso_rol', 'directo_preparar', 'directo_ver_como', 'directo_enviar', 'directo_cortar', 'directo_renovar', 'directo_cambiar', 'acceso_pedido_resolver', 'solicitud_vehiculo', 'solicitud_hecho', 'solicitud_estado', 'respuesta_estado', 'ajustes_guardar', 'concepto_anular_pagado', 'captura_crear', 'captura_registrar_pago', 'captura_borrar_archivo', 'capturas_marcar_archivadas', 'capturas_archivar', 'familia_corte', 'recepcion_confirmar', 'paquete_aplicar', 'historial_publicar', 'historial_revocar', 'mantencion_publicar', 'mantencion_revocar', 'mantencion_refrescar_todos', 'mantencion_avisada', 'seguimiento_marcar', 'cierre_guardar', 'valor_hora_fijar', 'ingreso_guardar', 'ingreso_fotos', 'contab_enviar', 'contab_no_enviar', 'pagina_guardar', 'pago_registrar'];
 
 var TABLA_DE_ACCION = {
   sesion_iniciar: 'SESIONES', sesion_pausar: 'SESIONES', sesion_terminar: 'SESIONES', sesion_posterior: 'SESIONES',
@@ -9300,7 +9336,7 @@ function handle_(ctx, action, p) {
       return (a && a.lista === 'items_mantencion') || (b && b.lista === 'items_mantencion');
     });
     if (cambiaLista) activeRows_(c, 'EQUIPOS').forEach(function (x) { if (!isEmpty_(x.mantencion_codigo)) eqs[x.id] = true; });
-    if (action !== 'mantencion_publicar' && action !== 'mantencion_revocar') Object.keys(eqs).forEach(function (eid) {
+    if (action !== 'mantencion_publicar' && action !== 'mantencion_revocar' && action !== 'trabajos_en_reloj') Object.keys(eqs).forEach(function (eid) {
       var w = mantencionRefrescar_(c, eid);
       (res.warnings = res.warnings || []).push.apply(res.warnings, w);
       if (action === 'mantencion_refrescar_todos' && !w.length && res.data) res.data.verificados = (res.data.verificados || 0) + 1;
@@ -9381,6 +9417,7 @@ function handleInner_(ctx, action, p) {
     case 'anular':
       var a = anularRow_(ctx, p.tabla, p.id, p.version, p.motivo, p.op_id, p.fuente);
       return { data: project_(ctx, p.tabla, a.row), warnings: a.warnings, duplicate: a.duplicate };
+    case 'trabajos_en_reloj': return trabajosEnReloj_(ctx, p); // 1.58.3
     case 'sesion_iniciar': return sesionIniciar_(ctx, p);
     case 'sesion_pausar': return sesionCerrar_(ctx, p, true);
     case 'sesion_terminar': return sesionCerrar_(ctx, p, false);
@@ -10768,6 +10805,7 @@ function renderTrabajos(){
   var h = '<h2 class="section-title">' + (isAdmin() ? 'Trabajos abiertos' : 'Mis trabajos') + '</h2>';
   if (isAdmin()) h += '<div id="bandejaAviso">' + avisoBandejaHtml() + '</div><div id="porHacer">' + porHacerHtml() + '</div>' + bloqueRecordatorios() + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px"><button class="btn big go" type="button" data-act="ig-elegir">🚗 Ingreso</button><button class="btn big" type="button" data-act="nt-elegir">+ Nuevo trabajo</button><button class="btn big ghost" type="button" data-act="nr-abrir" style="grid-column:1/-1">🎙 Nota rápida</button></div>';
   if (!ts.length) h += '<div class="empty">' + (isAdmin() ? 'No hay trabajos abiertos. Crea uno con "Nuevo trabajo".' : 'No tienes trabajos asignados. Pide a administración que te asigne uno.') + '</div>';
+  if (isAdmin() && ts.length && typeof ts[0].reloj === 'boolean') h += '<button class="btn ghost" type="button" data-act="rv-abrir" style="margin-bottom:10px">⌚ Qué se ve en el reloj</button>'; // 1.58.3
   h += '<div class="list">' + ts.map(function(x){
     var t = x.trabajo, live = abierta && abierta.trabajo_id === t.id;
     return '<button class="item" type="button" data-act="trabajo" data-id="' + esc(t.id) + '">' + plate(x.equipo.patente) +
@@ -10777,6 +10815,35 @@ function renderTrabajos(){
   }).join('') + '</div>';
   $('main').innerHTML = h;
   if (isAdmin()) { porHacer(); avisoBandeja(); }
+}
+
+/* ───── 1.58.3: qué trabajos se ven en EG Reloj (lo mismo se puede elegir desde el reloj) ───── */
+var RV = null; // { j, op }: lo último que se intentó guardar; repetir lo mismo después de un corte usa la misma operación
+var RV_DUDA = {}; // ronda 2: trabajos de un guardado que se cortó. No se sabe cómo quedaron, así que se vuelven a enviar aunque la casilla esté como al abrir
+function abrirVerReloj(){
+  RV = { j: '', op: '' };
+  var cli = {}, ab = S.inicio.sesion_abierta; (S.inicio.resumen || []).forEach(function(v){ cli[v.equipo_id] = v.cliente; });
+  var l = (S.inicio.trabajos || []).slice().sort(function(a, b){ return String(a.equipo.nombre_corto || '').localeCompare(String(b.equipo.nombre_corto || ''), 'es') || String(a.trabajo.codigo).localeCompare(String(b.trabajo.codigo)); });
+  abrirHoja('Qué se ve en el reloj', '<p class="s" style="margin:0 0 10px">Marca los trabajos que quieres ver en EG Reloj. No cambia nada más del trabajo. El que tiene tiempo corriendo se ve siempre.</p><div class="list">' + l.map(function(x){
+    var t = x.trabajo;
+    return '<label class="item" style="cursor:pointer;align-items:center"><input type="checkbox" class="rv-chk" data-id="' + esc(t.id) + '" data-antes="' + (x.reloj ? 1 : 0) + '"' + (x.reloj ? ' checked' : '') + ' style="width:24px;height:24px;margin-right:10px;flex:none">' +
+      '<div class="body"><div class="t">' + esc(x.equipo.nombre_corto || t.codigo) + '</div><div class="s">' + esc([cli[x.equipo.id], x.equipo.patente].filter(Boolean).join(' · ')) + '</div><div class="s">' + esc(String(t.descripcion || '').slice(0, 60)) + '</div>' +
+      (t.estado_comercial === 'Cotizado' || (ab && ab.trabajo_id === t.id) ? '<div class="chips">' + (t.estado_comercial === 'Cotizado' ? '<span class="chip">Cotizado</span>' : '') + (ab && ab.trabajo_id === t.id ? '<span class="chip live">Corriendo: se ve igual</span>' : '') + '</div>' : '') + '</div></label>';
+  }).join('') + '</div><button class="btn big go" type="button" id="rvGuardar" data-act="rv-guardar" style="margin-top:12px" disabled>Sin cambios</button>', 'verreloj', true);
+  [].forEach.call(document.querySelectorAll('.rv-chk'), function(c){ c.addEventListener('change', verRelojPintar); }); verRelojPintar();
+}
+function verRelojCambios(){ return [].filter.call(document.querySelectorAll('.rv-chk'), function(c){ return c.checked !== (c.getAttribute('data-antes') === '1') || !!RV_DUDA[c.getAttribute('data-id')]; }).map(function(c){ return { trabajo_id: c.getAttribute('data-id'), ver: c.checked }; }); }
+function verRelojPintar(){ var b = $('rvGuardar'), n = verRelojCambios().length; if (b) { b.disabled = !n; b.textContent = n ? 'Guardar ' + n + (n > 1 ? ' cambios' : ' cambio') : 'Sin cambios'; } }
+function guardarVerReloj(btn){
+  var c = verRelojCambios(), j = JSON.stringify(c), h = HOJA_N; if (!c.length) return;
+  if (RV.j !== j) RV = { j: j, op: opId() };
+  btn.disabled = true; [].forEach.call(document.querySelectorAll('.rv-chk'), function(x){ x.disabled = true; });
+  call('trabajos_en_reloj', { cambios: c, op_id: RV.op }).then(function(r){
+    var no = r.data.no_abiertos || []; c.forEach(function(x){ delete RV_DUDA[x.trabajo_id]; });
+    c.forEach(function(x){ (S.inicio.trabajos || []).forEach(function(t){ if (t.trabajo.id === x.trabajo_id) t.reloj = x.ver; }); }); // si se vuelve a abrir antes de que llegue la lista nueva
+    toast('Guardado. En el reloj se ve al tocar Actualizar.' + (no.length ? ' Ya no está' + (no.length > 1 ? 'n abiertos: ' : ' abierto: ') + no.join(', ') + '.' : ''));
+    cerrarSi(h); cargar().catch(function(){});
+  }).catch(function(e){ if (e.duda) c.forEach(function(x){ RV_DUDA[x.trabajo_id] = true; }); if (HOJA_N !== h) return; [].forEach.call(document.querySelectorAll('.rv-chk'), function(x){ x.disabled = false; }); verRelojPintar(); });
 }
 
 /* ───── 1.36: panel "Por hacer" al abrir: cuántas cosas esperan en cada pestaña (toca para ir) ───── */
@@ -14923,6 +14990,8 @@ document.addEventListener('click', function(ev){
   else if (a === 'velocidad') mostrarTiempos();
   else if (a === 'velocidad-copiar') copiarTexto(tiemposTexto(), 'Tiempos copiados.');
   else if (a === 'reloj-ver') mostrarReloj();
+  else if (a === 'rv-abrir') abrirVerReloj(); // 1.58.3
+  else if (a === 'rv-guardar') guardarVerReloj(el);
   else if (a === 'reloj-crear') {
     var nom = $('relNombre') ? $('relNombre').value.trim() : '';
     el.disabled = true; var sigueR = ventanaPedida();
