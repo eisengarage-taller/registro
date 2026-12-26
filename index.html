@@ -107,6 +107,7 @@ nav.tabs button[aria-current="page"]{color:var(--asfalto);border-top-color:var(-
 .kv dd{margin:0}
 label.f{display:block;margin-bottom:12px}
 label.f span{display:block;font-size:14px;color:var(--acero);margin-bottom:4px}
+label.f span.nm{margin:4px 0 0}label.f span.nm:empty{margin:0}label.f span.nm.mal{color:var(--freno)}
 input.i,select.i,textarea.i{width:100%;border:1px solid var(--linea);background:#fff;border-radius:8px;padding:10px 12px;min-height:44px}
 textarea.i{min-height:90px;resize:vertical}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
@@ -9360,6 +9361,13 @@ function handleInner_(ctx, action, p) {
       var rs = visibleRows_(ctx, p.tabla, p.incluir_anulados === true && isAdmin_(ctx));
       if (p.filtro) rs = rs.filter(function (r) { return Object.keys(p.filtro).every(function (k) { return String(r[k]) === String(p.filtro[k]); }); });
       return { data: rs, warnings: [] };
+    case 'listar_varias':
+      // 1.58.2: las listas que necesita un formulario, en una sola consulta. Cada tabla con los mismos permisos y columnas que "listar".
+      if (!Array.isArray(p.tablas) || !p.tablas.length || p.tablas.length > 20) fail_('VALOR_INVALIDO', 'Indica entre 1 y 20 tablas.');
+      p.tablas.forEach(function (t) { if (typeof t !== 'string' || !canSeeTable_(ctx, t)) fail_('NO_PERMITIDO', 'No tienes acceso a ' + t + '.'); });
+      var varias = {};
+      p.tablas.forEach(function (t) { varias[t] = varias[t] || visibleRows_(ctx, t, false); });
+      return { data: varias, warnings: [] };
     case 'obtener':
       var r = mustGet_(ctx, p.tabla, p.id);
       if (!rowVisible_(ctx, p.tabla, r)) fail_('NO_EXISTE', p.tabla + ' no existe: ' + p.id);
@@ -10211,8 +10219,8 @@ var S = { token:null, acceso:null, inicio:null, tab:'trabajos', tickTimer:null, 
 /* Llave de acceso de este equipo (1.5.3): se entra con Google una vez y la llave dura 30 días sin uso. */
 var ACCESO_KEY = 'eg_registro_acceso';
 function leerAcceso(){ try { var v = localStorage.getItem(ACCESO_KEY); return /^[0-9a-f]{64}$/.test(v || '') ? v : null; } catch (e) { return null; } }
-function guardarAcceso(v){ GEN.s++; memoBorrar(); S.acceso = v; try { localStorage.setItem(ACCESO_KEY, v); } catch (e) {} }
-function borrarAcceso(){ GEN.s++; if (typeof dlgCerrar === 'function') dlgCerrar(null); memoBorrar(); copiasBorrar(); S.acceso = null; if (typeof franjaLimpiar === 'function') franjaLimpiar(); try { localStorage.removeItem(ACCESO_KEY); localStorage.removeItem('eg_captura_clientes'); localStorage.removeItem('eg_captura_usuario'); } catch (e) {} }
+function guardarAcceso(v){ GEN.s++; D.duda = {}; D.formEspera = []; memoBorrar(); S.acceso = v; try { localStorage.setItem(ACCESO_KEY, v); } catch (e) {} }
+function borrarAcceso(){ GEN.s++; if (D) { D.duda = {}; D.formEspera = []; } if (typeof dlgCerrar === 'function') dlgCerrar(null); memoBorrar(); copiasBorrar(); S.acceso = null; if (typeof franjaLimpiar === 'function') franjaLimpiar(); try { localStorage.removeItem(ACCESO_KEY); localStorage.removeItem('eg_captura_clientes'); localStorage.removeItem('eg_captura_usuario'); } catch (e) {} }
 function nombreEquipo(){ var u = navigator.userAgent || ''; return /iPhone|iPad/.test(u) ? 'iPhone/iPad' : /Android/.test(u) ? 'Android' : /Windows/.test(u) ? 'Windows' : /Mac/.test(u) ? 'Mac' : 'Navegador'; }
 if (!DEMO) S.acceso = leerAcceso();
 
@@ -10375,12 +10383,16 @@ document.addEventListener('visibilitychange', function(){ if (aLaVista()) fondoS
 /* ───── 1.51: el archivo de contexto para la IA se rehace aparte, un rato después del último guardado ─────
  * El servidor responde apenas el cambio quedó guardado y verificado, y anota qué archivos faltan. Si la app se cierra antes,
  * los rehace el proceso del servidor que corre cada 10 minutos. */
-var VUELO = 0, CTX_T = null, CTX_ESPERA = 10000;
+// 1.58.2: ese trabajo ocupa el turno del servidor varios segundos. No parte con una hoja o una pregunta abierta, ni hasta que pasen
+// 30 segundos sin tocar nada. Si no hay pausa, lo hace el proceso de cada 10 minutos.
+var VUELO = 0, CTX_T = null, CTX_ESPERA = 30000, USO = 0;
+['pointerdown', 'keydown', 'input', 'scroll'].forEach(function(n){ document.addEventListener(n, function(){ USO = Date.now(); }, { capture: true, passive: true }); });
+function enUso(){ return VUELO > 0 || !!DLG || /\bon\b/.test($('sheet').className) || Date.now() - USO < CTX_ESPERA; }
 function contextosLuego(ms){ clearTimeout(CTX_T); CTX_T = setTimeout(contextosAlDia, ms || CTX_ESPERA); }
 function contextosAlDia(yaSale){
   clearTimeout(CTX_T); CTX_T = null;
   if (DEMO || !(S.acceso || S.token)) return;
-  if (VUELO > 0 && yaSale !== true) return contextosLuego(CTX_ESPERA / 2); // no se pone delante de lo que estás haciendo
+  if (yaSale !== true && enUso()) return contextosLuego(CTX_ESPERA / 6); // no se pone delante de lo que estás haciendo
   api('contextos_al_dia', {}).then(function(r){ if (r && r.ok && r.data && r.data.quedan > 0) contextosLuego(CTX_ESPERA / 2); });
 }
 document.addEventListener('visibilitychange', function(){ if (document.visibilityState === 'hidden' && CTX_T) contextosAlDia(true); });
@@ -10396,7 +10408,7 @@ function anotarTiempo(accion, total, servidor, intentos, error, partes){
   } catch (e) {}
 }
 // Solo lectura: se pueden mostrar al tiro desde lo guardado y actualizar por detrás.
-var LECTURAS = { inicio:1, ficha:1, clientes:1, listar:1, por_cobrar:1, presupuestos:1 };
+var LECTURAS = { inicio:1, ficha:1, clientes:1, listar:1, listar_varias:1, por_cobrar:1, presupuestos:1 };
 var MEMO = {};               // lecturas de esta sesión (se borran al guardar cualquier cosa)
 var MEMO_PERSISTE = { inicio:1, clientes:1, por_cobrar:1 }; // estas quedan guardadas en el equipo para abrir la app al tiro
 var MEMO_TTL = 12 * 3600000; // 1.16 (R-9): ninguna copia sirve después de 12 horas (ni en memoria ni en el equipo)
@@ -10526,9 +10538,11 @@ function copiaDetiene(el){
 // 1.18 EG Reloj: llaves del reloj (solo Administrador). La llave nueva se muestra una sola vez.
 var RELOJ_NUEVA = null;
 function mostrarReloj(){
-  var nueva = RELOJ_NUEVA; RELOJ_NUEVA = null;
   abrirHoja('EG Reloj', '<div class="empty">Cargando…</div>');
+  var sigue = ventanaPedida();
   call('reloj_llaves', {}).then(function(r){
+    if (!sigue()) return;
+    var nueva = RELOJ_NUEVA && RELOJ_NUEVA.s === GEN.s ? RELOJ_NUEVA : null; RELOJ_NUEVA = null; // ronda 4: se gasta recién al mostrarla, y solo en la sesión que la creó
     var f = function(iso){ return iso ? new Date(iso).toLocaleDateString('es-CL') : '—'; };
     var h = '<p class="s">El reloj (Amazfit, app EG Reloj) usa una llave propia: solo ve trabajos abiertos (sin montos), marca tu tiempo y deja notas y audios como capturas. Vence tras ' + r.data.dias + ' días sin uso. Si pierdes el reloj, revócala.</p>';
     if (nueva) h += '<div class="card" style="border:2px solid var(--ok,#2E7D4F);padding:10px;margin:8px 0"><b>Llave nueva de "' + esc(nueva.nombre) + '"</b><p class="s">Cópiala y pégala en Zepp → EG Reloj → Ajustes. <b>No se vuelve a mostrar.</b></p><input id="relLlave" readonly value="' + esc(nueva.llave) + '" style="width:100%;font-family:monospace;font-size:15px" onfocus="this.select()"><div class="inline" style="margin-top:6px"><button class="btn" data-act="reloj-copiar">Copiar llave</button></div></div>';
@@ -10537,7 +10551,7 @@ function mostrarReloj(){
       return '<tr><td>' + esc(k.nombre) + (k.vigente ? '' : ' <span class="s">(vencida)</span>') + '</td><td>' + f(k.creada) + '</td><td>' + f(k.ultimo_uso) + '</td><td><button class="btn ghost" data-act="reloj-revocar" data-id="' + esc(k.id) + '">Revocar</button></td></tr>';
     }).join('') + '</tbody></table></div>' : '<p class="s">Aún no hay llaves.</p>';
     abrirHoja('EG Reloj', h);
-  }).catch(function(){ cerrarHoja(); });
+  }).catch(function(){ if (sigue()) cerrarHoja(); });
 }
 function mostrarTiempos(){
   var l = []; try { l = JSON.parse(localStorage.getItem(TIEMPOS_KEY) || '[]'); } catch (e) {}
@@ -10604,10 +10618,12 @@ function call(action, payload){
         GEN.d++; memoBorrar(); pcDetener();
         if (DUDA[e.code] !== 2) msj = (e.code === 'RED' || e.code === 'OCUPADO' ? 'No llegó la respuesta del servidor.' : msj) + ' Puede haber quedado guardado: revisa antes de repetir.';
       }
-      if (e.code !== 'ROL_CAMBIADO') toast(msj, 'err');
+      if (e.code !== 'ROL_CAMBIADO' && !(e.code === 'ACCION' && action === 'listar_varias')) toast(msj, 'err'); // 1.58.2: con un servidor anterior, refsPedir las pide de a una
       // Guardado cortado o no verificado: se recarga para no repetir sobre datos viejos.
       if (e.code === 'GUARDADO_INTERRUMPIDO' || e.code === 'NO_VERIFICADO') { cerrarHoja(); setTimeout(function(){ cargar(); }, 1500); }
-      var err = new Error(msj); err.code = e.code; err.details = e.details; throw err;
+      var err = new Error(msj); err.code = e.code; err.details = e.details;
+      err.duda = !!(payload && payload.op_id && (DUDA[e.code] || r.perdido)); // ronda 4: pudo quedar guardado
+      throw err;
     }
     showWarnings(r.warnings);
     return r;
@@ -10690,11 +10706,12 @@ function cargar(){
     leer('inicio', {}, function(r){
       var rol = S.inicio && S.inicio.rol; S.inicio = r.data;
       // 1.58.1: le cambiaron el rol: lo guardado con el rol anterior se borra y, si ahora es técnico, sale de lo que ya no puede ver.
-      if (rol && rol !== r.data.rol) { rolBorrar(); if (!isAdmin()) { cerrarHoja(); vistaCerrar('clientes'); vistaCerrar('listar'); if (['trabajos', 'vehiculos', 'horas'].indexOf(S.tab) < 0) S.tab = 'trabajos'; } }
+      var otroRol = !!rol && rol !== r.data.rol;
+      if (otroRol) { rolBorrar(); if (!isAdmin()) { cerrarHoja(); vistaCerrar('clientes'); vistaCerrar('listar'); if (['trabajos', 'vehiculos', 'horas'].indexOf(S.tab) < 0) S.tab = 'trabajos'; } }
       $('who').textContent = r.data.usuario.nombre;
       $('who').title = r.data.rol === 'Tecnico' ? 'Técnico' : r.data.rol === 'Administracion' ? 'Administración' : 'Administrador';
       // Si hay una hoja abierta (ficha, formulario), la pantalla de fondo se actualiza sin cerrarla.
-      renderTabs(); renderRun(); render();
+      renderTabs(); renderRun(); render(!otroRol);
       cargaTerminar(true);
     }, function(e){ cargaTerminar(false, e); });
   });
@@ -10708,7 +10725,8 @@ function renderTabs(){
   var act = document.querySelector('#tabsIn [aria-current="page"]'); if (act && act.scrollIntoView) try { act.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
 }
 
-function render(){
+/** alDia (1.58.2): viene de una recarga, no de abrir la pestaña: Datos, si ya está dibujada, solo pide lo que cambió. */
+function render(alDia){
   if (isAdmin()) { pintarNovedades(); porHacer(); }
   if (S.tab !== 'cobrar') vistaCerrar('por_cobrar'); // 1.58
   if (S.tab === 'trabajos') return renderTrabajos();
@@ -10719,7 +10737,7 @@ function render(){
   if (S.tab === 'cierre') return renderCierre();
   if (S.tab === 'revisar') return renderRevisar();
   if (S.tab === 'web') return renderWeb();
-  if (S.tab === 'datos') return renderDatos();
+  if (S.tab === 'datos') return alDia && $('dtLista') ? datosAlDia() : renderDatos();
 }
 
 /* ───── sesión en curso (barra ámbar) ───── */
@@ -11729,7 +11747,7 @@ function abrirHoja(titulo, html, id, arriba){
   var f = $('sheetBody').querySelector('button, input, select, textarea'); if (f) f.focus();
 }
 var HOJA_ID = null, HOJA_PEDIDA = null, HOJA_N = 0; // HOJA_N (1.51): cambia cada vez que se abre o cierra una hoja
-function cerrarHoja(){ pgFormCerrar(); HOJA_N++; HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); vistaCerrar('presupuestos'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; foPintar(); if (PE && PE.alVolver) refrescarEditor(); /* 1.49 */ }
+function cerrarHoja(){ pgFormCerrar(); HOJA_N++; HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); vistaCerrar('presupuestos'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; foPintar(); if (PE && PE.alVolver) refrescarEditor(); /* 1.49 */ setTimeout(datosAlCerrar, 0); /* 1.58.2 */ }
 
 /* 1.47: del vehículo a sus trabajos abiertos y de vuelta. */
 function trabajosAbiertos(f){ return f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion !== 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; }); }
@@ -13536,31 +13554,89 @@ function revisarLoteYa(d, sel){
 /* ───── pestaña Datos (administración): formularios generados desde el contrato ───── */
 var TABLAS_DATOS = ['CLIENTES','CONTACTOS','EQUIPOS','TRABAJOS','INGRESOS','ASIGNACIONES','REFERENCIAS','DETALLE','PENDIENTES','CONCEPTOS','PAGOS','IMPUTACIONES','DOC_VENTA','DOC_CONCEPTOS','PEDIDOS','RECEPCIONES','PROVEEDORES','CATALOGO','PRECIOS','CUENTAS_COBRO','PRESUPUESTOS','PRESUPUESTO_ITEMS','ENLACES_DIRECTOS','SESIONES','SERVICIOS','TARIFAS','USUARIOS','LISTAS','INVENTARIO','MOV_INVENTARIO','HERRAMIENTAS','BIBLIOTECA','VALORES_TRABAJADOR','RECTIFICACIONES','PAQUETES','CAPTURAS','GASTOS'];
 var NOMBRES = { CUENTAS_COBRO:'Medios de cobro', PRESUPUESTOS:'Presupuestos', PRESUPUESTO_ITEMS:'Ítems de presupuesto', ENLACES_DIRECTOS:'Enlaces directos', CLIENTES:'Clientes', CONTACTOS:'Contactos', EQUIPOS:'Vehículos y equipos', TRABAJOS:'Trabajos', INGRESOS:'Ingresos de vehículos', ASIGNACIONES:'Asignaciones', REFERENCIAS:'Datos técnicos por equipo', DETALLE:'Detalle técnico', PENDIENTES:'Pendientes', CONCEPTOS:'Cobros', PAGOS:'Pagos recibidos', IMPUTACIONES:'Imputaciones de pagos', DOC_VENTA:'Documentos de venta', DOC_CONCEPTOS:'Cobros por documento', PEDIDOS:'Pedidos', RECEPCIONES:'Recepciones', PROVEEDORES:'Proveedores', CATALOGO:'Catálogo de repuestos', PRECIOS:'Precios de repuestos', SESIONES:'Sesiones de tiempo', SERVICIOS:'Servicios y precios', TARIFAS:'Tarifas de cobro', USUARIOS:'Usuarios', LISTAS:'Listas', INVENTARIO:'Inventario', MOV_INVENTARIO:'Movimientos de inventario', HERRAMIENTAS:'Herramientas', BIBLIOTECA:'Biblioteca técnica', VALORES_TRABAJADOR:'Pago a trabajadores (valores)', RECTIFICACIONES:'Rectificaciones', PAQUETES:'Paquetes cargados desde IA', CAPTURAS:'Capturas (EG Captura)', GASTOS:'Gastos del taller' };
-var D = { tabla:'TRABAJOS', cliente:'', contrato:{}, filas:[], refs:{} };
+var D = { duda: {}, formEspera: [], todas: null, tabla:'TRABAJOS', cliente:'', contrato:{}, filas:[], refs:{}, refsV:{} };
 function etiqueta(r){ return (r.codigo ? r.codigo + ' · ' : '') + String(r.nombre || r.nombre_corto || r.descripcion || r.articulo || r.titulo || (r.lista ? r.lista + ': ' + r.valor : '') || r.campo || r.pide || r.fecha || '').slice(0, 60); }
 function contratoDe(t){ return D.contrato[t] ? Promise.resolve(D.contrato[t]) : call('contrato', { tabla: t }).then(function(r){ D.contrato[t] = r.data.tablas[t]; return D.contrato[t]; }); }
-function refsDe(t){ return D.refs[t] ? Promise.resolve(D.refs[t]) : call('listar', { tabla: t }).then(function(r){ D.refs[t] = r.data; return r.data; }); }
+/* 1.58.2: listas para los formularios (clientes, trabajos…). Las que faltan se piden juntas, en una sola consulta, y la que ya viene en camino no se pide
+ * otra vez. Sirven hasta que se guarda algo, cambia el rol o la sesión, o se vuelve a abrir la pestaña Datos. */
+var DE_A_UNA = false;
+function refsVigentes(){ var k = GEN.s + '/' + GEN.r + '/' + GEN.d; if (D.refsK !== k) { D.refsK = k; D.refs = {}; D.refsV = {}; } return D.refs; }
+function refsPedir(ts){
+  if (ts.length === 1 || DE_A_UNA) return Promise.all(ts.map(function(t){ return call('listar', { tabla: t }); })).then(function(l){ var o = {}; ts.forEach(function(t, i){ o[t] = l[i].data; }); return o; });
+  return call('listar_varias', { tablas: ts }).then(function(r){ return r.data; }, function(e){ if (e.code !== 'ACCION') throw e; DE_A_UNA = true; return refsPedir(ts); });
+}
+/** Devuelve { TABLA: filas } con todas las pedidas. */
+function refsDe(ts){
+  var R = refsVigentes(), V = D.refsV, faltan = ts.filter(function(t, i){ return ts.indexOf(t) === i && !R[t] && !V[t]; });
+  if (faltan.length) {
+    var p = refsPedir(faltan).then(function(o){ faltan.forEach(function(t){ R[t] = o[t]; delete V[t]; }); }, function(e){ faltan.forEach(function(t){ delete V[t]; }); throw e; });
+    faltan.forEach(function(t){ V[t] = p; });
+  }
+  return Promise.all(ts.map(function(t){ return V[t]; })).then(function(){ return refsVigentes() === R ? R : refsDe(ts); }); // se guardó algo mientras venían: se piden de nuevo
+}
+/** Solo con la planilla de contabilidad conectada. */
+function datosCtbBoton(){ return S.inicio.contabilidad ? '<button class="btn ghost" data-act="ctb-ver">🧾 Contabilidad</button>' : ''; }
 function renderDatos(){
   var opts = TABLAS_DATOS.map(function(t){ return '<option value="' + t + '"' + (t === D.tabla ? ' selected' : '') + '>' + esc(NOMBRES[t]) + '</option>'; }).join('');
   $('main').innerHTML = '<h2 class="section-title">Datos</h2><div class="block"><div class="row2"><label class="f"><span>Tabla</span><select class="i" id="dtTabla">' + opts + '</select></label>' +
-    '<label class="f"><span>Cliente</span><select class="i" id="dtCliente"><option value="">Todos</option></select></label></div>' +
+    '<label class="f"><span>Cliente</span><select class="i" id="dtCliente"><option value="">Todos</option>' + (D.cliente ? '<option value="' + esc(D.cliente) + '" selected>Cargando cliente…</option>' : '') + '</select></label></div>' +
     '<div class="inline" style="flex-wrap:wrap"><button class="btn go" data-act="pq-abrir">Cargar desde IA</button><button class="btn" data-act="dt-nuevo">Nuevo registro</button><button class="btn ghost" data-act="cat-abrir">Catálogo y precios</button><button class="btn ghost" data-act="sv-abrir">Servicios y precios</button><button class="btn ghost" data-act="dt-control">Control económico</button><button class="btn ghost" data-act="dt-stock">Stock</button><button class="btn ghost" data-act="dt-integridad">Revisar integridad</button></div>' +
-    '<div class="inline" style="flex-wrap:wrap;margin-top:8px"><button class="btn ghost" data-act="cp-nuevas">Capturas nuevas</button><button class="btn ghost" data-act="ga-mes">Gastos del mes</button>' + (S.inicio.contabilidad ? '<button class="btn ghost" data-act="ctb-ver">🧾 Contabilidad</button>' : '') + '<button class="btn ghost" data-act="fa-ver">Cuentas con mamá</button><button class="btn ghost" data-act="velocidad">Velocidad</button><button class="btn ghost" data-act="reloj-ver">EG Reloj</button><button class="btn ghost" data-act="pl-abrir">Descartar pendientes</button><button class="btn ghost" data-act="lz-abrir">🧹 Limpieza rápida</button></div></div><div id="dtLista" class="empty">Cargando…</div>';
-  $('dtTabla').addEventListener('change', function(){ D.tabla = this.value; cargarDatos(); });
-  $('dtCliente').addEventListener('change', function(){ D.cliente = this.value; cargarDatos(); });
-  D.refs = {}; bandejaBoton();
-  refsDe('CLIENTES').then(function(cs){ $('dtCliente').innerHTML = '<option value="">Todos</option>' + cs.map(function(c){ return '<option value="' + esc(c.id) + '"' + (c.id === D.cliente ? ' selected' : '') + '>' + esc(c.nombre) + '</option>'; }).join(''); }).catch(function(){});
+    '<div class="inline" style="flex-wrap:wrap;margin-top:8px"><button class="btn ghost" data-act="cp-nuevas">Capturas nuevas</button><button class="btn ghost" data-act="ga-mes">Gastos del mes</button>' + datosCtbBoton() + '<button class="btn ghost" data-act="fa-ver">Cuentas con mamá</button><button class="btn ghost" data-act="velocidad">Velocidad</button><button class="btn ghost" data-act="reloj-ver">EG Reloj</button><button class="btn ghost" data-act="pl-abrir">Descartar pendientes</button><button class="btn ghost" data-act="lz-abrir">🧹 Limpieza rápida</button></div></div><div id="dtLista" class="empty">Cargando…</div>';
+  $('dtTabla').addEventListener('change', function(){ D.tabla = this.value; datosCambio(); });
+  $('dtCliente').addEventListener('change', function(){ D.cliente = this.value; datosCambio(); });
+  D.refsK = D.cliG = D.todas = null; bandejaBoton(); // se abre la pestaña: las listas se piden de nuevo (otra persona pudo cambiar algo)
+  datosClientes();
   cargarDatos();
   contarBandeja(); // 1.58: al final, para no frenar las listas
 }
+/** Se eligió otra tabla u otro cliente: lo que venía en camino ya no se abre y la lista anterior no queda a la vista. */
+function datosCambio(){ FORM_N++; D.filas = []; D.todas = null; $('dtLista').outerHTML = '<div id="dtLista" class="empty">Cargando…</div>'; cargarDatos(); }
+/** El filtro por cliente. D.cliG = con qué versión de los datos está dibujado. */
+function datosClientes(){
+  refsDe(['CLIENTES']).then(function(r){
+    var el = $('dtCliente'); if (!el) return;
+    D.cliG = GEN.d;
+    // ronda 4: el cliente elegido ya no está (se anuló): el filtro vuelve de verdad a Todos.
+    if (D.cliente && !r.CLIENTES.some(function(c){ return c.id === D.cliente; })) { D.cliente = ''; pintarDatos(); }
+    el.innerHTML = '<option value="">Todos</option>' + r.CLIENTES.map(function(c){ return '<option value="' + esc(c.id) + '"' + (c.id === D.cliente ? ' selected' : '') + '>' + esc(c.nombre) + '</option>'; }).join('');
+  }).catch(function(){
+    // ronda 5: no llegaron los clientes desde que se abrió la pestaña: el filtro queda de verdad en Todos, igual que lo que se ve.
+    var el = $('dtCliente'); if (!el || !D.cliente || D.cliG !== null) return;
+    D.cliente = ''; el.innerHTML = '<option value="">Todos</option>'; pintarDatos();
+  });
+}
+/** 1.58.2: Datos ya está en pantalla y se recargó la app: pide solo lo que quedó atrás desde el último guardado. */
+function datosAlDia(){
+  var g = $('main').querySelector('[data-act="ga-mes"]'), b = $('main').querySelector('[data-act="ctb-ver"]'); // se conectó o desconectó la planilla de contabilidad
+  if (b && !S.inicio.contabilidad) b.remove(); else if (g && !b) g.insertAdjacentHTML('afterend', datosCtbBoton());
+  if (D.pedido !== GEN.d) cargarDatos();
+  if (D.cliG !== GEN.d) datosClientes();
+}
+/** Se cerró una ventana encima de Datos (Servicios y precios, Capturas…): si guardó algo, la lista de atrás se actualiza. Si no, no pide nada. */
+function datosAlCerrar(){ if ($('dtLista') && S.inicio && !/\bon\b/.test($('sheet').className)) datosAlDia(); }
+/** Después de guardar un registro de esa tabla: la lista a la vista y lo general, una vez cada uno. El filtro solo cambia si se tocó un cliente. */
+function datosGuardado(tabla){
+  if (tabla !== 'CLIENTES' && D.cliG === GEN.d - 1) D.cliG = GEN.d;
+  if ($('dtLista')) cargarDatos();
+  return cargar();
+}
+/** Quita la lista anterior mientras llega la nueva. */
+function listaEsperar(txt){ D.todas = null; if ($('dtLista')) $('dtLista').outerHTML = '<div id="dtLista" class="empty">' + txt + '</div>'; }
 function cargarDatos(){
   var p = { tabla: D.tabla };
+  if (D.todas && D.pedido !== GEN.d) listaEsperar('Actualizando la lista…'); // ronda 6: se guardó algo; la anterior podía decir "No hay registros" con el pago ya hecho
+  D.pedido = GEN.d;
   leer('listar', p, function(r, copia, actualiza){
     if (D.tabla !== p.tabla || !$('dtLista')) return;
-    D.filas = r.data.filter(function(x){ return !D.cliente || !('cliente_id' in x) || x.cliente_id === D.cliente || x.id === D.cliente; });
-    var h = D.filas.length ? '<div class="list">' + D.filas.slice().reverse().map(function(x){ return '<button class="item" type="button" data-act="dt-editar" data-id="' + esc(x.id) + '"><div class="body"><div class="t">' + esc(etiqueta(x)) + '</div><div class="s">v' + esc(x.version) + (x.editado_en ? ' · editado ' + esc(fmtFecha(x.editado_en)) : '') + '</div></div></button>'; }).join('') + '</div>' : '<div class="empty">No hay registros. Usa "Nuevo registro".</div>';
-    $('dtLista').outerHTML = '<div id="dtLista">' + h + '</div>';
-  }, function(e){ if ($('dtLista')) $('dtLista').outerHTML = '<div id="dtLista" class="empty">' + esc(e.message) + '</div>'; });
+    D.todas = r.data; pintarDatos();
+  }, function(e){ if (D.tabla !== p.tabla) return; D.pedido = D.todas = null; if ($('dtLista')) $('dtLista').outerHTML = '<div id="dtLista" class="empty">' + esc(e.message) + '</div>'; });
+}
+/** Dibuja la lista ya traída, con el filtro de cliente vigente. */
+function pintarDatos(){
+  if (!D.todas || !$('dtLista')) return;
+  D.filas = D.todas.filter(function(x){ return !D.cliente || !('cliente_id' in x) || x.cliente_id === D.cliente || x.id === D.cliente; });
+  var h = D.filas.length ? '<div class="list">' + D.filas.slice().reverse().map(function(x){ return '<button class="item" type="button" data-act="dt-editar" data-id="' + esc(x.id) + '"><div class="body"><div class="t">' + esc(etiqueta(x)) + '</div><div class="s">v' + esc(x.version) + (x.editado_en ? ' · editado ' + esc(fmtFecha(x.editado_en)) : '') + '</div></div></button>'; }).join('') + '</div>' : '<div class="empty">No hay registros. Usa "Nuevo registro".</div>';
+  $('dtLista').outerHTML = '<div id="dtLista">' + h + '</div>';
 }
 function isoALocal(iso){ if (!iso) return ''; var d = new Date(iso); var z = function(n){ return (n < 10 ? '0' : '') + n; }; return d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + 'T' + z(d.getHours()) + ':' + z(d.getMinutes()); }
 function humano(k){ var t = k.replace(/_id$/, '').replace(/_/g, ' '); t = { anio:'año', descripcion:'descripción', fecha_inicio:'inicio real', fecha_fin:'término real', prog_desde:'agendado desde', prog_hasta:'agendado hasta', horas_equipo:'horómetro', proxima_km:'próxima km', proxima_horas:'próximas horas', proxima_fecha:'próxima fecha', min_facturables:'minutos facturables', duracion_min:'duración (min)', valor_hora:'valor hora', monto_cliente:'monto al cliente', movimiento:'qué pasó (transferencia)', motivo:'por qué', fecha_doc:'fecha del pago o documento', contraparte:'proveedor o pagador', folio:'folio o número', visible_tecnico:'visible para técnico', ayudante_min:'minutos del ayudante', aplica_a:'para qué vehículos', precio:'precio (con IVA)', inactivo:'ya no se usa', pide:'qué pide el cliente', danos:'daños a la vista', fotos:'fotos (enlaces de Drive, uno por línea)' }[k] || t; return t.charAt(0).toUpperCase() + t.slice(1); }
@@ -13572,32 +13648,72 @@ function campo(c, val, refRows){
   if (c.t === 'lista') return '<label class="f">' + lbl + '<select class="i" id="' + id + '">' + options((S.inicio.listas[c.lista] || []).concat(v && (S.inicio.listas[c.lista] || []).indexOf(v) < 0 ? [v] : []), v, '—') + '</select></label>';
   if (c.t === 'ref') return '<label class="f">' + lbl + '<select class="i" id="' + id + '"><option value="">—</option>' + (refRows || []).map(function(r){ return '<option value="' + esc(r.id) + '"' + (r.id === v ? ' selected' : '') + '>' + esc(etiqueta(r)) + '</option>'; }).join('') + '</select></label>';
   if (c.t === 'long') return '<label class="f">' + lbl + '<textarea class="i" id="' + id + '">' + esc(v) + '</textarea></label>';
-  var type = { int:'number', num:'number', money:'number', date:'date', datetime:'datetime-local', email:'email', url:'url' }[c.t] || 'text';
+  if (NUM_MAL[c.t]) {
+    var nu = v === '' || typeof v === 'boolean' || !isFinite(Number(v)) ? '' : Number(v), tx = numEditor(nu);
+    return '<label class="f">' + lbl + '<input class="i" id="' + id + '" inputmode="' + (c.t === 'num' ? 'decimal' : 'numeric') + '" autocomplete="off" data-num="' + c.t + '" data-n="' + nu + '" aria-describedby="' + id + '_n" value="' + esc(tx) + '"><span class="nm" id="' + id + '_n" aria-live="polite">' + esc(numNota(nu, c.t, tx)) + '</span></label>';
+  }
+  var type = { date:'date', datetime:'datetime-local', email:'email', url:'url' }[c.t] || 'text';
   var value = c.t === 'datetime' ? isoALocal(v) : v;
-  return '<label class="f">' + lbl + '<input class="i" id="' + id + '" type="' + type + '"' + (c.t === 'num' ? ' step="any"' : '') + ' value="' + esc(value) + '"></label>';
+  return '<label class="f">' + lbl + '<input class="i" id="' + id + '" type="' + type + '" value="' + esc(value) + '"></label>';
 }
+/* ronda 4: los números de Datos se escriben como texto. Un campo type="number" toma "15.000" como 15, y "1.500.000" puede llegar vacío. */
+var NUM_MAL = { money: 'No se entiende. Escribe solo pesos, como 15000 o 15.000.', int: 'No se entiende. Escribe un número sin decimales, como 125000 o 125.000.', num: 'No se entiende. Escribe por ejemplo 4, 1,5 o 1.250.' };
+/** '' = vacío, NaN = no se entiende. El punto separa miles; solo las cantidades (num) aceptan decimales. "1,250" no se adivina: puede ser 1250 o 1,25. */
+function numCabe(n){ return Math.abs(n) <= 9007199254740991 ? n : NaN; } // ronda 5: más grande que esto ya no es exacto, o es infinito y se guardaría vacío
+function numeroEscrito(txt, t){
+  var s = String(txt == null ? '' : txt).trim(); if (!s) return '';
+  if (t === 'money') s = s.replace(/^\$\s*/, '');
+  var signo = t !== 'money' && s.charAt(0) === '-' ? -1 : 1; if (signo < 0) s = s.slice(1);
+  if (/^(\d+|[1-9]\d{0,2}(\.\d{3})+)$/.test(s)) return numCabe(signo * Number(s.replace(/\./g, '')));
+  if (t !== 'num' || /^[1-9]\d{0,2},\d{3}$/.test(s)) return NaN;
+  if (/^(\d+|[1-9]\d{0,2}(\.\d{3})+),\d+$/.test(s)) return numCabe(signo * Number(s.replace(/\./g, '').replace(',', '.')));
+  return /^\d+\.\d+$/.test(s) ? numCabe(signo * Number(s)) : NaN;
+}
+/** Lo que se muestra bajo el campo: cómo se entendió, o qué está mal. */
+function numNota(n, t, txt){
+  if (n === '') return ''; if (n !== n) return NUM_MAL[t];
+  return t === 'money' ? '= $' + maNum(n) : /[.,]/.test(txt) ? '= ' + Number(n).toLocaleString('es-CL', { useGrouping: 'always', maximumFractionDigits: 6 }) : '';
+}
+/** Sin tocar, vale lo guardado tal cual. */
+function numDe(el){ var g = el.getAttribute('data-n'); return el.value === el.defaultValue ? (g === '' ? '' : Number(g)) : numeroEscrito(el.value, el.getAttribute('data-num')); }
+function numPintar(el){
+  var n = numDe(el), nota = $(el.id + '_n'); if (!nota) return;
+  nota.textContent = numNota(n, el.getAttribute('data-num'), el.value); nota.className = 'nm' + (n !== n ? ' mal' : ''); el.setAttribute('aria-invalid', n !== n ? 'true' : 'false');
+}
+document.addEventListener('input', function(e){ if (e.target.getAttribute && e.target.getAttribute('data-num')) numPintar(e.target); });
 function leerCampo(c){
   var el = $('fx_' + c.k); if (!el) return undefined;
   if (c.t === 'bool') return el.checked;
+  if (NUM_MAL[c.t]) return numDe(el);
   var v = el.value;
   if (v === '') return '';
-  if (c.t === 'int' || c.t === 'money') return Math.round(Number(v));
-  if (c.t === 'num') return Number(v);
   if (c.t === 'datetime') return new Date(v).toISOString();
   return v;
 }
+/** 1.58.2: una ventana de Datos demora en abrir (primero pide sus datos). Si mientras tanto se pidió, abrió o cerró otra, se cambió el cliente o la
+ * tabla, o se salió de la pestaña, ya no se abre. Devuelve la función que dice si todavía corresponde. */
+var FORM_N = 0;
+function ventanaPedida(){ var n = ++FORM_N, h = HOJA_N; return function(){ return n === FORM_N && h === HOJA_N; }; }
+function formPedido(t){ var c = D.cliente, sigue = ventanaPedida(); return function(){ return sigue() && D.tabla === t && D.cliente === c; }; }
+/** Terminó un guardado: cierra la ventana desde donde se hizo (h = su HOJA_N), no la que se haya abierto después. */
+function cerrarSi(h){ if (HOJA_N === h) cerrarHoja(); }
 function abrirFormulario(fila){
-  var t = D.tabla;
+  var t = D.tabla, cli = D.cliente, vale = formPedido(t), espera = fila ? [] : dudasDe(t).filter(function(x){ return x.st === 'curso'; }); // ronda 6: lo que va en camino al pedir la ventana
   contratoDe(t).then(function(ct){
     // 1.33: teléfono y correo de contactos ya no se guardan; solo aparecen para vaciar un dato antiguo.
     var cols = ct.columnas.filter(function(c){ return !c.calc && !(t === 'CONTACTOS' && (c.k === 'telefono' || c.k === 'correo') && !(fila && fila[c.k])); });
     var refTabs = cols.filter(function(c){ return c.t === 'ref'; }).map(function(c){ return c.ref; });
-    return Promise.all(refTabs.map(refsDe)).then(function(){
+    return refsDe(refTabs).then(function(refs){
+      if (!vale()) return;
       var h = '<p style="margin-top:0;color:var(--acero)">' + esc(ct.descripcion) + '</p>', conCtb = fila && S.inicio.contabilidad && (t === 'GASTOS' || t === 'DOC_VENTA');
       if (conCtb) h += '<div id="ctbDoc"></div>'; // 1.56
       h += cols.map(function(c){
-        var val = fila ? fila[c.k] : (c.k === 'cliente_id' ? D.cliente : undefined);
-        var rr = c.t === 'ref' ? D.refs[c.ref].filter(function(r){ return !D.cliente || c.ref === 'CLIENTES' || !('cliente_id' in r) || r.cliente_id === D.cliente; }) : null;
+        var val = fila ? fila[c.k] : (c.k === 'cliente_id' ? cli : undefined);
+        var rr = c.t === 'ref' ? refs[c.ref].filter(function(r){ return !cli || c.ref === 'CLIENTES' || !('cliente_id' in r) || r.cliente_id === cli; }) : null;
+        if (fila && rr && val && !rr.some(function(r){ return r.id === val; })) { // ronda 3: lo guardado siempre se ve, aunque el filtro no lo muestre o esté anulado
+          var gd = refs[c.ref].filter(function(r){ return r.id === val; })[0];
+          rr = rr.concat([{ id: val, nombre: gd ? etiqueta(gd).slice(0, 40) + ' (de otro cliente)' : 'Dato guardado (anulado o no disponible)' }]);
+        }
         return campo(c, val, rr);
       }).join('');
       if (fila) h += '<div class="block" style="margin-top:6px"><p class="s" style="margin:0 0 8px;color:var(--acero)">Si cambias un dato que ya estaba registrado, indica por qué y de dónde sale el dato correcto. Queda en rectificaciones.</p>' +
@@ -13615,27 +13731,68 @@ function abrirFormulario(fila){
       if (fila && t === 'TRABAJOS') h += '<button class="btn ghost" data-act="dt-cobrar-mo" data-id="' + esc(fila.id) + '">Cobrar mano de obra desde sesiones</button>';
       h += '</div>';
       abrirHoja((fila ? 'Editar ' : 'Nuevo · ') + (fila ? etiqueta(fila) : NOMBRES[t]), h);
-      D.formCols = cols; D.formFila = fila;
+      D.formIni = {}; cols.forEach(function(c){ D.formIni[c.k] = leerCampo(c); }); // al editar se envía solo lo que cambie desde aquí
+      D.formT = t; D.formCols = cols; D.formFila = fila; D.formEspera = espera; // se guarda y se anula en esta tabla, no en la que esté elegida
       if (conCtb) ctbDocVer(t, fila.id);
     });
   }).catch(function(){});
 }
+/* ronda 5: cada guardado se anota en D.duda (por tabla al crear, por registro al editar) antes de enviarlo, y solo su propia respuesta lo borra.
+ * st: 'curso' = va en camino; 'duda' = se cortó la señal y pudo quedar guardado; 'listo' = confirmado (solo lo mira la ventana que se pidió mientras iba en camino). Repetir lo mismo desde la misma ventana después de un corte usa la misma
+ * operación, y el servidor no lo aplica dos veces. Crear otra cosa en esa tabla se pregunta antes. */
+function dudasDe(k){ return D.duda[k] = (D.duda[k] || []).filter(function(x){ return x.s === GEN.s; }); }
+function dudaSacar(k, l){ D.duda[k] = dudasDe(k).filter(function(x){ return l.indexOf(x) < 0; }); }
+/** Para reconocerlo en la pregunta: monto y cliente, si los tiene. */
+function dudaQue(datos){
+  var e = $('fx_cliente_id'), c = e && e.value ? e.options[e.selectedIndex].textContent : '', m = datos.monto !== undefined ? '$' + maNum(datos.monto) : '';
+  return m || c ? ' (' + [m, c].filter(Boolean).join(' · ') + ')' : '';
+}
+/** ronda 6: ¿es lo mismo que ya se guardó? En pagos: mismo cliente, monto y fecha, salvo que los dos traigan comprobante y sea distinto. En lo demás, todo igual. */
+function dudaIgual(t, x, datos){
+  var a = JSON.parse(x.clave).datos, k = function(v){ return String(v == null ? '' : v).trim().toLowerCase(); };
+  if (t !== 'PAGOS') return JSON.stringify(a) === JSON.stringify(datos);
+  return a.cliente_id === datos.cliente_id && a.monto === datos.monto && a.fecha === datos.fecha && !(k(a.comprobante) && k(datos.comprobante) && k(a.comprobante) !== k(datos.comprobante));
+}
+function dudaPreguntar(t, l, ya){
+  var de = function(st){ return l.filter(function(x){ return x.st === st; }).map(function(x){ return x.que; }).join(''); }, hay = function(st){ return l.some(function(x){ return x.st === st; }); }, tx = [];
+  if (ya.length) tx.push('Mientras escribías se guardó uno igual en "' + NOMBRES[t] + '"' + ya[0].que + '. Crea otro solo si de verdad son dos.');
+  if (hay('curso')) tx.push('Lo que creaste recién en "' + NOMBRES[t] + '"' + de('curso') + ' todavía se está guardando y puede que no salga en la lista. Si es lo mismo, no lo crees de nuevo.');
+  if (hay('duda')) tx.push('Se cortó la señal al crear un registro en "' + NOMBRES[t] + '"' + de('duda') + ' y no se sabe si quedó. Revisa la lista antes de crear otro.');
+  return preguntar(ya.length ? (t === 'PAGOS' ? 'Este pago ya se registró' : 'Esto ya se registró') : hay('curso') ? 'Todavía se está guardando' : 'Puede que ya esté guardado', tx.join(' '), { si: 'Crear otro', peligro: true });
+}
+/** Un guardado quedó en duda: la lista anterior no lo muestra, así que no se deja a la vista. Se pide de nuevo al tiro, o al cerrar la ventana abierta. */
+function listaEnDuda(t){
+  if (D.tabla !== t || !$('dtLista')) return;
+  listaEsperar('Revisando la lista…'); datosAlCerrar();
+}
 function guardarFormulario(btn){
-  var t = D.tabla, cols = D.formCols, fila = D.formFila, datos = {};
-  cols.forEach(function(c){ var v = leerCampo(c); if (v === undefined) return; if (!fila) { if (v !== '' && v !== false) datos[c.k] = v; } else if (String(v) !== String(fila[c.k] === undefined ? '' : fila[c.k])) datos[c.k] = v; });
+  var t = D.formT, cols = D.formCols, fila = D.formFila, datos = {}, hj = HOJA_N, mal = null;
+  cols.forEach(function(c){ var v = leerCampo(c); if (v === undefined) return; if (v !== v) { mal = mal || c; return; } if (!fila) { if (v !== '' && v !== false) datos[c.k] = v; } else if (String(v) !== String(D.formIni[c.k])) datos[c.k] = v; });
+  if (mal) { numPintar($('fx_' + mal.k)); toast(humano(mal.k) + ': ' + NUM_MAL[mal.t], 'err'); $('fx_' + mal.k).focus(); return; }
   if (fila && !Object.keys(datos).length) return toast('No hay cambios.');
+  var req = fila ? { tabla: t, id: fila.id, version: fila.version, cambios: datos, motivo: $('fxMotivo').value.trim(), fuente: $('fxFuente').value.trim() } : { tabla: t, datos: datos };
+  var k = fila ? fila.id : t, clave = JSON.stringify(req), l = dudasDe(k), que = fila ? '' : dudaQue(datos), vistas = [];
+  var mio = l.filter(function(x){ return x.st === 'duda' && x.hj === hj && x.clave === clave; })[0] || null, repite = !!mio;
+  var ya = fila || mio ? [] : D.formEspera.filter(function(x){ return x.s === GEN.s && x.st === 'listo' && dudaIgual(t, x, datos); }), pregunta = !fila && !mio && l.length + ya.length > 0;
+  if (pregunta) vistas = l.filter(function(x){ return x.st === 'duda'; }); // si la persona dice que es otro, por estos no se vuelve a preguntar
   btn.disabled = true;
-  var req = fila ? call('editar', { tabla: t, id: fila.id, version: fila.version, cambios: datos, motivo: $('fxMotivo').value.trim(), fuente: $('fxFuente').value.trim(), op_id: opId() }) : call('crear', { tabla: t, datos: datos, op_id: opId() });
-  req.then(function(){ toast(fila ? 'Cambios guardados.' : 'Registro creado.'); cerrarHoja(); D.refs = {}; cargarDatos(); return cargar(); })
-    .catch(function(e){
-      if (e.code === 'CONFLICTO') { toast('Otra persona modificó el registro. Se recargó la versión actual.', 'err'); cerrarHoja(); cargarDatos(); }
-      else if (e.code === 'MOTIVO_REQUERIDO') { var m = $('fxMotivo').value.trim() ? $('fxFuente') : $('fxMotivo'); if (m) m.focus(); }
+  (pregunta ? dudaPreguntar(t, l, ya) : Promise.resolve(true)).then(function(si){
+    if (!si || HOJA_N !== hj) return;
+    if (mio) mio.st = 'curso'; else { mio = { s: GEN.s, hj: hj, clave: clave, op: opId(), st: 'curso', que: que }; dudasDe(k).push(mio); }
+    return call(fila ? 'editar' : 'crear', Object.assign({ op_id: mio.op }, req)).then(function(){ mio.st = 'listo'; dudaSacar(k, vistas.concat(mio)); toast(fila ? 'Cambios guardados.' : 'Registro creado.'); cerrarSi(hj); return datosGuardado(t); });
+  }).catch(function(e){
+      if (mio && mio.st !== 'listo') { if (e.duda || repite) mio.st = 'duda'; else dudaSacar(k, [mio]); }
+      if (e.duda) listaEnDuda(t);
+      if (e.code === 'CONFLICTO') { toast('Otra persona modificó el registro. Se recargó la versión actual.', 'err'); cerrarSi(hj); if ($('dtLista')) cargarDatos(); }
+      else if (e.code === 'MOTIVO_REQUERIDO' && HOJA_N === hj) { var m = $('fxMotivo').value.trim() ? $('fxFuente') : $('fxMotivo'); if (m) m.focus(); }
     })
     .then(function(){ btn.disabled = false; });
 }
 function mostrarControl(){
   if (!D.cliente) return toast('Elige un cliente.', 'err');
+  var sigue = ventanaPedida();
   call('control_economico', { cliente_id: D.cliente }).then(function(r){
+    if (!sigue()) return;
     var d = r.data, T = d.totales, f = function(n){ return n === null || n === undefined ? 'Desconocido' : '$' + Number(n).toLocaleString('es-CL'); };
     var titulo = d.estado === 'OK' ? 'Cuadra' : d.estado === 'INCOMPLETO' ? 'Incompleto: hay cobros confirmados sin monto (' + esc((T.montos_desconocidos || []).join(', ')) + ')' : 'Hay que revisar';
     var h = '<div class="block"><h3>' + titulo + '</h3><dl class="kv"><dt>Cobrado confirmado</dt><dd>' + f(T.cobrado_confirmado) + '</dd><dt>Pagado confirmado</dt><dd>' + f(T.pagado_confirmado) + '</dd><dt>Imputado</dt><dd>' + f(T.imputado) + '</dd><dt>Saldo por cobrar</dt><dd>' + f(T.saldo_por_cobrar) + '</dd><dt>Abonos anticipados</dt><dd>' + f(T.abonos_anticipados) + '</dd><dt>Pago sin imputar</dt><dd>' + f(T.pago_sin_imputar) + '</dd></dl></div>';
@@ -13645,7 +13802,9 @@ function mostrarControl(){
   }).catch(function(){});
 }
 function mostrarStock(){
+  var sigue = ventanaPedida();
   call('stock', {}).then(function(r){
+    if (!sigue()) return;
     var it = r.data.items;
     var h = it.length ? '<div class="tw"><table class="h"><thead><tr><th>Artículo</th><th>Dueño</th><th class="n">Stock</th></tr></thead><tbody>' + it.map(function(x){ return '<tr><td>' + esc(x.codigo + ' · ' + x.articulo) + '</td><td>' + esc(x.propietario === 'Cliente' && x.cliente_nombre ? x.cliente_nombre : x.propietario) + '</td><td class="n">' + (x.conocido ? esc(x.stock) + ' ' + esc(x.unidad) : 'Sin conteo') + '</td></tr>'; }).join('') + '</tbody></table></div>' : '<div class="empty">No hay artículos en inventario.</div>';
     if (r.data.errores.length) h += '<div class="block" style="margin-top:12px"><h3>Movimientos no contados</h3><ul style="margin:0;padding-left:18px">' + r.data.errores.map(function(x){ return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div>';
@@ -13656,10 +13815,15 @@ function mostrarStock(){
 function irATabla(tabla, id){
   D.tabla = tabla; D.cliente = ''; cerrarHoja(); renderDatos();
   if (!id) return;
-  call('listar', { tabla: tabla }).then(function(r){ D.filas = r.data; var f = r.data.filter(function(x){ return x.id === id; })[0]; if (f) abrirFormulario(f); }).catch(function(){});
+  var vale = formPedido(tabla);
+  call('listar', { tabla: tabla }).then(function(r){ if (!vale()) return; D.filas = r.data; var f = r.data.filter(function(x){ return x.id === id; })[0]; if (f) abrirFormulario(f); }).catch(function(){});
 }
-function mostrarCapturas(){
+/** sola = se actualiza sola después de descartar: no cancela lo que la persona haya pedido mientras tanto, ni cuenta como otra ventana. */
+var CAP_N = 0;
+function mostrarCapturas(sola){
+  var nc = ++CAP_N, sigue = sola ? function(){ return nc === CAP_N && HOJA_ID === 'capturas'; } : ventanaPedida();
   call('listar', { tabla: 'CAPTURAS' }).then(function(r){
+    if (!sigue()) return;
     var L = r.data.filter(function(c){ return (c.estado === 'Nueva' || c.estado === 'Asignada') && c.corte !== true; }).sort(function(a, b){ return String(a.fecha) < String(b.fecha) ? 1 : -1; });
     var h = '<p class="s" style="margin:0 0 10px">Para cargarlas: en el chat de GPT o Claude escribe <b>"revisa las capturas nuevas"</b>. La IA arma el paquete y lo deja en la Bandeja EG; al aplicarlo, estas capturas quedan Procesadas.</p>';
     h += L.length ? '<div class="list">' + L.map(function(c){
@@ -13670,7 +13834,8 @@ function mostrarCapturas(){
         '<div class="inline" style="margin-top:8px;flex-wrap:wrap">' + (cpSePuedeRegistrar(c) ? '<button class="btn go" data-act="cp-pago" data-id="' + esc(c.id) + '">💵 Registrar este pago</button>' : '') + (c.archivo_url ? '<a class="btn ghost" href="' + esc(c.archivo_url) + '" target="_blank" rel="noopener">Ver archivo</a>' : '') +
         '<button class="btn ghost" data-act="cp-abrir" data-id="' + esc(c.id) + '">Asignar / editar</button><button class="btn danger" data-act="cp-descartar" data-id="' + esc(c.id) + '" data-v="' + c.version + '">Descartar</button></div></div>';
     }).join('') + '</div>' : '<div class="empty">No hay capturas pendientes.</div>';
-    abrirHoja('Capturas nuevas (' + L.length + ')', h);
+    var ti = 'Capturas nuevas (' + L.length + ')';
+    if (sola) { $('sheetTitle').textContent = ti; $('sheetBody').innerHTML = h; } else abrirHoja(ti, h, 'capturas');
   }).catch(function(){});
 }
 /* ───── 1.54: terminar y cerrar un trabajo en una sola pantalla. Todo se guarda junto o nada. ───── */
@@ -13856,7 +14021,7 @@ function guardarCierreTrabajo(){
   var yo = CT, clave = JSON.stringify(l.q); if (yo.enviado && yo.enviado !== clave) yo.op = opId(); yo.enviado = clave;
   yo.guardando = true; ctPintar(); var hoja = HOJA_N;
   return call('cierre_guardar', Object.assign({ op_id: yo.op }, l.q)).then(function(r){
-    if (CT === yo) CT = null; S.clientes = null; D.refs = {};
+    if (CT === yo) CT = null; S.clientes = null;
     toast('Trabajo ' + r.data.trabajo + ' cerrado.');
     if (HOJA_N === hoja) ctListo(yo.d, r.data, r.warnings || []);
     cargar().catch(function(){}); porHacer(true); if ($('ciBody')) renderCierre();
@@ -13978,7 +14143,7 @@ function guardarIngreso(){
   var yo = IG, clave = JSON.stringify(l.q); if (yo.enviado && yo.enviado !== clave) yo.op = opId(); yo.enviado = clave;
   yo.guardando = true; igPintar(); var hoja = HOJA_N;
   return call('ingreso_guardar', Object.assign({ op_id: yo.op }, l.q)).then(function(r){
-    var x = yo.guardado = r.data; if (IG === yo) IG = null; S.clientes = null; D.refs = {};
+    var x = yo.guardado = r.data; if (IG === yo) IG = null; S.clientes = null;
     yo.fotos.forEach(function(img){ FO.l.push({ ing: x.ingreso_id, tr: x.trabajo_id, img: img, url: '', falla: false }); });
     toast('Ingreso guardado en ' + x.trabajo + '.' + (yo.fotos.length ? ' Las fotos se suben ahora.' : ''));
     return cargar().then(function(){ if (HOJA_N === hoja) return abrirTrabajo(x.trabajo_id, false, hoja); }).catch(function(){}).then(foSeguir);
@@ -14045,7 +14210,9 @@ function bloqueIngreso(l, trabajoId, equipoId){
 
 /* ───── 1.54: servicios con precio, y cuánto rinde de verdad cada uno ───── */
 var SV = null;
-function abrirServicios(){ return call('servicios', {}).then(function(r){ SV = r.data; pintarServicios(); }).catch(function(){}); }
+function abrirServicios(otra){ var sigue = ventanaPedida(), g = GEN.d; return call('servicios', {}).then(function(r){ if (!sigue()) return; if (g !== GEN.d && !otra) return abrirServicios(true); /* se guardó algo mientras venía: se pide una vez más, nunca en ciclo */ SV = r.data; pintarServicios(); }).catch(function(){}); }
+/** Después de guardar: vuelve a Servicios y precios si sigue ahí; si se cerró, pone Datos al día. */
+function svVolver(sigue){ return sigue() || HOJA_ID === 'servicios' ? abrirServicios() : datosAlCerrar(); }
 function svDatos(x){
   if (!x.veces) return '<div class="s" style="color:var(--acero)">Todavía no lo has cobrado.</div>';
   return '<div class="s">Cobrado ' + x.veces + (x.veces === 1 ? ' vez' : ' veces') + ' · último ' + esc(pesos(x.ultimo.monto)) + ' (' + esc(x.ultimo.equipo) + ', ' + esc(fechaDMA(x.ultimo.fecha)) + ')' + (x.veces > 1 ? ' · normalmente ' + esc(pesos(x.mediana)) + (x.minimo !== x.maximo ? ', entre ' + esc(pesos(x.minimo)) + ' y ' + esc(pesos(x.maximo)) : '') : '') + '</div>' +
@@ -14084,18 +14251,19 @@ function guardarServicio(id, btn){
   var req = { tabla: 'SERVICIOS', datos: x };
   if (s) { var c = {}; Object.keys(x).forEach(function(k){ if (String(x[k]) !== String(s[k] === null ? '' : s[k])) c[k] = x[k]; }); if (!Object.keys(c).length) { pintarServicios(); return; } req = { tabla: 'SERVICIOS', id: s.id, version: s.version, cambios: c, motivo: 'Cambio de servicio o precio', fuente: 'App · Servicios y precios' }; }
   var clave = JSON.stringify(req); if (SV.enviado && SV.enviado !== clave) SV.op = opId(); SV.enviado = clave; btn.disabled = true;
-  call(s ? 'editar' : 'crear', Object.assign({ op_id: SV.op }, req)).then(function(){ toast('Servicio guardado.'); D.refs = {}; return abrirServicios(); }).catch(function(){ btn.disabled = false; });
+  var sigue = ventanaPedida();
+  call(s ? 'editar' : 'crear', Object.assign({ op_id: SV.op }, req)).then(function(){ toast('Servicio guardado.'); return svVolver(sigue); }).catch(function(){ btn.disabled = false; });
 }
 function cambiarValorHora(){
   pedirDato('Valor de la hora normal', 'Sin IVA. Rige desde hoy para las sesiones y cobros nuevos; lo ya cobrado no cambia. Los servicios con precio propio tampoco.', { valor: SV.valor_hora ? fmtMiles(SV.valor_hora) : '', numero: true, valida: function(x){ return cpMonto(x) ? '' : 'Escribe solo pesos, como 16.000.'; } }, 'Guardar').then(function(v){
-    if (v === null || v === undefined || v === false) return; var n = cpMonto(v); if (!n || n === SV.valor_hora) return;
-    return call('valor_hora_fijar', { valor: n, usuario_id: SV.valor_hora_de, op_id: opId() }).then(function(){ toast('Hora normal: ' + pesos(n) + ' + IVA.'); return abrirServicios(); });
+    if (v === null || v === undefined || v === false) return; var n = cpMonto(v); if (!n || n === SV.valor_hora) return; var sigue = ventanaPedida();
+    return call('valor_hora_fijar', { valor: n, usuario_id: SV.valor_hora_de, op_id: opId() }).then(function(){ toast('Hora normal: ' + pesos(n) + ' + IVA.'); return svVolver(sigue); });
   }).catch(function(){});
 }
 document.addEventListener('change', function(e){
   var t = e.target; if (!SV || !t.classList || !t.classList.contains('svAsig') || !t.value) return;
-  var c = SV.sin_servicio[Number(t.getAttribute('data-i'))]; t.disabled = true;
-  call('editar', { tabla: 'CONCEPTOS', id: c.id, version: c.version, cambios: { servicio_id: t.value }, op_id: opId() }).then(function(){ toast(c.codigo + ' asignado.'); D.refs = {}; return abrirServicios(); }).catch(function(){ t.disabled = false; t.value = ''; });
+  var c = SV.sin_servicio[Number(t.getAttribute('data-i'))], sigue = ventanaPedida(); t.disabled = true;
+  call('editar', { tabla: 'CONCEPTOS', id: c.id, version: c.version, cambios: { servicio_id: t.value }, op_id: opId() }).then(function(){ toast(c.codigo + ' asignado.'); return svVolver(sigue); }).catch(function(){ t.disabled = false; t.value = ''; });
 });
 
 /* ───── 1.53: registrar el pago de una captura ───── */
@@ -14105,13 +14273,13 @@ function fechaDMA(iso){ return String(iso || '').slice(0, 10).split('-').reverse
 /** Pesos escritos a mano: 15000, 15.000 o $15.000. null = no válido. */
 function cpMonto(v){ var s = String(v == null ? '' : v).trim().replace(/^\$\s*/, ''); if (!s) return 0; return /^\d+$/.test(s) || /^\d{1,3}(\.\d{3})+$/.test(s) ? Number(s.replace(/\./g, '')) : null; }
 function abrirPagoCaptura(id, btn){
-  if (btn) btn.disabled = true;
-  call('captura_pago_datos', { captura_id: id }).then(function(r){ pintarPago(r.data); }).catch(function(){}).then(function(){ if (btn) btn.disabled = false; });
+  var sigue = ventanaPedida(); if (btn) btn.disabled = true;
+  call('captura_pago_datos', { captura_id: id }).then(function(r){ if (sigue()) pintarPago(r.data); }).catch(function(){}).then(function(){ if (btn) btn.disabled = false; });
 }
 /** 1.57: "Ya pagó", sin captura: el mismo formulario y los mismos controles. */
 function abrirPagoCliente(clienteId, monto, btn){
-  if (btn) btn.disabled = true;
-  call('pago_datos', { cliente_id: clienteId, monto: monto || 0 }).then(function(r){ var d = r.data; d.captura = { codigo: '', monto: d.monto || null, fecha: d.hoy, fecha_anotada: true, pagador: '' }; pintarPago(d); }).catch(function(){}).then(function(){ if (btn) btn.disabled = false; });
+  var sigue = ventanaPedida(); if (btn) btn.disabled = true;
+  call('pago_datos', { cliente_id: clienteId, monto: monto || 0 }).then(function(r){ if (!sigue()) return; var d = r.data; d.captura = { codigo: '', monto: d.monto || null, fecha: d.hoy, fecha_anotada: true, pagador: '' }; pintarPago(d); }).catch(function(){}).then(function(){ if (btn) btn.disabled = false; });
 }
 function pintarPago(d){
     var rep = {}; d.reparto.forEach(function(x){ rep[x.concepto_id] = x.monto; });
@@ -14182,7 +14350,7 @@ function guardarPagoCaptura(){
   var clave = JSON.stringify(req); if (yo.enviado && yo.enviado !== clave) yo.op = opId(); yo.enviado = clave;
   yo.guardando = true; cpPintar(); var hoja = HOJA_N;
   call(deCli ? 'pago_registrar' : 'captura_registrar_pago', Object.assign({ op_id: yo.op }, req)).then(function(r){
-    var d = r.data; S.clientes = null; D.refs = {};
+    var d = r.data; S.clientes = null;
     toast('Pago ' + d.pago + ' registrado' + (d.pagados.length ? ' · ' + d.pagados.join(', ') + ' Pagado' : '') + (d.a_favor ? ' · ' + pesos(d.a_favor) + ' a favor' : '') + '.');
     if (CPP === yo) CPP = null;
     if (deCli) { if (HOJA_N === hoja) cerrarHoja(); pcRefrescar(); }
@@ -14197,7 +14365,9 @@ function guardarPagoCaptura(){
   });
 }
 function mostrarGastos(mes){
+  var sigue = ventanaPedida();
   call('gastos_resumen', mes ? { mes: mes } : {}).then(function(r){
+    if (!sigue()) return;
     var d = r.data, t = d.totales;
     var h = '<div class="inline" style="flex-wrap:wrap;align-items:flex-end"><label class="f" style="margin:0"><span>Mes</span><input class="i" type="month" id="gaMes" value="' + esc(d.mes) + '"></label><button class="btn ghost" data-act="ga-ver">Ver</button><button class="btn go" data-act="ga-nuevo">Registrar gasto</button></div>';
     h += '<div class="tw" style="margin-top:12px"><table class="h"><tbody>' +
@@ -14342,7 +14512,9 @@ function ctbDocVer(tabla, id){
 }
 var FA_CORTE = 0, FA_DATOS = null;
 function mostrarFamilia(){
+  var sigue = ventanaPedida();
   call('familia_resumen', {}).then(function(r){
+    if (!sigue()) return;
     var d = r.data; FA_DATOS = { saldo: d.saldo, ids: d.abiertos.map(function(m){ return m.id; }) };
     var fila = function(m){ return '<tr><td>' + esc(String(m.fecha).slice(0, 10)) + '</td><td>' + esc(m.codigo + ' · ' + m.titulo).slice(0, 70) + '</td><td>' + esc(m.pago_por || '¿?') + '</td><td class="n">' + esc(m.monto_mio ? pesos(m.monto_mio) : '') + '</td><td class="n">' + esc(m.monto_mama ? pesos(m.monto_mama) : '') + '</td><td class="n">' + (m.efecto >= 0 ? '+' : '−') + esc(pesos(Math.abs(m.efecto))) + '</td></tr>'; };
     var cab = '<thead><tr><th>Fecha</th><th>Detalle</th><th>Pagó</th><th class="n">Mío</th><th class="n">De mamá</th><th class="n">Saldo</th></tr></thead>';
@@ -14355,14 +14527,16 @@ function mostrarFamilia(){
   }).catch(function(){});
 }
 function mostrarIntegridad(){
+  var sigue = ventanaPedida();
   call('integridad', {}).then(function(r){
+    if (!sigue()) return;
     abrirHoja('Integridad', r.data.length ? '<ul style="padding-left:18px">' + r.data.map(function(x){ return '<li>' + esc(x) + '</li>'; }).join('') + '</ul>' : '<div class="empty">Sin problemas: referencias, listas y obligatorios en orden.</div>');
   }).catch(function(){});
 }
 
 /* ───── Catálogo y precios (1.9): buscar un repuesto, ver su costo real y calcular el precio al cliente ───── */
 var CAT = { data:null, q:'' };
-function abrirCatalogo(){ call('catalogo', {}).then(function(r){ CAT.data = r.data; pintarCatalogo(); }).catch(function(){}); }
+function abrirCatalogo(){ var sigue = ventanaPedida(); call('catalogo', {}).then(function(r){ if (!sigue()) return; CAT.data = r.data; pintarCatalogo(); }).catch(function(){}); }
 function bloqueDriveCatalogo(dr){
   if (DEMO) return '<p class="s" style="margin:0">En la app real, esta lista queda en Drive (Proyectos IA EG / Contextos → proveedores-y-precios.md) y se actualiza sola: la IA la usa para cotizar y revisar facturas.</p>';
   if (!dr) return '<p class="s" style="margin:0">La carpeta Proyectos IA EG / Contextos aún no está creada.</p>';
@@ -14556,7 +14730,7 @@ function aplicarPaquete(btn){
   call('paquete_aplicar', PQ.archivo ? { archivo_id: PQ.archivo.id, op_id: PQ.op, huella: PQ.huella, decisiones: PQ.dec || {} } : { paquete: PQ.paquete, op_id: PQ.op, huella: PQ.huella, decisiones: PQ.dec || {} }).then(function(r){
     toast('Paquete ' + r.data.codigo + ' aplicado: ' + r.data.nuevos + ' nuevo(s)' + (r.data.modificados ? ', ' + r.data.modificados + ' corregido(s)' : '') + '.' + (r.data.contextos && r.data.contextos.length ? ' Contexto IA actualizado en Drive.' : ''));
     PQ = { texto:'', paquete:null, op:null, archivo:null };
-    cerrarHoja(); D.refs = {}; if (S.tab === 'datos') { cargarDatos(); contarBandeja(); } return cargar();
+    cerrarHoja(); if (S.tab === 'datos') { cargarDatos(); contarBandeja(); } return cargar();
   }).catch(function(){ btn.disabled = false; });
 }
 
@@ -14565,7 +14739,7 @@ document.addEventListener('click', function(ev){
   var el = ev.target.closest('[data-act]'); if (!el) return;
   var a = el.getAttribute('data-act'), id = el.getAttribute('data-id');
   if (copiaDetiene(el)) return; // 1.58
-  if (a === 'tab'){ S.volverEq = null; S.tab = el.getAttribute('data-tab'); vistaCerrar('clientes'); vistaCerrar('listar'); renderTabs(); render(); } // 1.17.1 (R3-2)
+  if (a === 'tab'){ FORM_N++; S.volverEq = null; S.tab = el.getAttribute('data-tab'); vistaCerrar('clientes'); vistaCerrar('listar'); renderTabs(); render(); } // 1.17.1 (R3-2)
   else if (a === 'trabajo') { S.volverEq = null; abrirTrabajo(id); }
   else if (a === 'trabajo-f') abrirTrabajo(id);
   else if (a === 'np-ficha') pedirPresupuestoFicha();
@@ -14739,7 +14913,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'cp-pago-guardar') guardarPagoCaptura();
   else if (a === 'cp-descartar'){
     if (el.getAttribute('data-ok') !== '1') { el.setAttribute('data-ok', '1'); el.textContent = 'Confirmar descarte'; return; }
-    call('editar', { tabla: 'CAPTURAS', id: id, version: Number(el.getAttribute('data-v')), cambios: { estado: 'Descartada' }, op_id: opId() }).then(function(){ toast('Captura descartada.'); mostrarCapturas(); }).catch(function(){});
+    call('editar', { tabla: 'CAPTURAS', id: id, version: Number(el.getAttribute('data-v')), cambios: { estado: 'Descartada' }, op_id: opId() }).then(function(){ toast('Captura descartada.'); if (HOJA_ID === 'capturas') mostrarCapturas(true); else datosAlCerrar(); }).catch(function(){});
   }
   else if (a === 'ga-mes') mostrarGastos();
   else if (a.indexOf('ctb-') === 0) ctbClic(a, id, el); // 1.56
@@ -14751,8 +14925,8 @@ document.addEventListener('click', function(ev){
   else if (a === 'reloj-ver') mostrarReloj();
   else if (a === 'reloj-crear') {
     var nom = $('relNombre') ? $('relNombre').value.trim() : '';
-    el.disabled = true;
-    call('reloj_llave_crear', { nombre: nom || 'Reloj' }).then(function(r){ RELOJ_NUEVA = r.data; mostrarReloj(); }).catch(function(){ el.disabled = false; });
+    el.disabled = true; var sigueR = ventanaPedida();
+    call('reloj_llave_crear', { nombre: nom || 'Reloj' }).then(function(r){ RELOJ_NUEVA = { s: GEN.s, nombre: r.data.nombre, llave: r.data.llave }; if (sigueR()) mostrarReloj(); else toast('Llave creada: abre EG Reloj para copiarla.'); }).catch(function(){ el.disabled = false; });
   }
   else if (a === 'reloj-copiar') {
     var tx = $('relLlave'); if (!tx) return;
@@ -14761,40 +14935,42 @@ document.addEventListener('click', function(ev){
   }
   else if (a === 'reloj-revocar') {
     if (el.getAttribute('data-ok') !== '1') { el.setAttribute('data-ok', '1'); el.textContent = 'Confirmar revocar'; return; }
-    call('reloj_llave_revocar', { id: id }).then(function(){ toast('Llave revocada: ese reloj ya no entra.'); mostrarReloj(); }).catch(function(){});
+    var sigueV = ventanaPedida();
+    call('reloj_llave_revocar', { id: id }).then(function(){ toast('Llave revocada: ese reloj ya no entra.'); if (sigueV()) mostrarReloj(); }).catch(function(){});
   }
   else if (a === 'fa-corte'){
     if (!FA_CORTE) { FA_CORTE = 1; mostrarFamilia(); return; }
-    FA_CORTE = 0;
-    call('familia_corte', { op_id: opId(), saldo: FA_DATOS ? FA_DATOS.saldo : null, ids: FA_DATOS ? FA_DATOS.ids : [] }).then(function(r){ toast('Corte ' + r.data.corte.codigo + ' hecho. ' + r.data.resumen.texto + '.'); mostrarFamilia(); }).catch(function(){ mostrarFamilia(); });
+    FA_CORTE = 0; var sigueF = ventanaPedida();
+    call('familia_corte', { op_id: opId(), saldo: FA_DATOS ? FA_DATOS.saldo : null, ids: FA_DATOS ? FA_DATOS.ids : [] }).then(function(r){ toast('Corte ' + r.data.corte.codigo + ' hecho. ' + r.data.resumen.texto + '.'); if (sigueF()) mostrarFamilia(); }).catch(function(){ if (sigueF()) mostrarFamilia(); });
   }
   else if (a === 'dt-capturas-archivar'){
-    call('capturas_archivar', { op_id: opId() }).then(function(r){ var n = (r.data.archivadas || []).length; toast(n ? n + ' captura(s) pasaron al Archivo EG.' : 'Nada para archivar todavía (se archiva cuando el trabajo está Pagado y Revisado y la captura Procesada).'); cerrarHoja(); cargarDatos(); }).catch(function(){});
+    var hj = HOJA_N; call('capturas_archivar', { op_id: opId() }).then(function(r){ var n = (r.data.archivadas || []).length; toast(n ? n + ' captura(s) pasaron al Archivo EG.' : 'Nada para archivar todavía (se archiva cuando el trabajo está Pagado y Revisado y la captura Procesada).'); cerrarSi(hj); if ($('dtLista')) cargarDatos(); }).catch(function(){});
   }
   else if (a === 'dt-captura-papelera'){
-    call('captura_borrar_archivo', { captura_id: id, op_id: opId() }).then(function(){ toast('Archivo enviado a la papelera de Drive (se recupera hasta 30 días).'); cerrarHoja(); cargarDatos(); }).catch(function(){});
+    var hj = HOJA_N; call('captura_borrar_archivo', { captura_id: id, op_id: opId() }).then(function(){ toast('Archivo enviado a la papelera de Drive (se recupera hasta 30 días).'); cerrarSi(hj); if ($('dtLista')) cargarDatos(); }).catch(function(){});
   }
   else if (a === 'dt-anular-favor'){
     var motivoF = $('fxMotivo') ? $('fxMotivo').value.trim() : '';
     if (!motivoF) { toast('Escribe el motivo en el campo "Motivo" antes de anular.', 'err'); if ($('fxMotivo')) $('fxMotivo').focus(); return; }
-    call('concepto_anular_pagado', { concepto_id: id, motivo: motivoF, op_id: opId() }).then(function(r){ toast('Cobro anulado' + (r.data.liberado ? ': $' + r.data.liberado.toLocaleString('es-CL') + ' quedan a favor del cliente' : '') + '.'); cerrarHoja(); D.refs = {}; cargarDatos(); return cargar(); }).catch(function(){});
+    var hj = HOJA_N; call('concepto_anular_pagado', { concepto_id: id, motivo: motivoF, op_id: opId() }).then(function(r){ toast('Cobro anulado' + (r.data.liberado ? ': $' + r.data.liberado.toLocaleString('es-CL') + ' quedan a favor del cliente' : '') + '.'); cerrarSi(hj); return datosGuardado('CONCEPTOS'); }).catch(function(){});
   }
   else if (a === 'dt-anular'){
     var motivo = $('fxMotivo') ? $('fxMotivo').value.trim() : '';
     if (!motivo) { toast('Escribe el motivo en el campo "Motivo" antes de anular.', 'err'); if ($('fxMotivo')) $('fxMotivo').focus(); return; }
-    call('anular', { tabla: D.tabla, id: id, version: Number(el.getAttribute('data-v')), motivo: motivo, fuente: $('fxFuente') ? $('fxFuente').value.trim() : '', op_id: opId() }).then(function(r){ toast('Registro anulado.'); if (r.warnings && r.warnings.length) avisar('Registro anulado', r.warnings.map(function(w){ return w.message; }).join('\n\n')); cerrarHoja(); D.refs = {}; cargarDatos(); return cargar(); }).catch(function(){});
+    var tablaA = D.formT, hj = HOJA_N;
+    call('anular', { tabla: tablaA, id: id, version: Number(el.getAttribute('data-v')), motivo: motivo, fuente: $('fxFuente') ? $('fxFuente').value.trim() : '', op_id: opId() }).then(function(r){ toast('Registro anulado.'); if (r.warnings && r.warnings.length) avisar('Registro anulado', r.warnings.map(function(w){ return w.message; }).join('\n\n')); cerrarSi(hj); return datosGuardado(tablaA); }).catch(function(){});
   }
   else if (a === 'dt-confirmar'){
     var evid = $('fx_evidencia') ? $('fx_evidencia').value.trim() : '';
     if (!evid) { toast('Indica la evidencia (guía, factura o foto) antes de confirmar.', 'err'); if ($('fx_evidencia')) $('fx_evidencia').focus(); return; }
-    call('recepcion_confirmar', { recepcion_id: id, version: Number(el.getAttribute('data-v')), evidencia: evid, op_id: opId() }).then(function(){ toast('Recepción confirmada: entró al inventario.'); cerrarHoja(); cargarDatos(); }).catch(function(){});
+    var hj = HOJA_N; call('recepcion_confirmar', { recepcion_id: id, version: Number(el.getAttribute('data-v')), evidencia: evid, op_id: opId() }).then(function(){ toast('Recepción confirmada: entró al inventario.'); cerrarSi(hj); if ($('dtLista')) cargarDatos(); }).catch(function(){});
   }
   else if (a === 'dt-cobrar-mo'){
-    call('listar', { tabla: 'SESIONES', filtro: { trabajo_id: id, estado: 'Cerrada' } }).then(function(r){
+    var hj = HOJA_N; call('listar', { tabla: 'SESIONES', filtro: { trabajo_id: id, estado: 'Cerrada' } }).then(function(r){
       var libres = r.data.filter(function(x){ return !x.concepto_id && x.actividad !== ACT_PRESUPUESTO; }); // 1.47: el tiempo de presupuesto es interno
       if (!libres.length) return toast('No hay sesiones cerradas sin cobrar en este trabajo.', 'err');
       return call('concepto_desde_sesiones', { trabajo_id: id, sesion_ids: libres.map(function(x){ return x.id; }), usar_trabajados: true, op_id: opId() })
-        .then(function(c){ toast('Cobro ' + c.data.codigo + ' creado como Cotizado por $' + Number(c.data.monto_cliente).toLocaleString('es-CL') + '. Revísalo y confírmalo.'); cerrarHoja(); });
+        .then(function(c){ toast('Cobro ' + c.data.codigo + ' creado como Cotizado por $' + Number(c.data.monto_cliente).toLocaleString('es-CL') + '. Revísalo y confírmalo.'); cerrarSi(hj); });
     }).catch(function(){});
   }
   else if (a === 'pq-abrir') abrirPaquete();
