@@ -1415,7 +1415,8 @@ function normalizeValue_(ctx, table, col, v, prevValue) {
       if (v !== prevValue) {
         var target = getRow_(ctx, col.ref, v);
         if (!target) fail_('REFERENCIA', where + ': no existe el registro ' + v + ' en ' + col.ref);
-        if (target.anulado === true) fail_('REFERENCIA', where + ': el registro ' + v + ' de ' + col.ref + ' está anulado');
+        // 1.58.7: la bitácora sí puede nombrar a un cliente anulado (es historia); qué se corrige de él lo decide updateRow_.
+        if (target.anulado === true && table !== 'RECTIFICACIONES') fail_('REFERENCIA', where + ': el registro ' + (target.codigo || v) + ' de ' + col.ref + ' está anulado');
       }
       return v;
   }
@@ -1592,6 +1593,9 @@ function updateRow_(ctx, table, id, version, changes, meta) {
       fail_('MOTIVO_REQUERIDO', 'Estás corrigiendo un dato ya registrado (' + rects.filter(function (r) { return !campoDeFlujo_(r.campo, table); }).map(function (r) { return r.campo; }).join(', ') + '). Indica el motivo y la fuente de la corrección.');
     }
   }
+  // 1.58.7: de un cliente anulado solo se retira (anular, eliminar o soltar): nada se corrige ni se reactiva. Antes fallaba igual, con un error técnico, y también al retirar.
+  var cliA = rects.length && !isEmpty_(row.cliente_id) ? getRow_(ctx, 'CLIENTES', row.cliente_id) : null;
+  if (cliA && cliA.anulado === true && row.anulado !== true && !(table === 'CONCEPTOS' && row.etapa === 'Anulado') && ctx._plata !== true) fail_('CLIENTE_ANULADO', 'El cliente ' + cliA.codigo + ' (' + cliA.nombre + ') está anulado: ' + prev.codigo + ' ya no se corrige, solo se puede anular. No se guardó nada.');
   row.version = Number(prev.version) + 1;
   row.editado_por = ctx.user.correo;
   row.editado_en = at;
@@ -1636,6 +1640,10 @@ function cobroVigente_(c) { return !!c && c.anulado !== true && c.etapa !== 'Anu
 function sinCobrosVigentes_(cobros, que) {
   var l = cobros.filter(cobroVigente_);
   if (l.length) fail_('COBROS_VIGENTES', que + ' tiene ' + l.length + (l.length > 1 ? ' cobros vigentes: ' : ' cobro vigente: ') + l.slice(0, 6).map(function (c) { return c.codigo + (isEmpty_(c.monto_cliente) ? '' : ' (' + contabPesos_(c.monto_cliente) + ')'); }).join(', ') + (l.length > 6 ? '…' : '') + '. No se anuló nada: anula primero ' + (l.length > 1 ? 'esos cobros' : 'ese cobro') + ' (Datos → Cobros' + (l.some(plataEnCola_) ? ', o Plata por revisar si está por aceptar' : '') + ').');
+}
+/** 1.58.7: un cliente o un vehículo no se anula con plata por revisar: después no se podría aceptar. Dice cuál es. */
+function sinPlataPorRevisar_(l, que) {
+  if (l.length) fail_('PLATA_POR_REVISAR', que + ' tiene plata por revisar: ' + l.slice(0, 6).map(function (r) { var m = r.monto_cliente === undefined ? r.monto : r.monto_cliente; return r.codigo + (isEmpty_(m) ? '' : ' (' + contabPesos_(m) + ')'); }).join(', ') + (l.length > 6 ? '…' : '') + '. No se anuló nada: acéptala o elimínala antes en "Plata por revisar".');
 }
 /** Un trabajo no se anula con presupuestos sin anular (el cliente los seguiría viendo) ni con el reloj corriendo. Las horas ya cerradas se conservan. */
 function trabajoSinPendientes_(ctx, t) {
@@ -1794,6 +1802,11 @@ function tarifaVigente_(ctx, usuarioId, tipoTrabajo, fecha) {
 }
 
 var RULES_ = {
+  CLIENTES: {
+    anular: function (ctx, row) { // 1.58.7
+      sinPlataPorRevisar_(activeRows_(ctx, 'CONCEPTOS').filter(function (c) { return c.cliente_id === row.id && plataEnCola_(c); }).concat(activeRows_(ctx, 'PAGOS').filter(function (p) { return p.cliente_id === row.id && plataPagoPend_(p); })), 'El cliente ' + row.codigo + ' (' + row.nombre + ')');
+    }
+  },
   // 1.33 (decisión de Víctor 16-12-2026): no se guardan celulares ni correos de personas; solo se pueden vaciar.
   CONTACTOS: {
     before: function (ctx, row, prev) {
@@ -1834,6 +1847,9 @@ var RULES_ = {
       ctx.publico.enlacesActivos(row.id, MANTENCION_TIPO).forEach(function (x) { ctx.publico.enlaceRevocar(x.huella, ahora); });
       if (ctx.publico.publicacionUltima(row.id, MANTENCION_TIPO)) ctx.publico.publicacionesRetirar(row.id, MANTENCION_TIPO);
       if (ctx._clientesPortal) { ctx._clientesPortal[prev.cliente_id] = true; ctx._clientesPortal[row.cliente_id] = true; }
+    },
+    anular: function (ctx, row) { // 1.58.7
+      sinPlataPorRevisar_(activeRows_(ctx, 'CONCEPTOS').filter(function (c) { return plataEnCola_(c) && (cobroEquipo_(ctx, c) || {}).id === row.id; }), 'El vehículo ' + row.codigo + ' (' + row.nombre_corto + ')');
     }
   },
 
@@ -2012,6 +2028,12 @@ var RULES_ = {
   CONCEPTOS: {
     before: function (ctx, row, prev, w) {
       plataCobroAntes_(ctx, row, prev); // 1.58.5
+      // 1.58.7: un cobro nuevo, uno que se reactiva o uno que empieza a cobrarse no puede ser de un cliente o un vehículo anulado. Lo de la cola lo miran plataAceptar_ y plataRecuperar_.
+      var cobra = function (r) { return r.aportante === 'Taller' && r.etapa === 'Confirmado'; };
+      if (ctx._plata !== true && ['Anulado', 'Por revisar'].indexOf(row.etapa) < 0 && (!prev || prev.etapa === 'Anulado' || (cobra(row) && !cobra(prev)))) {
+        var fr = plataFreno_(ctx, 'CONCEPTOS', row);
+        if (fr) fail_('COBRO_FRENADO', 'Este cobro no puede quedar vigente. ' + fr.que + (fr.cambia ? ' ' + fr.cambia + '.' : '') + ' No se guardó nada.');
+      }
       // 1.11: un trabajo del historial con fecha aproximada no lleva cobros, salvo que Víctor lo autorice en la vista previa de un paquete.
       if (!isEmpty_(row.trabajo_id) && row.etapa !== 'Anulado' && (!prev || prev.trabajo_id !== row.trabajo_id || prev.etapa === 'Anulado')) {
         var trA = getRow_(ctx, 'TRABAJOS', row.trabajo_id);
@@ -6820,7 +6842,10 @@ function vistaContrato_(ctx, p) {
  * después se anuló, las horas (que se conservan) de un presupuesto anulado y un cobro anulado de un trabajo anulado.
  * Solo vale si el destino existe: una referencia a algo inexistente se avisa siempre.
  */
-function referenciaHistorica_(table, r, k) {
+function referenciaHistorica_(ctx, table, r, k) {
+  // 1.58.7: la bitácora siempre es historia. Un cobro anulado también, salvo que algo vigente siga colgando de él.
+  if (table === 'RECTIFICACIONES') return k === 'cliente_id';
+  if (table === 'CONCEPTOS' && (k === 'cliente_id' || k === 'equipo_id')) return r.etapa === 'Anulado' && !['IMPUTACIONES', 'DOC_CONCEPTOS', 'SESIONES'].some(function (t) { return activeRows_(ctx, t).some(function (x) { return x.concepto_id === r.id; }); });
   return (table === 'ENLACES_DIRECTOS' && k === 'presupuesto_id' && r.estado === 'Cortado') || (table === 'SESIONES' && (k === 'presupuesto_id' || (k === 'trabajo_id' && r.estado !== 'Abierta'))) || (table === 'CONCEPTOS' && k === 'trabajo_id' && r.etapa === 'Anulado');
 }
 function revisarIntegridad_(ctx) {
@@ -6843,7 +6868,7 @@ function revisarIntegridad_(ctx) {
         if (c.t === 'ref') {
           var t = getRow_(ctx, c.ref, val);
           if (!t) problemas.push(etiqueta + ': ' + c.k + ' apunta a un registro inexistente');
-          else if (t.anulado === true && !referenciaHistorica_(table, r, c.k)) problemas.push(etiqueta + ': ' + c.k + ' apunta a un registro anulado');
+          else if (t.anulado === true && !referenciaHistorica_(ctx, table, r, c.k)) problemas.push(etiqueta + ': ' + c.k + ' apunta a un registro anulado');
         }
         if (c.t === 'lista' && !activeRows_(ctx, 'LISTAS').some(function (l) { return l.lista === c.l && l.valor === val; })) problemas.push(etiqueta + ': ' + c.k + ' "' + val + '" no está en LISTAS');
       });
@@ -8941,6 +8966,19 @@ function plataEliminada_(tabla, r) {
   var j = plataLee_(r); if (!j.eliminado) return false;
   return tabla === 'PAGOS' ? r.anulado === true : r.anulado !== true && r.etapa === (j.antes ? j.antes.etapa : 'Anulado');
 }
+/** 1.58.7: el vehículo de un cobro: el suyo o, si no dice, el de su trabajo. */
+function cobroEquipo_(ctx, co) {
+  var t = isEmpty_(co.equipo_id) && !isEmpty_(co.trabajo_id) ? getRow_(ctx, 'TRABAJOS', co.trabajo_id) : null, id = t ? t.equipo_id : co.equipo_id;
+  return isEmpty_(id) ? null : getRow_(ctx, 'EQUIPOS', id);
+}
+/** 1.58.7: por qué no puede quedar vigente: su cliente o su vehículo está anulado. { que, cambia: cómo se arregla }, o null si puede. Un pago no tiene vehículo. */
+function plataFreno_(ctx, tabla, r) {
+  var c = getRow_(ctx, 'CLIENTES', r.cliente_id), pago = tabla === 'PAGOS';
+  if (c && c.anulado === true) return { que: 'El cliente ' + c.codigo + ' (' + c.nombre + ') está anulado.', cambia: 'Si es de otro cliente, corrígelo en Datos → ' + (pago ? 'Pagos' : 'Cobros') };
+  var e = pago ? null : cobroEquipo_(ctx, r); if (!e || e.anulado !== true) return null;
+  var t = isEmpty_(r.equipo_id) ? getRow_(ctx, 'TRABAJOS', r.trabajo_id) : null;
+  return { que: 'El vehículo ' + e.codigo + ' (' + e.nombre_corto + ') está anulado.', cambia: t ? 'Cambia el vehículo del trabajo ' + t.codigo + ' en Datos' : 'Cambia el vehículo del cobro en Datos → Cobros' };
+}
 function plataDetiene_(r) { fail_('PLATA_POR_REVISAR', r.codigo + ' está en "Plata por revisar". Acéptalo o elimínalo ahí.'); }
 
 /** Regla de CONCEPTOS: qué cobro pasa a la cola, y que nadie lo saque por otro lado. */
@@ -9152,9 +9190,10 @@ function plataDe_(ctx, j) {
 }
 /** Un cobro o pago como se muestra en la cola. */
 function plataVista_(ctx, tabla, r) {
+  var fr = plataFreno_(ctx, tabla, r), fuera = !plataPend_(tabla, r), freno = !fr ? '' : fr.que + (fuera ? ' Así no se puede recuperar.' : ' ' + fr.cambia + ', o elimínalo.'); // 1.58.7
   var j = plataLee_(r), pago = tabla === 'PAGOS', c = getRow_(ctx, 'CLIENTES', r.cliente_id) || {}, t = isEmpty_(r.trabajo_id) ? null : getRow_(ctx, 'TRABAJOS', r.trabajo_id), rep = pago ? plataJunta_(plataReservas_(ctx, r)).map(function (y) { return { m: y.monto, co: getRow_(ctx, 'CONCEPTOS', y.concepto_id) }; }) : [], va = function (co) { var q = isEmpty_(co.trabajo_id) ? null : getRow_(ctx, 'TRABAJOS', co.trabajo_id); return q && !t ? ' (' + q.codigo + ')' : ''; };
   if (pago && !t && rep.length && rep.every(function (y) { return y.co.trabajo_id === rep[0].co.trabajo_id; })) t = isEmpty_(rep[0].co.trabajo_id) ? null : getRow_(ctx, 'TRABAJOS', rep[0].co.trabajo_id);
-  var e = getRow_(ctx, 'EQUIPOS', r.equipo_id || (t && t.equipo_id)) || {}, x = { tabla: tabla, id: r.id, codigo: r.codigo, version: r.version, destino: plataDestino_(ctx, tabla, r), cliente: c.nombre || '', vehiculo: [e.nombre_corto, e.patente && normPlate_(e.nombre_corto).indexOf(normPlate_(e.patente)) < 0 ? String(e.patente).toUpperCase() : ''].filter(Boolean).join(' · '), trabajo: t ? t.codigo + ' · ' + segCorto_(t.descripcion, 80) : '', de: plataDe_(ctx, j), a_mano: !j.op && !j.arch && !j.cierre, falta: j.falta || '', aprox: !!t && t.fecha_aproximada === true };
+  var e = getRow_(ctx, 'EQUIPOS', r.equipo_id || (t && t.equipo_id)) || {}, x = { tabla: tabla, id: r.id, codigo: r.codigo, version: r.version, destino: plataDestino_(ctx, tabla, r), cliente: c.nombre || '', vehiculo: [e.nombre_corto, e.patente && normPlate_(e.nombre_corto).indexOf(normPlate_(e.patente)) < 0 ? String(e.patente).toUpperCase() : ''].filter(Boolean).join(' · '), trabajo: t ? t.codigo + ' · ' + segCorto_(t.descripcion, 80) : '', de: plataDe_(ctx, j), a_mano: !j.op && !j.arch && !j.cierre, freno: freno, falta: j.falta || '', aprox: !!t && t.fecha_aproximada === true };
   if (pago) return Object.assign(x, { monto: Number(r.monto), total: Number(r.monto), fecha: String(r.fecha || ''), medio: r.medio || '', pagador: r.pagador_texto || '', comprobante: r.comprobante || '', nota: segCorto_(r.notas || '', 200), reparte: rep.map(function (y) { return y.co.codigo + ' ' + segCorto_(y.co.descripcion, 50) + va(y.co) + ': $' + numTexto_(y.m) + plataCabeTxt_(ctx, y.co, y.m); }), reparto: plataJunta_(plataReservas_(ctx, r)).map(function (y) { var co = getRow_(ctx, 'CONCEPTOS', y.concepto_id); return { concepto_id: co.id, texto: co.codigo + ' ' + segCorto_(co.descripcion, 50), monto: y.monto }; }) });
   if (j.antes && plataEnCola_(r)) { var vu = Object.assign({}, r, plataVuelve_(ctx, r, j).cambios); x.vuelve = { etapa: vu.etapa, monto: isEmpty_(vu.monto_cliente) ? null : Number(vu.monto_cliente), iva: vu.iva || '' }; }
   x.espera = plataEsperan_(ctx, r.id).map(function (y) { return y.pago.codigo + ': $' + numTexto_(y.monto) + plataCabeTxt_(ctx, r, y.monto); });
@@ -9196,6 +9235,7 @@ function plataFin_(ctx, r, extra) { return Object.assign({ codigo: r.codigo, que
 function plataAceptar_(ctx, p) {
   var r = plataFila_(ctx, p), pago = p.tabla === 'PAGOS', j = plataLee_(r), cam = {}, w = [], c = p.cambios && typeof p.cambios === 'object' && !Array.isArray(p.cambios) ? p.cambios : {};
   if (ctx._opRepetida) return { data: plataFin_(ctx, r, { repetido: true }), warnings: [], duplicate: true };
+  var fr = plataFreno_(ctx, p.tabla, r); if (fr) fail_('PLATA_FRENADA', r.codigo + ' no se puede aceptar. ' + fr.que + ' ' + fr.cambia + ', o elimínalo. No se guardó nada.'); // 1.58.7
   if (String(p.destino || '') !== plataDestino_(ctx, p.tabla, r)) fail_('CONFLICTO', r.codigo + ': cambió ' + (pago ? 'el cobro o el trabajo al que va este pago' : 'el trabajo o los pagos de este cobro') + ' después de que lo viste. No se guardó nada: míralo de nuevo.');
   var puede = pago ? ['monto', 'fecha', 'medio'] : ['monto_cliente', 'iva', 'descripcion', 'factura'];
   Object.keys(c).forEach(function (k) { if (puede.indexOf(k) < 0) fail_('VALOR_INVALIDO', 'Ese dato no se corrige aquí: ' + k + '.'); if (String(c[k]) !== String(r[k])) cam[k] = c[k]; });
@@ -9265,6 +9305,8 @@ function plataEliminar_(ctx, p) {
 function plataRecuperar_(ctx, p) {
   var r = plataFila_(ctx, p, true), j = plataLee_(r), w = [];
   if (ctx._opRepetida) return { data: plataFin_(ctx, r, { repetido: true }), warnings: [], duplicate: true };
+  var fr = plataFreno_(ctx, p.tabla, p.tabla === 'PAGOS' ? r : Object.assign({}, r, plataPropuesto_(r))); // 1.58.7: como quedaría
+  if (fr) fail_('PLATA_FRENADA', r.codigo + ' no se puede recuperar. ' + fr.que + ' Sigue en Eliminados.');
   ctx._plata = true; ctx._autorizaAproximado = true; delete j.eliminado;
   var meta = { opId: p.op_id, system: true, allowCalc: true, motivo: 'Recuperado', fuente: PLATA_FUENTE };
   if (p.tabla === 'PAGOS') { plataRevisaReparto_(ctx, r, j, w); updateRow_(ctx, 'PAGOS', r.id, r.version, { anulado: false, confirmado: false, plata: JSON.stringify(j) }, meta); return { data: plataFin_(ctx, r), warnings: w }; }
@@ -14995,7 +15037,7 @@ function guardarFormulario(btn){
     if (!si || HOJA_N !== hj) return;
     if (mio) mio.st = 'curso'; else { mio = { s: GEN.s, hj: hj, clave: clave, op: opId(), st: 'curso', que: que }; dudasDe(k).push(mio); }
     g = hojaGuarda(btn);
-    return call(fila ? 'editar' : 'crear', Object.assign({ op_id: mio.op }, req)).then(function(){ mio.st = 'listo'; dudaSacar(k, vistas.concat(mio)); toast(fila ? 'Cambios guardados.' : 'Registro creado.'); cerrarSi(hj); return datosGuardado(t); });
+    return call(fila ? 'editar' : 'crear', Object.assign({ op_id: mio.op }, req)).then(function(r){ mio.st = 'listo'; dudaSacar(k, vistas.concat(mio)); toast(fila ? 'Cambios guardados.' : 'Registro creado.'); if ((r.warnings || []).some(function(w){ return w.code === 'REPARTO_SUELTO'; })) avisar('Cambios guardados', r.warnings.map(function(w){ return w.message; }).join('\n\n')); /* 1.58.7: plata que quedó sin asignar no puede pasar de largo */ cerrarSi(hj); return datosGuardado(t); });
   }).catch(function(e){
       if (g) g.suelta();
       if (mio && mio.st !== 'listo') { if (e.duda || repite) mio.st = 'duda'; else dudaSacar(k, [mio]); }
@@ -15911,9 +15953,9 @@ function colaCabeza(x){
     (x.era === 'Cotizado' ? '<div class="chips"><span class="chip">Cotizado: todavía no se cobra</span></div>' : x.existia ? '<div class="chips"><span class="chip">Ya existía: pasa a cobrarse</span></div>' : '');
 }
 function colaTarjeta(x){
-  var sin = !colaPago(x) && x.monto === null && x.era !== 'Cotizado';
-  return '<div class="pqC" data-cola="' + esc(x.id) + '">' + colaCabeza(x) + colaDatos(x) + (x.esperan || []).map(function(y){ return '<button class="btn ghost" type="button" data-act="cola-soltar" data-id="' + esc(x.id) + '" data-pago="' + esc(y.pago_id) + '" style="margin-top:8px">Soltar los ' + pesos(y.monto) + ' de ' + esc(y.codigo) + '</button>'; }).join('') + colaParecidos(x) + (sin ? '<p class="pqA">Falta el monto: corrígelo para poder aceptarlo.</p>' : '') +
-    '<div class="inline" style="flex-wrap:wrap;margin-top:10px">' + (sin ? '' : '<button class="btn go" type="button" data-act="cola-aceptar" data-id="' + esc(x.id) + '">Aceptar</button>') + '<button class="btn ghost" type="button" data-act="cola-corregir" data-id="' + esc(x.id) + '">Corregir</button><button class="btn danger" type="button" data-act="cola-eliminar" data-id="' + esc(x.id) + '">Eliminar</button></div></div>';
+  var sin = !colaPago(x) && x.monto === null && x.era !== 'Cotizado', fr = x.freno; // 1.58.7: con el cliente o el vehículo anulado solo se suelta o se elimina
+  return '<div class="pqC" data-cola="' + esc(x.id) + '">' + colaCabeza(x) + colaDatos(x) + (x.esperan || []).map(function(y){ return '<button class="btn ghost" type="button" data-act="cola-soltar" data-id="' + esc(x.id) + '" data-pago="' + esc(y.pago_id) + '" style="margin-top:8px">Soltar los ' + pesos(y.monto) + ' de ' + esc(y.codigo) + '</button>'; }).join('') + colaParecidos(x) + (fr ? '<p class="pqA">' + esc(fr) + '</p>' : sin ? '<p class="pqA">Falta el monto: corrígelo para poder aceptarlo.</p>' : '') +
+    '<div class="inline" style="flex-wrap:wrap;margin-top:10px">' + (sin || fr ? '' : '<button class="btn go" type="button" data-act="cola-aceptar" data-id="' + esc(x.id) + '">Aceptar</button>') + (fr ? '' : '<button class="btn ghost" type="button" data-act="cola-corregir" data-id="' + esc(x.id) + '">Corregir</button>') + '<button class="btn danger" type="button" data-act="cola-eliminar" data-id="' + esc(x.id) + '">Eliminar</button></div></div>';
 }
 function colaPinta(){
   var d = COLA.d, n = d.lista.length, t = 'Plata por revisar' + (n ? ' (' + n + ')' : '');
@@ -15930,7 +15972,8 @@ function colaManda(btn, accion, x, q, listo){
     if (g.sigue()) return accion === 'plata_recuperar' && (COLA.quedan = (COLA.quedan || 1) - 1) > 0 ? abrirColaEliminados() : abrirCola();
   }, function(e){
     if (g.sigue() && e.code === 'PLATA_PARECIDA' && $('colaPar')) { x.parecidos = (e.details && e.details.parecidos) || []; $('colaPar').innerHTML = colaParecidos(x); }
-    else if (g.sigue() && /^(PLATA_PARECIDA|CONFLICTO|YA_REVISADO|COTIZADO_FACTURADO)$/.test(e.code)) abrirCola(); // cambió: se muestra como está ahora
+    else if (g.sigue() && e.code === 'PLATA_FRENADA' && accion === 'plata_recuperar') abrirColaEliminados(); // 1.58.7
+    else if (g.sigue() && /^(PLATA_PARECIDA|CONFLICTO|YA_REVISADO|COTIZADO_FACTURADO|PLATA_FRENADA)$/.test(e.code)) abrirCola(); // cambió: se muestra como está ahora
     throw e;
   }));
 }
@@ -15997,7 +16040,7 @@ function abrirColaEliminados(){
   return call('plata_eliminados', {}).then(function(r){
     if (!sigue()) return; var l = r.data.lista; COLA.fuera = l; COLA.quedan = r.data.total;
     abrirHoja('Cobros y pagos eliminados', (l.length ? '<p class="s" style="margin:0 0 10px;color:var(--acero)">' + (r.data.total > l.length ? 'Los últimos ' + l.length + ' de ' + r.data.total + '. ' : '') + 'Al recuperar uno, vuelve a Plata por revisar. No se acepta solo.</p>' + l.map(function(x){
-      return '<div class="pqC">' + colaCabeza(x) + '<div class="s">' + esc([x.cliente, x.vehiculo].filter(Boolean).join(' · ')) + '</div><p>Motivo: ' + esc(x.eliminado.motivo) + '</p><div class="s">' + esc(fmtFecha(x.eliminado.cuando)) + ' · ' + esc(x.eliminado.por) + '</div><div class="inline" style="margin-top:8px"><button class="btn" type="button" data-act="cola-recuperar" data-id="' + esc(x.id) + '">Recuperar</button></div></div>';
+      return '<div class="pqC">' + colaCabeza(x) + '<div class="s">' + esc([x.cliente, x.vehiculo].filter(Boolean).join(' · ')) + '</div><p>Motivo: ' + esc(x.eliminado.motivo) + '</p><div class="s">' + esc(fmtFecha(x.eliminado.cuando)) + ' · ' + esc(x.eliminado.por) + '</div>' + (x.freno ? '<p class="pqA">' + esc(x.freno) + '</p>' : '<div class="inline" style="margin-top:8px"><button class="btn" type="button" data-act="cola-recuperar" data-id="' + esc(x.id) + '">Recuperar</button></div>') + '</div>';
     }).join('') : '<div class="empty">No hay cobros ni pagos eliminados.</div>') + '<button class="btn ghost" type="button" data-act="cola-abrir">Volver a Plata por revisar</button>', 'cola-eliminados', true);
   }).catch(function(){});
 }
