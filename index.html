@@ -72,11 +72,12 @@ main{padding:16px}
 nav.tabs{position:fixed;bottom:0;left:0;right:0;z-index:20;background:var(--chapa);border-top:1px solid var(--linea);display:flex;justify-content:center;padding-bottom:env(safe-area-inset-bottom)}
 nav.tabs .in{display:flex;max-width:760px;width:100%;overflow-x:auto;scrollbar-width:none}
 nav.tabs .in::-webkit-scrollbar{display:none}
-#ciOtro[hidden],[id^="ctSv"][hidden],#ctCerosL[hidden],.ctItD[hidden],[id^="ig"][hidden],#foAviso[hidden]{display:none!important}
+#ciOtro[hidden],[id^="ctSv"][hidden],#ctCerosL[hidden],.ctItD[hidden],[id^="ig"][hidden],#foAviso[hidden],#pdAviso[hidden]{display:none!important}
 .igF{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}.igF:empty{display:none}
 .igT{position:relative;width:88px;height:88px}.igT img{width:100%;height:100%;object-fit:cover;border-radius:8px;border:1px solid var(--linea)}
 .igT button{position:absolute;top:-8px;right:-8px;width:34px;height:34px;border-radius:50%;border:2px solid #fff;background:var(--freno);color:#fff;font:700 18px/1 Barlow,sans-serif;cursor:pointer;padding:0}
-#foAviso{position:fixed;left:10px;bottom:calc(env(safe-area-inset-bottom,0px) + 62px);z-index:60;min-height:0;padding:8px 14px;font-size:14px;box-shadow:0 4px 16px rgba(0,0,0,.3)}
+#foAviso:not([hidden])~#pdAviso{bottom:calc(env(safe-area-inset-bottom,0px) + 112px)}
+#foAviso,#pdAviso{position:fixed;left:10px;bottom:calc(env(safe-area-inset-bottom,0px) + 62px);z-index:60;min-height:0;padding:8px 14px;font-size:14px;box-shadow:0 4px 16px rgba(0,0,0,.3)}
 .ctbF{display:flex;gap:12px;align-items:flex-start;background:var(--chapa);border:1px solid var(--linea);border-radius:var(--radio);padding:12px}label.ctbF{cursor:pointer}
 .ctbF input{width:24px;height:24px;flex:none;margin:0}.ctbF .b{flex:1;min-width:0;overflow-wrap:anywhere}.ctbF .m{font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
 .ctbF .t{font-weight:600;line-height:1.25}.ctbF .s{font-size:14px;color:var(--acero);margin-top:2px}.ctbF .chip{border-radius:8px;padding:3px 9px}.ctbF .a{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
@@ -193,6 +194,7 @@ table.h td.n,table.h th.n{text-align:right;font-variant-numeric:tabular-nums;whi
 <div class="toast" id="toast" role="status"></div>
 <div id="sync" hidden style="position:fixed;right:10px;bottom:10px;z-index:60;background:#1F2A30;color:#fff;font:600 12px Barlow,sans-serif;padding:4px 10px;border-radius:12px;opacity:.85">actualizando…</div>
 <button id="foAviso" class="btn" type="button" data-act="fo-reintentar" data-sin-ocupado hidden></button>
+<button id="pdAviso" class="btn" type="button" data-act="pd-ver" data-sin-ocupado aria-live="polite" hidden></button>
 
 <script>
 /* ═════════ CONFIGURACIÓN DE PRODUCCIÓN ═════════
@@ -1542,7 +1544,8 @@ function insertSystem_(ctx, table, data, extra) {
 }
 
 /**
- * Edita una fila con control de versión. meta: { opId, motivo, fuente, system, allowCalc, skipVersion }
+ * Edita una fila con control de versión. meta: { opId, motivo, fuente, system, allowCalc, skipVersion, vuelve }
+ * vuelve (1.58.9) = { campo: valor } que el sistema guardó y ahora devuelve: solo esas referencias pueden estar anuladas. Tienen que existir.
  */
 function updateRow_(ctx, table, id, version, changes, meta) {
   meta = meta || {};
@@ -1563,7 +1566,8 @@ function updateRow_(ctx, table, id, version, changes, meta) {
     var tecnica = CONTRACT.technicalColumns.some(function (t) { return t.k === k; });
     if (tecnica && !(meta.system && k === 'anulado')) fail_('CAMPO_CALCULADO', k + ' lo llena el sistema');
     if (c.calc && !tecnica && !meta.allowCalc) fail_('CAMPO_CALCULADO', table + '.' + k + ' lo llena el sistema');
-    row[k] = tecnica ? changes[k] : normalizeValue_(ctx, table, c, changes[k], prev[k]);
+    var vuelve = !!meta.vuelve && c.t === 'ref' && !isEmpty_(changes[k]) && meta.vuelve[k] === changes[k] && !!getRow_(ctx, c.ref, changes[k]);
+    row[k] = tecnica ? changes[k] : normalizeValue_(ctx, table, c, changes[k], vuelve ? changes[k] : prev[k]);
     if (c.t === 'bool' && row[k] === '') row[k] = false;
   });
   if (!meta.system) checkWrite_(ctx, table, 'editar', row, prev);
@@ -1594,8 +1598,12 @@ function updateRow_(ctx, table, id, version, changes, meta) {
     }
   }
   // 1.58.7: de un cliente anulado solo se retira (anular, eliminar o soltar): nada se corrige ni se reactiva. Antes fallaba igual, con un error técnico, y también al retirar.
-  var cliA = rects.length && !isEmpty_(row.cliente_id) ? getRow_(ctx, 'CLIENTES', row.cliente_id) : null;
-  if (cliA && cliA.anulado === true && row.anulado !== true && !(table === 'CONCEPTOS' && row.etapa === 'Anulado') && ctx._plata !== true) fail_('CLIENTE_ANULADO', 'El cliente ' + cliA.codigo + ' (' + cliA.nombre + ') está anulado: ' + prev.codigo + ' ya no se corrige, solo se puede anular. No se guardó nada.');
+  // 1.58.9: completar un dato vacío, o pasar un No a Sí, no deja rectificación, pero también es corregir (así un cobro sin precio empezaba a sumar).
+  // Anular un cobro es solo eso: si trae otros cambios, no pasa. Lo que hace el sistema por dentro (system, noRect, allowCalc) sigue igual.
+  var pide = meta.system || meta.noRect || meta.allowCalc || table === 'RECTIFICACIONES' || table === 'RECORDATORIOS' || prev.estado_aporte === 'Borrador' ? [] : Object.keys(changes || {}).filter(function (k) { return String(prev[k]) !== String(row[k]) && !(table === 'CONTACTOS' && (k === 'telefono' || k === 'correo') && isEmpty_(row[k])); }); // ronda 2: borrar su teléfono o correo antiguo siempre se puede
+  var cliA = (rects.length || pide.length) && !isEmpty_(row.cliente_id) ? getRow_(ctx, 'CLIENTES', row.cliente_id) : null;
+  var retiraA = row.anulado === true || (table === 'CONCEPTOS' && row.etapa === 'Anulado' && pide.every(function (k) { return k === 'etapa'; }));
+  if (cliA && cliA.anulado === true && !retiraA && ctx._plata !== true) fail_('CLIENTE_ANULADO', 'El cliente ' + cliA.codigo + ' (' + cliA.nombre + ') está anulado: ' + prev.codigo + ' ya no se corrige, solo se puede anular. No se guardó nada.');
   row.version = Number(prev.version) + 1;
   row.editado_por = ctx.user.correo;
   row.editado_en = at;
@@ -2030,7 +2038,8 @@ var RULES_ = {
       plataCobroAntes_(ctx, row, prev); // 1.58.5
       // 1.58.7: un cobro nuevo, uno que se reactiva o uno que empieza a cobrarse no puede ser de un cliente o un vehículo anulado. Lo de la cola lo miran plataAceptar_ y plataRecuperar_.
       var cobra = function (r) { return r.aportante === 'Taller' && r.etapa === 'Confirmado'; };
-      if (ctx._plata !== true && ['Anulado', 'Por revisar'].indexOf(row.etapa) < 0 && (!prev || prev.etapa === 'Anulado' || (cobra(row) && !cobra(prev)))) {
+      // 1.58.9: también cuando se le pone el primer precio (vacío = desconocido; cero ya es un precio). Corregir uno que ya tenía sigue permitido con el vehículo anulado.
+      if (ctx._plata !== true && ['Anulado', 'Por revisar'].indexOf(row.etapa) < 0 && (!prev || prev.etapa === 'Anulado' || (cobra(row) && (!cobra(prev) || (isEmpty_(prev.monto_cliente) && !isEmpty_(row.monto_cliente) && !conAbono_(ctx, row.id)))))) {
         var fr = plataFreno_(ctx, 'CONCEPTOS', row);
         if (fr) fail_('COBRO_FRENADO', 'Este cobro no puede quedar vigente. ' + fr.que + (fr.cambia ? ' ' + fr.cambia + '.' : '') + ' No se guardó nada.');
       }
@@ -2054,6 +2063,8 @@ var RULES_ = {
         if (retira || (row.etapa === 'Anulado' && prev.etapa !== 'Anulado') || String(prev.monto_cliente) !== String(row.monto_cliente) || prev.cliente_id !== row.cliente_id) { if (ctx._mismoTotal !== row.id) conceptoNoEmitido_(ctx, row); } // 1.57: pasar de "Más IVA" a su total no cambia lo cobrado
         else if (prev.iva !== row.iva && !isEmpty_(row.monto_cliente) && cobroTotal_(prev, ivaPct_(ctx)) !== cobroTotal_(row, ivaPct_(ctx)) && !conceptoFacturadoPor_(ctx, row, cobroTotal_(row, ivaPct_(ctx)))) conceptoNoEmitido_(ctx, row);
         if (imputado > 0 && (row.aportante !== 'Taller' || row.etapa === 'Anulado')) fail_('IMPUTADO', 'Este cobro tiene pagos imputados ($' + imputado + '). Quita las imputaciones antes.');
+        // 1.58.9 (ronda 2): tampoco sin precio: su saldo quedaría desconocido. Uno antiguo que ya estaba sin precio se puede seguir editando y completar.
+        if (imputado > 0 && !isEmpty_(prev.monto_cliente) && isEmpty_(row.monto_cliente)) fail_('IMPUTADO', 'Este cobro tiene pagos asignados ($' + numTexto_(imputado) + '): no puede quedar sin precio. Escribe el precio correcto o quita antes las asignaciones. No se guardó nada.');
         if (imputado > 0 && !isEmpty_(row.monto_cliente) && Number(row.monto_cliente) < imputado) fail_('IMPUTADO', 'El monto no puede quedar bajo lo ya imputado ($' + imputado + ').');
       }
     },
@@ -8979,6 +8990,8 @@ function plataFreno_(ctx, tabla, r) {
   var t = isEmpty_(r.equipo_id) ? getRow_(ctx, 'TRABAJOS', r.trabajo_id) : null;
   return { que: 'El vehículo ' + e.codigo + ' (' + e.nombre_corto + ') está anulado.', cambia: t ? 'Cambia el vehículo del trabajo ' + t.codigo + ' en Datos' : 'Cambia el vehículo del cobro en Datos → Cobros' };
 }
+/** 1.58.9 (ronda 2): si tiene plata asignada, alguna vez tuvo precio (sin precio no se asigna): completarlo es reponerlo, no empezar a cobrar. */
+function conAbono_(ctx, id) { return activeRows_(ctx, 'IMPUTACIONES').some(function (i) { return i.concepto_id === id; }); }
 function plataDetiene_(r) { fail_('PLATA_POR_REVISAR', r.codigo + ' está en "Plata por revisar". Acéptalo o elimínalo ahí.'); }
 
 /** Regla de CONCEPTOS: qué cobro pasa a la cola, y que nadie lo saque por otro lado. */
@@ -9290,8 +9303,9 @@ function plataEliminar_(ctx, p) {
   var suyas = {}; (j.ses || []).forEach(function (s) { suyas[s.id] = s; });
   var ses = activeRows_(ctx, 'SESIONES').filter(function (s) { return s.concepto_id === r.id && (!j.antes || suyas[s.id]); }).map(function (s) { return { id: s.id, min: s.min_facturables, antes: suyas[s.id] ? suyas[s.id].antes : s.min_facturables }; });
   if (j.antes) {
-    var v = plataVuelve_(ctx, r, j), cols = colMap_('CONCEPTOS'), u = updateRow_(ctx, 'CONCEPTOS', r.id, r.version, v.cambios, { opId: p.op_id, allowCalc: true, motivo: motivo, fuente: PLATA_FUENTE }).row; j.puesto = v.puesto;
-    w.push({ code: 'VUELVE_COMO_ESTABA', message: r.codigo + ' ya existía: queda ' + String(u.etapa).toLowerCase() + ', ' + plataMontoTxt_(u) + '.' + (v.otros.length ? ' Se conservó lo que alguien cambió después (' + v.otros.map(function (k) { return ({ monto_cliente: 'monto', iva: 'IVA', descripcion: 'descripción' })[k] || cols[k].k.replace(/_id$/, '').replace(/_/g, ' '); }).join(', ') + ').' : '') });
+    var v = plataVuelve_(ctx, r, j), cols = colMap_('CONCEPTOS'), antes = {}; Object.keys(v.puesto).forEach(function (k) { antes[k] = v.puesto[k][0]; }); // 1.58.9: lo anterior vuelve aunque se haya anulado
+    var u = updateRow_(ctx, 'CONCEPTOS', r.id, r.version, v.cambios, { opId: p.op_id, allowCalc: true, motivo: motivo, fuente: PLATA_FUENTE, vuelve: antes }).row, frU = plataFreno_(ctx, 'CONCEPTOS', u); j.puesto = v.puesto;
+    w.push({ code: 'VUELVE_COMO_ESTABA', message: r.codigo + ' ya existía: queda ' + String(u.etapa).toLowerCase() + ', ' + plataMontoTxt_(u) + '.' + (v.otros.length ? ' Se conservó lo que alguien cambió después (' + v.otros.map(function (k) { return ({ monto_cliente: 'monto', iva: 'IVA', descripcion: 'descripción' })[k] || cols[k].k.replace(/_id$/, '').replace(/_/g, ' '); }).join(', ') + ').' : '') + (frU ? ' ' + frU.que + ' Así no se puede cobrar.' : '') });
   } else w = conceptoAnularPagado_(ctx, { concepto_id: r.id, motivo: motivo, op_id: p.op_id }).warnings.filter(function (x) { return x.code !== 'SESIONES_LIBERADAS'; });
   ses.forEach(function (s) { s.v = sysUpdate_(ctx, 'SESIONES', s.id, { concepto_id: '', min_facturables: s.antes }, 'Liberada: se eliminó ' + r.codigo).version; });
   plataSuelta_(ctx, r, w);
@@ -11342,13 +11356,13 @@ function options(list, sel, empty){
 }
 
 /* ───── API (producción) o lógica local (demo) ───── */
-function api(action, payload){
+function api(action, payload, fondo){
   payload = payload || {};
   if (DEMO) return Promise.resolve(DemoApi.call(action, payload));
   // Con llave de acceso no se manda el token de Google (salvo para sacar la llave).
   var usarLlave = S.acceso && action !== 'acceso_abrir';
   var body = JSON.stringify({ action: action, payload: payload, id_token: usarLlave ? null : S.token, sesion: usarLlave ? S.acceso : null, ctx_luego: true });
-  var t0 = Date.now(), callado = action === 'contextos_al_dia', gs = GEN.s, gr = GEN.r, perdido = false;
+  var t0 = Date.now(), callado = action === 'contextos_al_dia' || !!fondo, gs = GEN.s, gr = GEN.r, perdido = false;
   function intento(n, ocupado){
     ocupado = ocupado || 0;
     return fetch(APP_CONFIG.API_URL, { method:'POST', headers:{ 'Content-Type':'text/plain;charset=utf-8' }, body: body, redirect:'follow' })
@@ -11617,40 +11631,44 @@ function tiemposTexto(){
 
 // 1 = solo si era un guardado (lleva op_id); una consulta sin señal conserva su copia. 2 = siempre es un guardado.
 var DUDA = { RED: 1, INTERNO: 1, NO_VERIFICADO: 2, GUARDADO_INTERRUMPIDO: 2 };
-/** hoja (ronda 4) = la ventana de donde sale, si pudo cerrarse antes de este paso: así no se da por guardado lo escrito en otra. */
+/** hoja (ronda 4) = la ventana de donde sale, si pudo cerrarse antes de este paso: así no se da por guardado lo escrito en otra.
+ * PD_FONDO (1.58.8) = va por detrás: no sale de ninguna ventana, y sus avisos y reintentos los maneja la cola. */
 function call(action, payload, hoja){
-  var gs = GEN.s, hn = HOJA_N, va = payload && payload.op_id && (hoja === undefined || hoja === hn) ? hojaEnvio(payload) : null; // 1.58.4: lo escrito que va en este guardado
-  return api(action, payload).then(function(r){
+  var gs = GEN.s, hn = HOJA_N, fondo = hoja === PD_FONDO, va = payload && payload.op_id && (hoja === undefined || hoja === hn) ? hojaEnvio(payload) : null; // 1.58.4: lo escrito que va en este guardado
+  return api(action, payload, fondo).then(function(r){
     if (va) va(!!(r && r.ok));
     if (gs !== GEN.s) { var ex = new Error('Respuesta de una sesión anterior.'); ex.code = 'SESION_CAMBIADA'; throw ex; } // no toca la sesión vigente
     // Cualquier cambio guardado deja viejas las lecturas guardadas: la próxima se pide de nuevo.
     // 1.16 (R-11): lo decide el servidor (w = fue un cambio); con un servidor anterior, se usa la lista local.
     if (r && r.ok && (r.w === true || (r.w === undefined && !LECTURAS[action]))) { GEN.d++; memoBorrar(); }
     if (!r.ok){
-      var e = r.error || {}, msj = e.message || 'Error';
+      var e = r.error || {}, msj = e.message || 'Error', bo = 0;
       // 1.16 (R-4): sesión vencida o cuenta dada de baja: se borra todo lo guardado y se vuelve al inicio de sesión.
-      if (e.code === 'NO_AUTENTICADO' || (e.code === 'NO_AUTORIZADO' && action !== 'acceso_abrir')) { S.token = null; borrarAcceso(); S.inicio = null; cerrarHoja(); renderLogin(); }
+      if (e.code === 'NO_AUTENTICADO' || (e.code === 'NO_AUTORIZADO' && action !== 'acceso_abrir')) {
+        bo = pdBorrador(); S.token = null; borrarAcceso(); S.inicio = null; cerrarHoja(); renderLogin(); // 1.58.10: una anotación a medio escribir queda guardada para esa persona
+        if (bo) toast('Se cerró la sesión. Lo que estabas escribiendo quedó en este equipo: entra de nuevo para seguir.', 'warn');
+      }
       // 1.58.1: guardado en duda (se cortó la señal, o no se pudo confirmar): pudo quedar hecho, así que lo leído antes ya no se da por actual.
       // También si se perdió la respuesta de un intento y el reintento terminó en error (por ejemplo OCUPADO).
       if (DUDA[e.code] === 2 || (payload && payload.op_id && (DUDA[e.code] || r.perdido))) {
-        GEN.d++; memoBorrar(); pcDetener();
-        if (DUDA[e.code] !== 2) msj = (e.code === 'RED' || e.code === 'OCUPADO' ? 'No llegó la respuesta del servidor.' : msj) + ' Puede haber quedado guardado: revisa antes de repetir.';
+        GEN.d++; memoBorrar(); if (!fondo) pcDetener();
+        if (DUDA[e.code] !== 2 && !fondo) msj = (e.code === 'RED' || e.code === 'OCUPADO' ? 'No llegó la respuesta del servidor.' : msj) + ' Puede haber quedado guardado: revisa antes de repetir.';
       }
-      if (e.code !== 'ROL_CAMBIADO' && !(e.code === 'ACCION' && action === 'listar_varias')) toast(msj, 'err'); // 1.58.2: con un servidor anterior, refsPedir las pide de a una
+      if (!fondo && !bo && e.code !== 'ROL_CAMBIADO' && !(e.code === 'ACCION' && action === 'listar_varias')) toast(msj, 'err'); // 1.58.2: con un servidor anterior, refsPedir las pide de a una
       // Guardado cortado o no verificado: se recarga para no repetir sobre datos viejos.
-      if (e.code === 'GUARDADO_INTERRUMPIDO' || e.code === 'NO_VERIFICADO') { if (HOJA_N === hn) cerrarHoja(); setTimeout(function(){ cargar(); }, 1500); }
+      if (!fondo && (e.code === 'GUARDADO_INTERRUMPIDO' || e.code === 'NO_VERIFICADO')) { if (HOJA_N === hn) cerrarHoja(); setTimeout(function(){ cargar(); }, 1500); }
       var err = new Error(msj); err.code = e.code; err.details = e.details;
       err.duda = !!(payload && payload.op_id && (DUDA[e.code] || r.perdido)); // ronda 4: pudo quedar guardado
       throw err;
     }
-    showWarnings(r.warnings);
+    if (!fondo) showWarnings(r.warnings);
     return r;
   }, function(e){ if (va) va(false); throw e; });
 }
 
 /* ───── inicio de sesión ───── */
 function renderLogin(){
-  $('tabs').hidden = true; $('run').className = 'run';
+  $('tabs').hidden = true; $('run').className = 'run'; pdPintar(); // 1.58.8
   $('who').textContent = '';
   if (DEMO){
     $('demoNote').hidden = false;
@@ -11701,6 +11719,10 @@ function salir(todas, el){
     preguntar(FO.l.length === 1 ? 'Falta 1 foto por subir' : 'Faltan ' + FO.l.length + ' fotos por subir', 'Si cierras la sesión ahora, se pierden.', { si: 'Salir igual', peligro: true }).then(function(si){ if (si) { FO.l = []; foPintar(); salir(todas, el); } });
     return;
   }
+  if (PD.l.length && PD.u === pdUsuario()) { // 1.58.8
+    preguntar(PD.l.length === 1 ? 'Falta algo por guardar' : 'Faltan ' + PD.l.length + ' cosas por guardar', 'Si cierras la sesión ahora, se pierde: ' + PD.l.map(function(x){ return '"' + x.txt.slice(0, 60) + '"'; }).join(', ') + '.', { si: 'Salir igual', peligro: true }).then(function(si){ if (si) { PD.l.slice().forEach(pdSacar); pdPintar(); salir(todas, el); } });
+    return;
+  }
   if (el) el.disabled = true;
   var fin = function(){
     borrarAcceso(); S.token = null; S.inicio = null; cerrarHoja();
@@ -11719,6 +11741,7 @@ function cargaTerminar(bien, e){
   l.forEach(function(w){ if (w.s === GEN.s) { if (bien) w.ok(); else w.mal(e); } });
 }
 function cargar(){
+  PD.viejo = false; // 1.58.8
   return new Promise(function(ok, mal){
     CARGA_ESPERAN.push({ ok: ok, mal: mal, s: GEN.s });
     leer('inicio', {}, function(r){
@@ -11730,7 +11753,7 @@ function cargar(){
       $('who').title = r.data.rol === 'Tecnico' ? 'Técnico' : r.data.rol === 'Administracion' ? 'Administración' : 'Administrador';
       // Si hay una hoja abierta (ficha, formulario), la pantalla de fondo se actualiza sin cerrarla.
       renderTabs(); renderRun(); render(!otroRol);
-      cargaTerminar(true);
+      cargaTerminar(true); pdRestaurar(); // 1.58.8
     }, function(e){ cargaTerminar(false, e); });
   });
 }
@@ -12117,17 +12140,14 @@ function dictarNota(btn){
   NR.rec = rec; btn.textContent = '■ Detener';
   try { rec.start(); } catch (e) { NR.rec = null; btn.textContent = '🎙 Dictar'; }
 }
-function enviarNota(btn){
+function enviarNota(){
   var texto = String($('nrTexto').value || '').replace(/\s+/g, ' ').trim();
   if (!texto) { toast('Escribe o dicta la nota.', 'err'); return; }
+  if (pdRevisa('nota', $('nrEnviar'))) return; // 1.58.10
   if (NR.rec) { try { NR.rec.stop(); } catch (e) {} }
-  var g = hojaGuarda(btn);
-  g.fin(call('nota_rapida', { op_id: NR.op, texto: texto, ahora: Date.now() }).then(function(r){
-    var sinHora = (r.warnings || []).some(function(w){ return w.code === 'SIN_HORA'; });
-    g.cerrar();
-    toast('Nota enviada · para ' + (r.data.para || []).join(' y ') + (sinHora ? ' · mañana 9:00' : ' · ' + fmtFecha(r.data.cuando)) + '.');
-    cargar();
-  }));
+  // 1.58.8: por detrás. El aviso con para quién y cuándo sale al guardarse.
+  var x = { t: 'nota', txt: texto, a: 'nota_rapida', p: { op_id: NR.op, texto: texto, ahora: Date.now() }, cam: pdCampos('nota'), de: pdDe('nota') };
+  cerrarHoja(); pdPoner(x);
 }
 
 /* ───── 1.31: descartar pendientes en lote ───── */
@@ -12753,13 +12773,18 @@ function cuandoTxt(iso){
 }
 function bloqueRecordatorios(){
   var rs = (S.inicio && S.inicio.recordatorios) || [], ahora = Date.now();
-  var h = '<div class="block"><div class="inline" style="justify-content:space-between"><h3 style="margin:0">Recordatorios</h3><button class="btn ghost" type="button" data-act="rc-nuevo">+ Recordatorio</button></div>';
+  // 1.58.8: lo que va en camino se ve como va a quedar, sin botones hasta que se guarde.
+  var van = PD.u && PD.u === pdUsuario() ? PD.l.filter(function(x){ return x.t === 'recordatorio' && !x.bor; }) : [];
+  rs = rs.map(function(r){ var x = van.filter(function(y){ return y.id === r.id; })[0]; return x ? Object.assign({}, r, x.falla ? {} : x.p.cambios, { _pd: x }) : r; })
+    .concat(van.filter(function(x){ return !x.id; }).map(function(x){ return Object.assign({}, x.p.datos, { _pd: x }); }));
+  var h = '<div class="block" id="rcBloque"><div class="inline" style="justify-content:space-between"><h3 style="margin:0">Recordatorios</h3><button class="btn ghost" type="button" data-act="rc-nuevo">+ Recordatorio</button></div>';
   if (!rs.length) return h + '<p class="s" style="margin:8px 0 0;color:var(--acero)">Sin pendientes. Desde EG Reloj: Recordatorio → tipo → dictar → cuándo.</p></div>';
   h += rs.map(function(r){
     var venc = Date.parse(r.cuando) < ahora;
     return '<div class="inline" style="justify-content:space-between;gap:8px;padding:8px 0;border-top:1px solid var(--linea)">' +
       '<div><b>' + esc(RC_ICONO[r.tipo] || '•') + ' ' + esc(r.tipo) + ':</b> ' + esc(r.texto) + '<div class="s" style="color:' + (venc ? 'var(--rojo,#b00)' : 'var(--acero)') + '">' + esc(cuandoTxt(r.cuando)) + (venc ? ' · atrasado' : '') + (r.calendario_estado && r.calendario_estado !== 'OK' ? ' · calendario: ' + esc(r.calendario_estado) : '') + '</div></div>' +
-      '<div class="inline" style="gap:6px"><button class="btn go" type="button" data-act="rc-hecho" data-id="' + esc(r.id) + '">Hecho</button><button class="btn ghost" type="button" data-act="rc-editar" data-id="' + esc(r.id) + '">Mover</button></div></div>';
+      (r._pd ? '<div>' + (r._pd.p.cambios && r._pd.p.cambios.estado ? '<span class="chip">' + esc(r._pd.p.cambios.estado) + '</span>' : '') + pdChip(r._pd) + '</div></div>' :
+      '<div class="inline" style="gap:6px"><button class="btn go" type="button" data-act="rc-hecho" data-id="' + esc(r.id) + '">Hecho</button><button class="btn ghost" type="button" data-act="rc-editar" data-id="' + esc(r.id) + '">Mover</button></div></div>');
   }).join('');
   return h + '</div>';
 }
@@ -12769,6 +12794,7 @@ function abrirRecordatorio(id){
   var en1 = Date.now() + 3600000, m9 = new Date(); m9.setDate(m9.getDate() + 1); m9.setHours(9, 0, 0, 0);
   var t17 = new Date(); t17.setHours(17, 0, 0, 0);
   abrirHoja(r ? 'Mover recordatorio' : 'Nuevo recordatorio',
+    '<p id="rcAviso" role="alert" hidden style="margin:0 0 12px;padding:10px;border:1px solid var(--freno);border-radius:8px"></p>' +
     '<label class="f"><span>Tipo</span><select class="i" id="rcTipo">' + ['Llamar', 'Cotizar', 'Agendar', 'Otro'].map(function(x){ return '<option' + (r && r.tipo === x ? ' selected' : '') + '>' + x + '</option>'; }).join('') + '</select></label>' +
     '<label class="f"><span>Qué *</span><input class="i" id="rcTexto" value="' + esc(r ? r.texto : '') + '" placeholder="Ej. llamar a don Pedro por el alternador"></label>' +
     '<label class="f"><span>Cuándo</span><input class="i" id="rcCuando" type="datetime-local" value="' + localInput(r ? Date.parse(r.cuando) : en1) + '"></label>' +
@@ -12779,23 +12805,44 @@ function abrirRecordatorio(id){
     '<button class="btn big go" type="button" data-act="rc-guardar"' + (r ? ' data-id="' + esc(r.id) + '"' : '') + '>Guardar</button>' +
     (r ? '<button class="btn big danger" type="button" data-act="rc-descartar" data-id="' + esc(r.id) + '" style="margin-top:8px">Descartar</button>' : '') +
     '<p class="s" style="color:var(--acero);margin-top:10px">Se copia a tu Google Calendar con aviso a esa hora.</p>');
+  if (r) HE.rc = { v: r.version, b: pdCampos('recordatorio') };
 }
-function guardarRecordatorio(btn){
+/* 1.58.10 (ronda 2): un recordatorio lo pueden mover dos personas. HE.rc = la versión que se abrió y lo que decía: se guarda con esa versión, no con la que
+ * haya llegado después a la lista. Si cambió, se juntan: lo que uno tocó queda, lo demás pasa a lo actual, y se muestra lo que dice ahora antes de guardar. */
+function rcCampos(r){ return { rcTipo: r.tipo, rcTexto: String(r.texto || '').replace(/[\r\n]+/g, ''), rcCuando: localInput(Date.parse(r.cuando)) }; }
+function rcJunta(r, b, cam){ // b = lo que decía al abrirlo; sin eso (copia antigua) todo lo escrito cuenta como propio
+  var hoy = rcCampos(r), sale = {}, mio = [];
+  [['rcTipo', 'Tipo'], ['rcTexto', 'Qué'], ['rcCuando', 'Cuándo']].forEach(function(k){ var q = k[0], yo = cam[q] !== undefined && (!b || cam[q] !== b[q]); sale[q] = yo ? cam[q] : hoy[q]; if (yo && cam[q] !== hoy[q]) mio.push(k[1]); });
+  var a = $('rcAviso'); a.hidden = false;
+  a.innerHTML = '<b>⚠ Este recordatorio cambió mientras lo editabas.</b><br>Ahora dice: ' + esc(r.tipo) + ': "' + esc(r.texto) + '" · ' + esc(cuandoTxt(r.cuando)) + '<br>' + (mio.length ? 'Abajo queda lo tuyo en ' + mio.join(' y ') + '. Si guardas, reemplaza a lo actual.' : 'Abajo ya está lo actual.');
+  return sale;
+}
+/** true = cambió desde que se abrió: deja la ventana al día para revisarla y no guarda. */
+function rcCambio(r){
+  if (!HE.rc || HE.rc.v === r.version) return false;
+  var s = rcJunta(r, HE.rc.b, pdCampos('recordatorio')); Object.keys(s).forEach(function(k){ $(k).value = s[k]; });
+  HE.rc = { v: r.version, b: rcCampos(r) }; $('rcAviso').scrollIntoView && $('rcAviso').scrollIntoView({ block: 'nearest' });
+  toast('Este recordatorio cambió. Revísalo antes de seguir.', 'warn'); return true;
+}
+function guardarRecordatorio(btn){ // btn: trae el id si se está moviendo uno
   var texto = $('rcTexto').value.trim(), cu = $('rcCuando').value;
   if (!texto) { toast('Escribe qué hay que hacer.', 'err'); return $('rcTexto').focus(); }
   if (!cu) { toast('Elige cuándo.', 'err'); return; }
   var datos = { tipo: $('rcTipo').value, texto: texto, cuando: new Date(cu).toISOString() }, id = btn.getAttribute('data-id');
   var r = id ? (S.inicio.recordatorios || []).filter(function(x){ return x.id === id; })[0] : null;
-  var g = hojaGuarda(btn);
-  g.fin((r ? call('editar', { tabla: 'RECORDATORIOS', id: r.id, version: r.version, cambios: datos, op_id: opId() }) : call('crear', { tabla: 'RECORDATORIOS', datos: Object.assign({ origen: 'App' }, datos), op_id: opId() }))
-    .then(function(){ toast('Recordatorio guardado.'); g.cerrar(); cargar(); }));
+  if (id && !r) { toast('Ese recordatorio ya no está pendiente.', 'err'); return; }
+  if (pdRevisa('recordatorio', btn)) return; // 1.58.10
+  if (r && rcCambio(r)) return;
+  var x = { t: 'recordatorio', txt: texto, cam: pdCampos('recordatorio'), de: pdDe('recordatorio') }; // 1.58.8: por detrás
+  if (r) { x.id = r.id; x.v = HE.rc.v; x.b = HE.rc.b; x.a = 'editar'; x.p = { tabla: 'RECORDATORIOS', id: r.id, version: r.version, cambios: datos, op_id: opId() }; }
+  else { x.a = 'crear'; x.p = { tabla: 'RECORDATORIOS', datos: Object.assign({ origen: 'App' }, datos), op_id: opId() }; }
+  cerrarHoja(); pdPoner(x);
 }
 function estadoRecordatorio(btn, estado){
   var id = btn.getAttribute('data-id'), r = (S.inicio.recordatorios || []).filter(function(x){ return x.id === id; })[0];
-  if (!r) return;
-  var g = hojaGuarda(btn);
-  g.fin(call('editar', { tabla: 'RECORDATORIOS', id: r.id, version: r.version, cambios: { estado: estado }, op_id: opId() })
-    .then(function(){ toast(estado === 'Hecho' ? 'Listo.' : 'Descartado.'); g.cerrar(); cargar(); }));
+  if (!r || PD.l.some(function(x){ return x.id === id && !x.bor; })) return;
+  if ($('sheetBody').contains(btn) && rcCambio(r)) return; // Descartar, con la ventana abierta desde antes
+  cerrarHoja(); pdPoner({ t: 'recordatorio', id: r.id, txt: estado + ': ' + r.texto, a: 'editar', p: { tabla: 'RECORDATORIOS', id: r.id, version: r.version, cambios: { estado: estado }, op_id: opId() } });
 }
 
 /* ───── 1.58.4: no perder lo escrito en una ventana ─────
@@ -12902,7 +12949,7 @@ function pedirCerrarHoja(){
   var n = HOJA_N, pag = HOJA_ID === 'pagina';
   if (hojaEstado() !== 'si' || HOJA_ID === 'ingreso') { cerrarHoja(); return; }
   if (HE.preg && DLG === HE.preg) return;
-  var p = preguntar('¿Salir sin guardar?', pag ? 'Se pierden los cambios que hiciste en la página. El cliente no ha visto ninguno.' : HE.espera ? 'Lo que estás guardando sigue su curso. Se pierde lo otro que escribiste en esta ventana.' : 'Se pierde lo que escribiste en esta ventana.', { si: 'Salir sin guardar', no: 'Seguir editando', peligro: true });
+  var p = preguntar('¿Salir sin guardar?', pag ? 'Se pierden los cambios que hiciste en la página. El cliente no ha visto ninguno.' : HE.espera ? 'Lo que estás guardando sigue su curso. Se pierde lo otro que escribiste en esta ventana.' : 'Se pierde lo que escribiste en esta ventana.' + pdCorrTxt(), { si: 'Salir sin guardar', no: 'Seguir editando', peligro: true });
   HE.preg = DLG;
   p.then(function(si){ if (!si || HOJA_N !== n) return; if (pag) PG = null; cerrarHoja(); });
 }
@@ -12911,12 +12958,12 @@ var SALE_OK = null;
 function trabajoSale(el, a){
   if (SALE_OK === el) { SALE_OK = null; return false; }
   if (!/^(ig-abrir|ct-abrir|ps-lista-tr|ap-trabajo|nr-ver|ficha)$/.test(a) || !$('dDesc') || !$('sheetBody').contains(el) || hojaEstado() !== 'si') return false;
-  var n = HOJA_N, p = preguntar('¿Salir sin guardar?', 'Se pierde lo que escribiste en esta ventana.', { si: 'Salir sin guardar', no: 'Seguir editando', peligro: true }); HE.preg = DLG;
+  var n = HOJA_N, p = preguntar('¿Salir sin guardar?', 'Se pierde lo que escribiste en esta ventana.' + pdCorrTxt(), { si: 'Salir sin guardar', no: 'Seguir editando', peligro: true }); HE.preg = DLG;
   p.then(function(si){ if (!si || HOJA_N !== n || !el.isConnected) return; SALE_OK = el; el.click(); SALE_OK = null; });
   return true;
 }
 /** Se abrió o se cerró una ventana: se parte de cero, y la pregunta que estuviera abierta ya no corresponde. */
-function hojaNueva(){ dictadoCorta(); var d = HE.preg; HE = { l: [], preg: null }; if (d && DLG === d) dlgCerrar(null); }
+function hojaNueva(){ dictadoCorta(); var d = HE.preg; if (HE.corr) setTimeout(pdPintar, 0); /* 1.58.10 */ HE = { l: [], preg: null }; if (d && DLG === d) dlgCerrar(null); }
 
 function abrirHoja(titulo, html, id, arriba){
   hojaNueva(); HOJA_ID = id || null; HOJA_PEDIDA = id || null; HOJA_N++;
@@ -12934,15 +12981,6 @@ function cerrarHoja(){ hojaNueva(); pgFormCerrar(); HOJA_N++; HOJA_ID = null; HO
 /* 1.47: del vehículo a sus trabajos abiertos y de vuelta. */
 function trabajosAbiertos(f){ return f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion !== 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; }); }
 function volverHtml(equipoId){ return S.volverEq && S.volverEq === equipoId ? '<button class="btn ghost" type="button" data-act="ficha" data-id="' + esc(equipoId) + '" style="margin-bottom:12px">← Volver al vehículo</button>' : ''; }
-/** 1.51: después de guardar algo del trabajo: primero se ve el trabajo al día y la lista de atrás se actualiza sola.
- * Si mientras guardaba cerraste la hoja o abriste otra, no se vuelve a abrir encima. Si en la misma hoja quedó otra cosa escrita, tampoco se rehace. */
-function volverAlTrabajo(id, g, campos){
-  var ver = g.sigue();
-  if (ver) hojaLimpia(campos); // ya está guardado: si la hoja no se alcanza a rehacer, no se puede guardar dos veces
-  cargar().catch(function(){});
-  if (ver && hojaFalta()) { toast('Guardado. Lo otro que escribiste sigue aquí, sin guardar.', 'warn'); return null; }
-  return ver ? abrirTrabajo(id) : null;
-}
 /** Ronda 4: deja un formulario ya guardado como recién abierto, con sus casillas, listas y foto. */
 function hojaLimpia(campos){
   campos.forEach(function(k){
@@ -12962,7 +13000,7 @@ function abrirTrabajo(id, reintento, sigue){
     if (reintento) { toast('Ese trabajo ya no está entre los abiertos.', 'err'); return; }
     return cargar().then(function(){ if (sigue()) return abrirTrabajo(id, true, sigue); }).catch(function(){});
   }
-  var t = x.trabajo, abierta = S.inicio.sesion_abierta, live = abierta && abierta.trabajo_id === id;
+  var t = x.trabajo, abierta = S.inicio.sesion_abierta, live = abierta && abierta.trabajo_id === id, k0 = PD.k; // 1.58.8: k0 = lo guardado por detrás hasta pedir la ficha, que ya viene en ella
   return call('ficha', { equipo_id: x.equipo.id }).then(function(r){
     if (!sigue()) return; // 1.51
     var f = r.data, det = [];
@@ -13001,21 +13039,15 @@ function abrirTrabajo(id, reintento, sigue){
       '<label class="f"><span>Ítem de mantención (sale como "próxima" en el resumen del cliente)</span><select class="i" id="pItem">' + options(L.items_mantencion || [], '', '—') + '</select></label>' +
       '<div class="row2"><label class="f"><span>A los (km)</span><input class="i" id="pKm" inputmode="numeric" placeholder="Ej. 110000"></label><label class="f"><span>O a las (horas de uso)</span><input class="i" id="pHoras" inputmode="decimal" placeholder="Ej. 2500"></label></div><label class="f"><span>O en fecha</span><input class="i" id="pFecha" type="date"></label>' +
       (isAdmin() ? '<label class="f inline" style="gap:8px"><input type="checkbox" id="pVis"> Visible para el técnico asignado</label>' : '') + '<button class="btn" data-act="guardar-pendiente" data-id="' + esc(id) + '" data-eq="' + esc(x.equipo.id) + '">Guardar pendiente</button></div>';
-    if (det.length){
-      h += '<div class="block"><h3>Detalle registrado</h3><ul style="margin:0;padding-left:18px">' + det.map(function(d){
-        return '<li>' + esc(d.tipo) + (d.item_mantencion ? ' <span class="chip">' + esc(d.item_mantencion) + '</span>' : '') + (d.componente ? ' · ' + esc(d.componente) : '') + ': ' + esc(d.descripcion) + (d.cantidad !== '' && d.cantidad != null ? ' (' + esc(d.cantidad) + ' ' + esc(d.unidad || '') + ')' : '') +
-          (d.estado_aporte === 'Borrador' ? ' <span class="chip warn">borrador</span>' : '') +
-          (isAdmin() && d.visible_tecnico !== true && d.estado_aporte !== 'Borrador' ? ' <span class="chip">oculto al técnico</span>' : '') + '</li>';
-      }).join('') + '</ul></div>';
-    }
-    if (f.pendientes_vigentes.length){
-      h += '<div class="block"><h3>Pendientes del vehículo</h3><ul style="margin:0;padding-left:18px">' + f.pendientes_vigentes.map(function(p){ return '<li>' + esc(p.descripcion) + (p.objetivo ? ' · ' + esc(p.objetivo) : '') + (p.estado_aporte === 'Borrador' ? ' <span class="chip warn">borrador</span>' : '') + '</li>'; }).join('') + '</ul></div>';
-    }
+    PD.vistos = { k: k0, ids: {} }; det.concat(f.pendientes_vigentes).forEach(function(d){ PD.vistos.ids[d.id] = true; }); // 1.58.8
+    var lista = function(titulo, l, li, tipo, de){ return '<div class="block"' + (l.length ? '' : ' hidden') + '><h3>' + titulo + '</h3><ul style="margin:0;padding-left:18px">' + l.map(function(d){ return '<li>' + li(d) + '</li>'; }).join('') + '</ul><ul style="margin:0;padding-left:18px" data-pd="' + tipo + '" data-de="' + esc(de) + '"' + (l.length ? ' data-hay' : '') + '></ul></div>'; };
+    h += lista('Detalle registrado', det, pdDetalleLi, 'detalle', id) + lista('Pendientes del vehículo', f.pendientes_vigentes, pdPendienteLi, 'pendiente', x.equipo.id);
     if (f.referencias.length){
       h += '<div class="block"><h3>Datos técnicos</h3><ul style="margin:0;padding-left:18px">' + f.referencias.map(function(rf){ return '<li>' + esc(rf.tipo) + (rf.componente ? ' · ' + esc(rf.componente) : '') + ': ' + esc(rf.especificacion || rf.descripcion || '') + (rf.cantidad !== '' && rf.cantidad != null ? ' · ' + esc(rf.cantidad) + ' ' + esc(rf.unidad || '') : '') + (rf.torque ? ' · torque ' + esc(rf.torque) : '') + '</li>'; }).join('') + '</ul></div>';
     }
-    abrirHoja(x.equipo.nombre_corto, h);
+    abrirHoja(x.equipo.nombre_corto, h); pdPintar();
     var foto = $('dFoto'); if (foto) foto.addEventListener('change', comprimirFoto);
+    return HOJA_N; // 1.58.10: cuál ventana llegó a abrir. Si no abrió, no devuelve nada
   });
 }
 
@@ -13054,32 +13086,43 @@ function dictar(campo){
   var d = $(campo || 'dDesc'), n = HOJA_N; if (!d) return;
   dictadoCorta(); var rec = REC = new R(); rec.lang = 'es-CL'; rec.interimResults = false;
   rec.onend = function(){ if (REC === rec) REC = null; };
-  rec.onresult = function(e){ if (rec.corta || HOJA_N !== n || !d.isConnected) return; var t = e.results[0][0].transcript.trim(); if (d.disabled) { toast('Lo dictado llegó mientras se guardaba y no se agregó. Díctalo de nuevo.', 'warn'); return; } d.value = d.value ? d.value + ' ' + t : t; d.dispatchEvent(new Event('change', { bubbles: true })); };
+  rec.onresult = function(e){ if (rec.corta || HOJA_N !== n || !d.isConnected) return; var t = e.results[0][0].transcript.trim(); if (d.disabled || rec.tarde) { toast('Lo dictado llegó mientras se guardaba y no se agregó. Díctalo de nuevo.', 'warn'); return; } d.value = d.value ? d.value + ' ' + t : t; d.dispatchEvent(new Event('change', { bubbles: true })); };
   rec.onerror = function(){ if (!rec.corta) toast('No se pudo dictar. Reintenta.', 'err'); };
   rec.start(); toast('Habla ahora…');
 }
 
 var DET_CAMPOS = ['dTipo', 'dComp', 'dItem', 'dDesc', 'dCant', 'dUni', 'dVis', 'dFoto'], PEN_CAMPOS = ['pDesc', 'pObj', 'pItem', 'pKm', 'pHoras', 'pFecha', 'pVis']; // ronda 4: los dos formularios del trabajo
 function guardarDetalle(trabajoId, btn){
-  var desc = $('dDesc').value.trim();
+  var desc = $('dDesc').value.trim(), cant = $('dCant').value.trim().replace(',', '.');
   if (!desc) return toast('Escribe o dicta la descripción.', 'err');
-  var g = hojaGuarda(btn, false, DET_CAMPOS), foto = HE.foto;
-  var datos = { trabajo_id: trabajoId, tipo: $('dTipo').value, componente: $('dComp').value.trim(), descripcion: desc, cantidad: $('dCant').value.replace(',', '.'), unidad: $('dUni').value };
+  if (cant && !isFinite(Number(cant))) { toast('La cantidad debe ser un número.', 'err'); $('dCant').focus(); return; } // 1.58.8: se revisa aquí, porque el servidor contesta después
+  if (pdRevisa('detalle', btn)) return; // 1.58.10
+  var foto = HE.foto, u = pdUsuario();
+  var datos = { trabajo_id: trabajoId, tipo: $('dTipo').value, componente: $('dComp').value.trim(), descripcion: desc, cantidad: cant, unidad: $('dUni').value };
   if ($('dItem') && $('dItem').value) datos.item_mantencion = $('dItem').value;
   if ($('dVis') && $('dVis').checked) datos.visible_tecnico = true;
+  var x = { t: 'detalle', tr: trabajoId, txt: desc, a: 'crear', p: { tabla: 'DETALLE', datos: datos, op_id: opId() }, cam: pdCampos('detalle'), de: pdDe('detalle') }; // 1.58.8: por detrás
+  if (REC) REC.tarde = true; // lo que llegue después no va en este detalle: se avisa
+  if (!foto) { hojaLimpia(DET_CAMPOS); pdPoner(x); return; }
   // La foto puede venir achicándose todavía. Si no se pudo leer, no se guarda el detalle sin ella: ya se avisó.
-  var paso = foto ? foto.p.then(function(ok){ if (!ok) throw new Error('foto'); return foto.url || call('subir_foto', { trabajo_id: trabajoId, base64: foto.img }).then(function(r){ return (foto.url = r.data.url); }); }).then(function(u){ datos.foto_url = u; }) : Promise.resolve();
-  var op = opId();
-  paso.then(function(){ return call('crear', { tabla:'DETALLE', datos: datos, op_id: op }, g.n); })
-    .then(function(){ toast('Detalle guardado.'); if (foto && HE.foto === foto) HE.foto = null; return volverAlTrabajo(trabajoId, g, DET_CAMPOS); })
-    .catch(function(){}).then(function(){ g.suelta(); });
+  // 1.58.10: mientras tanto el texto ya queda anotado en el equipo, con la marca de que le falta la foto.
+  var g = hojaGuarda(btn, false, DET_CAMPOS); if (foto.url) datos.foto_url = foto.url;
+  pdArma(x); x.foto = true; pdEscribe(x); var k = pdClave(x); PD.prep[x.op] = true;
+  foto.p.then(function(ok){
+    delete PD.prep[x.op]; g.suelta(); if (!ok && g.sigue()) return pdBorra(k); // el texto sigue en su ventana
+    // Ronda 2: la ventana ya no está (se cerró, o venció la sesión): el texto no se bota por la foto. Si salió la persona, la espera a ella.
+    if (!ok) { x.falla = 'No se pudo leer su foto.'; pdPara(u, x); if (pdUsuario() === u) toast('Detalle sin guardar: no se pudo leer su foto.', 'err'); return; }
+    if (pdUsuario() !== u) { x.img = foto.img; return pdPara(u, x); }
+    if (g.sigue()) { if (HE.foto === foto) HE.foto = null; hojaLimpia(DET_CAMPOS); }
+    if (foto.url) datos.foto_url = foto.url; x.img = foto.img; pdPoner(x);
+  });
 }
 
 function guardarPendiente(trabajoId, equipoId, btn){
   var desc = $('pDesc').value.trim();
   if (!desc) return toast('Describe el pendiente.', 'err');
   var pkm = leerLectura('pKm'), phr = leerLectura('pHoras', true); if (pkm === null || phr === null) return; // 1.49.1
-  var g = hojaGuarda(btn, false, PEN_CAMPOS);
+  if (pdRevisa('pendiente', btn)) return; // 1.58.10
   var datosP = { equipo_id: equipoId, trabajo_origen_id: trabajoId, descripcion: desc, objetivo: $('pObj').value.trim() };
   if ($('pItem') && $('pItem').value) datosP.item_mantencion = $('pItem').value;
   if (pkm) datosP.objetivo_km = pkm;
@@ -13087,9 +13130,8 @@ function guardarPendiente(trabajoId, equipoId, btn){
   if ($('pFecha') && $('pFecha').value) datosP.objetivo_fecha = $('pFecha').value;
   if (datosP.item_mantencion && !datosP.tipo) datosP.tipo = 'Mantención';
   if ($('pVis') && $('pVis').checked) datosP.visible_tecnico = true;
-  call('crear', { tabla:'PENDIENTES', datos: datosP, op_id: opId() })
-    .then(function(){ toast('Pendiente guardado.'); return volverAlTrabajo(trabajoId, g, PEN_CAMPOS); })
-    .catch(function(){}).then(function(){ g.suelta(); });
+  var x = { t: 'pendiente', tr: trabajoId, eq: equipoId, txt: desc, a: 'crear', p: { tabla: 'PENDIENTES', datos: datosP, op_id: opId() }, cam: pdCampos('pendiente'), de: pdDe('pendiente') }; // 1.58.8: por detrás
+  hojaLimpia(PEN_CAMPOS); pdPoner(x);
 }
 
 /** Un tiempo no lleva lo escrito en la ventana: si hay algo a medio escribir, la ventana no se cierra. */
@@ -15149,6 +15191,7 @@ function ctTiempoCambio(ses){
   return 'No se guardó nada. Antes había ' + fmtMin(antes) + ' y ahora hay ' + fmtMin(ahora) + ' por cobrar. Lo demás que escribiste sigue igual.' + (mio ? ' Ojo: los minutos a cobrar los habías escrito tú (' + c.value + ') y no se cambiaron.' : '') + (ctVal('ctMas') ? ' También agregaste ' + ctVal('ctMas') + ' minutos a mano: si son los mismos que llegaron, bórralos.' : '') + ' Revisa y vuelve a guardar.';
 }
 function abrirCierreTrabajo(id, btn){
+  pdSincroniza(); if (pdDeTrabajo(id).length || pdAjenas(id).length) return pdAntesDeCerrar(id, btn); // 1.58.8 / 1.58.10: también lo de otra pestaña
   var sigue = ventanaPedida(); if (btn) btn.disabled = true; // ronda 4
   return call('cierre_datos', { trabajo_id: id }).then(function(r){
     if (!sigue()) return;
@@ -15516,6 +15559,246 @@ function foHtml(id){
 }
 window.addEventListener('online', foReintentar);
 window.addEventListener('beforeunload', function(e){ if (FO.l.length) { e.preventDefault(); e.returnValue = ''; } });
+/* ───── 1.58.8: guardar por detrás lo que no es plata ─────
+ * Nota rápida, recordatorios, detalle y pendiente nuevos de un trabajo: la ventana queda libre al tiro y esto los envía, de a uno y en orden.
+ * Cada uno lleva su op_id desde que se tocó Guardar: repetirlo no lo duplica. Lo escrito queda anotado en este equipo, por persona, hasta que el
+ * servidor confirma. Sin señal espera y sigue solo; si el servidor lo rechaza, queda a la vista para corregirlo, copiarlo o quitarlo.
+ * Pagos, cobros, cierres, presupuestos, tiempos y correcciones NO pasan por aquí.
+ * 1.58.10: corregir algo rechazado no borra su copia: queda hasta que se guarda la corrección (de = a cuál reemplaza) o la persona lo quita.
+ * bor = quedó a medio escribir al vencer la sesión: no se envía solo. Antes de ofrecer algo, corregir o cerrar, se mira qué hizo otra pestaña.
+ * l: { op, t (tipo), txt, a (acción), p (lo que se envía), tr, eq, id, cam (campos, para corregir), img, falla, duda, n (intentos), per (anotado en el equipo) } */
+var PD = { l: [], hechos: [], vistos: { k: 0, ids: {} }, corre: false, corte: '', u: null, gs: -1, k: 0, viejo: false, listo: 0, t: null, t2: null, va: null, prep: {}, otras: {} }; // otras = lo de otra persona que entró antes en esta misma página: no se muestra ni se envía, espera a que vuelva · va = lo que se está enviando · prep = esperan que se achique su foto
+var PD_KEY = 'eg_por_guardar:', PD_FONDO = -1, PD_CADA = 30000, PD_VE = 2500, PD_INTENTOS = 3, PD_AJENA = 6000;
+var PD_NOM = { nota: 'Nota', recordatorio: 'Recordatorio', detalle: 'Detalle', pendiente: 'Pendiente' };
+var PD_CAMPOS = { nota: ['nrTexto'], recordatorio: ['rcTipo', 'rcTexto', 'rcCuando'], detalle: DET_CAMPOS, pendiente: PEN_CAMPOS };
+var PD_CLAVE = { nota: 'nrTexto', recordatorio: 'rcTexto', detalle: 'dDesc', pendiente: 'pDesc' };
+function pdUsuario(){ var u = S.inicio && S.inicio.usuario; return u ? String(u.id || u.codigo || u.correo || '') || null : null; }
+function pdClave(x){ return PD_KEY + PD.u + ':' + x.op; }
+function pdFaltaFoto(x){ return !!x.foto && !x.p.datos.foto_url; }
+/** Deja lo escrito anotado en el equipo. La foto no cabe: va solo la marca de que tenía una. */
+function pdAnota(x){ if (PD.l.indexOf(x) >= 0) pdEscribe(x); }
+function pdEscribe(x){
+  if (DEMO) return;
+  try { var y = Object.assign({}, x); delete y.img; delete y.per; localStorage.setItem(pdClave(x), JSON.stringify(y)); x.per = true; } catch (e) { x.per = false; }
+}
+function pdBorra(k){ if (!DEMO) try { localStorage.removeItem(k); } catch (e) {} }
+function pdSacar(x){ PD.l = PD.l.filter(function(y){ return y !== x; }); pdBorra(pdClave(x)); }
+/** Lo anotado en este equipo de quien está usando la app. Un dato roto se bota. */
+function pdGuardadas(){
+  var l = [], pre = PD_KEY + PD.u + ':', ks = []; if (DEMO || !PD.u || PD.u !== pdUsuario()) return l;
+  try {
+    for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k.indexOf(pre) === 0) ks.push(k); }
+    ks.forEach(function(k){
+      var x = null; try { x = JSON.parse(localStorage.getItem(k)); } catch (e) {}
+      if (!x || !PD_NOM[x.t] || !x.p || k !== pre + x.op || x.p.op_id !== x.op) pdBorra(k); else l.push(x);
+    });
+  } catch (e) {}
+  return l;
+}
+/** Trae a esta pestaña lo anotado que no tenía. Devuelve cuántas. Enviarlas de nuevo no las duplica: llevan la misma operación. */
+function pdTraer(){
+  var n = 0;
+  pdGuardadas().forEach(function(x){
+    if (PD.prep[x.op] || PD.l.some(function(y){ return y.op === x.op; })) return;
+    x.per = true; x.img = ''; x.n = 0; if (!x.bor && pdFaltaFoto(x)) x.falla = 'La foto no alcanzó a subir antes de que se cerrara la app.';
+    PD.l.push(x); n++;
+  });
+  PD.l.filter(function(y){ return y.de; }).forEach(function(y){ PD.l.filter(function(z){ return z.op === y.de; }).forEach(function(z){ pdSacar(z); n--; }); }); // la corrección manda: nunca van las dos
+  PD.l.sort(function(a, b){ return a.f - b.f; });
+  return Math.max(0, n);
+}
+/** Lo que hizo otra pestaña con lo mismo: si ya no está anotado, lo guardó o lo quitó; si cambió, vale lo último. */
+function pdSincroniza(){
+  if (DEMO || !PD.u || PD.u !== pdUsuario()) return;
+  PD.l.slice().forEach(function(x){
+    if (!x.per || x === PD.va) return;
+    var y; try { y = JSON.parse(localStorage.getItem(pdClave(x))); } catch (e) { return; }
+    if (!y) { PD.l = PD.l.filter(function(z){ return z !== x; }); PD.viejo = true; return; }
+    x.duda = y.duda; x.foto = y.foto; x.p = y.p; x.falla = y.falla || (pdFaltaFoto(x) && !x.img ? x.falla || 'Su foto se está subiendo desde otra pestaña, o no alcanzó a subir.' : '');
+  });
+  pdPintar();
+}
+window.addEventListener('storage', function(e){ if (!e.key || !PD.u || e.key.indexOf(PD_KEY + PD.u + ':') !== 0) return; pdSincroniza(); clearTimeout(PD.t2); PD.t2 = setTimeout(pdSeguir, PD_CADA); });
+/** Se está corrigiendo ahora, en la ventana que está a la vista. */
+function pdEdita(x){ return !!HE.corr && HE.corr[x.t] === x; }
+function pdDe(t){ var x = HE.corr && HE.corr[t]; return x ? x.op : undefined; }
+function pdCorrTxt(){ return HE.corr && PD.l.some(pdEdita) ? ' Lo que no se pudo guardar antes sigue abajo a la izquierda, sin estos cambios.' : ''; }
+/** Al guardar una corrección: si otra pestaña ya resolvió lo mismo, pregunta antes. true = se detuvo. */
+function pdRevisa(t, btn){
+  var x = HE.corr && HE.corr[t], yo = HE, y = null; if (!x || !x.per || DEMO) return false;
+  try { y = JSON.parse(localStorage.getItem(pdClave(x))); } catch (e) { return false; }
+  if (y && y.falla) return false;
+  preguntar('Esto ya se resolvió en otra pestaña', 'Puede que ya esté guardado. Si lo guardas ahora, podría quedar dos veces.', { si: 'Guardar igual', no: 'No guardar', peligro: true }).then(function(si){ if (!si || HE !== yo || !btn || !btn.isConnected) return; yo.corr[t] = null; btn.click(); });
+  return true;
+}
+/** 1.58.10: se vence la sesión con una anotación a medio escribir: queda como borrador de esa persona y se le ofrece al volver. Solo estas cuatro; lo de plata no. Devuelve cuántas. */
+function pdBorrador(){
+  var n = 0; if (DEMO || !pdUsuario() || !/\bon\b/.test($('sheet').className)) return n;
+  try {
+    var c = $('sheetBody'), cs = hojaCambios(), dato = function(a, k){ var b = c.querySelector('[data-act="' + a + '"]'); return (b && b.getAttribute(k)) || undefined; };
+    Object.keys(PD_CAMPOS).forEach(function(t){
+      var ks = PD_CAMPOS[t], el = $(PD_CLAVE[t]); if (!el || !c.contains(el) || (HE.espera && HE.campos && HE.campos.indexOf(el.id) >= 0)) return; // lo que ya va en un guardado no es borrador
+      var foto = t === 'detalle' ? HE.foto : null, corr = HE.corr && HE.corr[t], cam = pdCampos(t), txt = hojaTexto(el.value), d = {}, hay = cs.some(function(x){ return ks.indexOf(x.el.id) >= 0; });
+      if (!foto && !hay) return;
+      if (corr && (!txt || (ks.every(function(k){ return cam[k] === corr.cam[k]; }) && (foto ? foto.img || foto.url : '') === (corr.img || (corr.p.datos && corr.p.datos.foto_url) || '')))) return; // sin cambios: sigue lo que ya estaba anotado
+      if (t === 'detalle') d = { tipo: cam.dTipo, componente: cam.dComp, descripcion: cam.dDesc, cantidad: cam.dCant, unidad: cam.dUni }; else if (t === 'pendiente') d = { descripcion: cam.pDesc, objetivo: cam.pObj };
+      if (foto && foto.url) d.foto_url = foto.url;
+      var x = { t: t, bor: true, txt: txt || '(sin descripción)', p: { op_id: opId(), datos: d }, cam: cam, img: (foto && foto.img) || '', de: corr ? corr.op : undefined };
+      if (t === 'recordatorio') { x.id = dato('rc-guardar', 'data-id'); if (HE.rc) { x.v = HE.rc.v; x.b = HE.rc.b; } } else if (t !== 'nota') x.tr = dato('guardar-detalle', 'data-id'); if (t === 'pendiente') x.eq = dato('guardar-pendiente', 'data-eq');
+      pdArma(x); x.foto = !!foto; x.falla = 'Quedó a medio escribir cuando se cerró la sesión. No se ha enviado.'; x.duda = !!(corr && corr.duda); pdMete(x); n++;
+    });
+  } catch (e) {}
+  return n;
+}
+function pdCampos(t){ var o = {}; PD_CAMPOS[t].forEach(function(k){ var el = $(k); if (el && el.type !== 'file') o[k] = hojaVal(el); }); return o; }
+function pdPoner(x){
+  pdArma(x); x.foto = !!x.img; pdMete(x); PD.corte = ''; pdPintar(); pdSeguir();
+}
+function pdArma(x){ PD.u = pdUsuario(); x.op = x.p.op_id; x.f = Date.now(); x.falla = ''; x.duda = false; x.n = 0; }
+/** Entra a la lista. Si corrige a otra, primero se anota la nueva y recién después se borra la anterior. */
+function pdMete(x){
+  var de = x.de ? PD.l.filter(function(y){ return y.op === x.de; })[0] : null;
+  PD.l.push(x); pdAnota(x); if (!de) return;
+  if (pdEdita(de)) HE.corr[de.t] = null; pdSacar(de); if (!x.per) pdAnota(x);
+}
+/** Deja algo en la lista de quien lo escribió, aunque ya no esté en la app. */
+function pdPara(u, x){ if (PD.u === u) { pdMete(x); pdPintar(); } else (PD.otras[u] = PD.otras[u] || []).push(x); }
+function pdSeguir(){
+  if (PD.corre || PD.corte || !PD.u || PD.u !== pdUsuario()) return;
+  var x = PD.l.filter(function(y){ return !y.falla; })[0]; if (!x) { pdAlDia(); return; }
+  // Con la app abierta dos veces en el mismo navegador: la otra ya lo guardó o lo quitó.
+  try { if (!DEMO && x.per && localStorage.getItem(pdClave(x)) === null) { PD.l = PD.l.filter(function(y){ return y !== x; }); PD.viejo = true; pdPintar(); return pdSeguir(); } } catch (e) {}
+  PD.corre = true; PD.va = x; clearTimeout(PD.t); pdPintar();
+  var foto = pdFaltaFoto(x) ? call('subir_foto', { trabajo_id: x.tr, base64: x.img }, PD_FONDO).then(function(r){ x.p.datos.foto_url = r.data.url; pdAnota(x); }) : Promise.resolve();
+  foto.then(function(){ return call(x.a, x.p, PD_FONDO); }).then(function(r){ pdListo(x, r); }, function(e){ pdFallo(x, e); }).then(function(){ PD.corre = false; PD.va = null; pdPintar(); pdSeguir(); });
+}
+function pdListo(x, r){
+  if (PD.l.indexOf(x) < 0) return; // se cerró la sesión mientras venía
+  pdSacar(x); PD.viejo = true; PD.listo = Date.now(); setTimeout(pdPintar, PD_VE + 50);
+  var avisos = (r.warnings || []).filter(function(w){ return w.code !== 'SIN_HORA'; }), sinHora = avisos.length < (r.warnings || []).length;
+  if (x.t === 'recordatorio') pdRecordatorio(r.data);
+  else if (x.t !== 'nota') { PD.hechos.push({ t: x.t, de: x.t === 'detalle' ? x.tr : x.eq, fila: r.data, k: ++PD.k }); PD.hechos = PD.hechos.slice(-40); }
+  if (x.t === 'nota') toast('Nota enviada · para ' + (r.data.para || []).join(' y ') + (sinHora ? ' · mañana 9:00' : ' · ' + fmtFecha(r.data.cuando)) + '.');
+  showWarnings(avisos);
+}
+/** Sin señal o servidor ocupado: se detiene todo y se reintenta solo, con la misma operación. Un rechazo es solo de ese y no frena a los demás. */
+function pdFallo(x, e){
+  if (PD.l.indexOf(x) < 0) return;
+  var c = e && e.code, pasa = ['RED', 'OCUPADO', 'ROL_CAMBIADO'].indexOf(c) >= 0, raro = ['INTERNO', 'NO_VERIFICADO', 'GUARDADO_INTERRUMPIDO'].indexOf(c) >= 0;
+  if (e && e.duda) x.duda = true;
+  if (['SESION_CAMBIADA', 'NO_AUTENTICADO', 'NO_AUTORIZADO'].indexOf(c) >= 0) { pdAnota(x); return; } // sigue cuando entre la misma persona
+  if (raro) x.n++;
+  if (pasa || (raro && x.n < PD_INTENTOS)) {
+    var antes = PD.aviso; PD.corte = c === 'RED' ? 'red' : 'espera'; PD.aviso = true; clearTimeout(PD.t); PD.t = setTimeout(pdReintentar, PD_CADA);
+    if (!antes) toast(c === 'RED' ? 'Sin señal. ' + (x.per && !pdFaltaFoto(x) ? 'Lo escrito queda en este equipo y se guarda solo cuando vuelva.' : 'Se guarda solo cuando vuelva. No cierres la app.') : 'El servidor está ocupado. Lo vuelvo a intentar solo.', 'warn');
+  } else { x.falla = (e && e.message) || 'Error'; if (x.id) PD.viejo = true; toast(PD_NOM[x.t] + ' sin guardar: ' + x.falla, 'err'); }
+  pdAnota(x);
+}
+function pdReintentar(){ clearTimeout(PD.t); if (!PD.corte) return; PD.corte = ''; pdPintar(); pdSeguir(); }
+/** Terminó la cola: la lista de atrás se pone al día cuando no hay otra cosa en camino. En otras pestañas se deja anotado, para no redibujar lo que estás mirando. */
+function pdAlDia(){
+  PD.aviso = false; if (!PD.viejo) return;
+  enFondo('pd', function(){ if (PD.viejo && S.inicio && (S.tab === 'trabajos' || S.tab === 'vehiculos')) cargar().catch(function(){}); });
+}
+/** Al entrar: lo que quedó anotado de esta persona se envía. Lo de otra persona no se mira ni se toca. */
+function pdRestaurar(){
+  var u = pdUsuario(); if (!u || (PD.u === u && PD.gs === GEN.s)) return;
+  var otra = PD.u !== u, m = 0;
+  if (otra) { if (PD.u && PD.l.length) PD.otras[PD.u] = PD.l; PD.l = PD.otras[u] || []; delete PD.otras[u]; PD.hechos = []; } // ronda 2: sin espacio en el equipo, o con foto, solo está en la memoria
+  PD.u = u; PD.gs = GEN.s; PD.corte = '';
+  if (otra) { pdSincroniza(); PD.l.forEach(function(x){ if (!x.per) pdAnota(x); }); m = PD.l.length; }
+  var n = pdTraer() + m;
+  if (PD.l.some(function(x){ return x.bor; })) toast('Quedó algo a medio escribir de antes. Tócalo abajo a la izquierda para seguir.', 'warn'); // 1.58.10
+  else if (n) toast((n > 1 ? 'Había ' + n + ' cosas' : 'Había algo') + ' sin guardar en este equipo. ' + (PD.l.some(function(x){ return x.falla; }) ? 'Míralo abajo.' : 'Se guarda ahora.'), 'warn');
+  pdPintar(); pdSeguir();
+}
+/** El recordatorio que devolvió el servidor reemplaza al de la lista, con su versión nueva. */
+function pdRecordatorio(f){
+  if (!S.inicio || !f || !f.id) return;
+  var l = (S.inicio.recordatorios || []).filter(function(r){ return r.id !== f.id; }); if (f.estado === 'Pendiente') l.push(f);
+  S.inicio.recordatorios = l.sort(function(a, b){ return Date.parse(a.cuando) - Date.parse(b.cuando); });
+}
+function pdChip(x){ return pdEdita(x) ? ' <span class="chip warn">corrigiendo…</span>' : x.falla ? ' <button class="btn" type="button" data-act="pd-ver" data-op="' + esc(x.op) + '" data-sin-ocupado style="min-height:0;padding:4px 10px">⚠ ' + (x.bor ? 'Sin terminar' : 'Sin guardar') + '</button>' : ' <span class="chip warn">' + (PD.corte ? 'por guardar' : 'guardando…') + '</span>'; }
+function pdDetalleLi(d){
+  return esc(d.tipo) + (d.item_mantencion ? ' <span class="chip">' + esc(d.item_mantencion) + '</span>' : '') + (d.componente ? ' · ' + esc(d.componente) : '') + ': ' + esc(d.descripcion) + (d.cantidad !== '' && d.cantidad != null ? ' (' + esc(d.cantidad) + ' ' + esc(d.unidad || '') + ')' : '') +
+    (d.estado_aporte === 'Borrador' ? ' <span class="chip warn">borrador</span>' : '') + (isAdmin() && d.visible_tecnico !== true && d.estado_aporte !== 'Borrador' ? ' <span class="chip">oculto al técnico</span>' : '');
+}
+function pdPendienteLi(p){ return esc(p.descripcion) + (p.objetivo ? ' · ' + esc(p.objetivo) : '') + (p.estado_aporte === 'Borrador' ? ' <span class="chip warn">borrador</span>' : ''); }
+/** En la ventana del trabajo: lo guardado después de pedir la ficha y lo que va en camino. */
+function pdLista(t, de){
+  var li = t === 'detalle' ? pdDetalleLi : pdPendienteLi;
+  return PD.hechos.filter(function(h){ return h.t === t && h.de === de && h.k > PD.vistos.k && !PD.vistos.ids[h.fila.id]; }).map(function(h){ return '<li>' + li(h.fila) + '</li>'; }).join('') +
+    PD.l.filter(function(x){ return x.t === t && (t === 'detalle' ? x.tr : x.eq) === de; }).map(function(x){ return '<li>' + li(x.p.datos) + pdChip(x) + '</li>'; }).join('');
+}
+function pdPintar(){
+  var b = $('pdAviso'), mia = !!PD.u && PD.u === pdUsuario(), l = PD.l.filter(function(x){ return !pdEdita(x); }), mal = l.filter(function(x){ return x.falla; }).length, n = l.length - mal, bien = Date.now() - PD.listo < PD_VE;
+  b.hidden = !mia || !(mal || n || bien); b.className = 'btn' + (mal || (n && PD.corte) ? ' danger' : n ? '' : ' go');
+  b.textContent = mal ? '⚠ ' + mal + ' sin guardar · Ver' : n && PD.corte ? '⚠ ' + (PD.corte === 'red' ? 'Sin señal' : 'Servidor ocupado') + ' · ' + n + ' por guardar' : n ? (n > 1 ? 'Guardando ' + n + '…' : 'Guardando…') : 'Guardado ✓';
+  if (!mia) return;
+  document.querySelectorAll('#sheetBody [data-pd]').forEach(function(e){ var h = pdLista(e.getAttribute('data-pd'), e.getAttribute('data-de')); if (e._h !== h) { e._h = h; e.innerHTML = h; } e.parentNode.hidden = !h && !e.hasAttribute('data-hay'); });
+  var r = $('rcBloque'); if (r) { var h = bloqueRecordatorios(); if (r._h !== h) { r.outerHTML = h; $('rcBloque')._h = h; } }
+}
+/** Tocar el aviso: si hay algo rechazado, qué hacer con eso; si no, reintenta. Es una pregunta encima: no toca lo que esté escrito en la ventana. */
+function pdVer(op){
+  pdSincroniza(); // 1.58.10: otra pestaña pudo resolverlo
+  var m = PD.l.filter(function(x){ return x.falla && !pdEdita(x); }), x = op ? m.filter(function(y){ return y.op === op; })[0] : m[0];
+  if (op && !x) { toast('Eso ya se resolvió.'); pdSeguir(); return; }
+  if (!x) { if (PD.corte) { toast('Reintentando…'); pdReintentar(); } else if (PD.l.length) { toast('Se está guardando. Puedes seguir.'); pdSeguir(); } return; }
+  var sinFoto = !x.bor && pdFaltaFoto(x) && !x.img, ops = (x.bor ? ['Seguir escribiendo'] : [sinFoto ? 'Guardarlo sin la foto' : 'Reintentar'].concat(x.cam ? ['Corregir'] : [])).concat(['Copiar el texto', 'Quitar']);
+  var vale = function(){ if (PD.u !== pdUsuario()) return false; pdSincroniza(); if (PD.l.indexOf(x) >= 0 && x.falla) return true; toast(PD.l.indexOf(x) < 0 ? 'Eso ya se resolvió en otra pestaña.' : 'Se está guardando desde otra pestaña.', 'warn'); pdSeguir(); return false; };
+  return elegir(PD_NOM[x.t] + (x.bor ? ' a medio escribir' : ' sin guardar') + (m.length > 1 ? ' (hay ' + m.length + ')' : ''), '"' + x.txt + '". ' + x.falla + (x.duda ? ' Puede haber quedado guardado: revisa antes de escribirlo de nuevo.' : ''), ops).then(function(o){
+    if (!o || !vale()) return;
+    if (o === 'Corregir' || o === 'Seguir escribiendo') return pdCorregir(x);
+    if (o === 'Copiar el texto') { var mal = function(){ pedirDato('Copia el texto', '', { valor: x.txt, soloLeer: true }, 'Listo'); }; if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(x.txt).then(function(){ toast('Texto copiado.'); }, mal); else mal(); return; }
+    if (o === 'Quitar') return preguntar('¿Quitarlo?', 'Se pierde lo que escribiste.', { si: 'Sí, quitar', peligro: true }).then(function(si){ if (si && vale()) { pdSacar(x); pdPintar(); pdSeguir(); } });
+    if (sinFoto) x.foto = false;
+    x.falla = ''; x.n = 0; pdAnota(x); PD.corte = ''; pdPintar(); pdSeguir();
+  });
+}
+/** Vuelve a abrir su ventana con lo escrito. Su copia sigue anotada hasta que se guarde la corrección: recargar o salir no la pierde (1.58.10). */
+function pdCorregir(x){
+  if (hojaEstado() === 'si') { toast('Primero guarda o cierra lo que estás escribiendo.', 'warn'); return; }
+  if (x.id && !(S.inicio.recordatorios || []).some(function(r){ return r.id === x.id; })) { toast('Ese recordatorio ya no está pendiente. Copia el texto o quítalo.', 'warn'); return; }
+  var gs = GEN.s; if (x.tr) toast('Abriendo…');
+  var abre = x.t === 'nota' ? abrirNotaRapida() : x.t === 'recordatorio' ? abrirRecordatorio(x.id) : abrirTrabajo(x.tr), n = HOJA_N;
+  return Promise.resolve(abre).then(function(h){
+    // Solo en la ventana que se abrió para esto y si nadie ha escrito en ella: que el campo exista no basta.
+    if (gs !== GEN.s || HOJA_N !== (x.tr ? h : n) || hojaCambios().length || HE.foto) return;
+    pdSincroniza(); if (PD.l.indexOf(x) < 0 || !x.falla) { toast('Eso ya se resolvió en otra pestaña.', 'warn'); pdSeguir(); return; }
+    var ks = PD_CAMPOS[x.t].filter(function(k){ return x.cam[k] !== undefined; }), url = (x.p.datos && x.p.datos.foto_url) || '', cam = x.cam, rc = x.id && HE.rc ? (S.inicio.recordatorios || []).filter(function(r){ return r.id === x.id; })[0] : null, otro = !!rc && x.v !== rc.version;
+    if (otro) cam = rcJunta(rc, x.b, x.cam); // ronda 2: cambió desde que se escribió
+    SUG.pausa = true;
+    try { ks.forEach(function(k){ var el = $(k), v = cam[k]; if (!el || hojaVal(el) === v) return; if (el.type === 'checkbox') el.checked = v; else el.value = v; ['input', 'change'].forEach(function(n){ el.dispatchEvent(new Event(n, { bubbles: true })); }); }); } finally { SUG.pausa = false; }
+    if (x.img || url) { HE.foto = { img: x.img || '', url: url, p: Promise.resolve(true) }; fotoVer(x.img || ''); }
+    HE.corr = HE.corr || {}; HE.corr[x.t] = x; pdPintar(); $(PD_CLAVE[x.t]).focus();
+    toast(otro ? 'Este recordatorio cambió. Revísalo antes de guardar.' : x.duda ? 'Puede haber quedado guardado: revisa la lista antes de guardar de nuevo.' : pdFaltaFoto(x) && !x.img ? 'Vuelve a elegir la foto: no alcanzó a guardarse.' : x.bor ? 'Sigue donde quedaste y guarda.' : 'Corrígelo y guarda de nuevo.', 'warn');
+  }).catch(function(){});
+}
+/** Lo de ese trabajo (o los pendientes de su vehículo) que todavía no está en la planilla. */
+function pdEsDe(id){
+  var t = ((S.inicio && S.inicio.trabajos) || []).filter(function(y){ return y.trabajo.id === id; })[0], eq = t && t.equipo.id;
+  return function(x){ return x.tr === id || (!!eq && x.eq === eq); };
+}
+function pdDeTrabajo(id){ return PD.l.filter(pdEsDe(id)); }
+/** 1.58.10: lo de ese trabajo que está anotado en el equipo y esta pestaña no tiene: lo dejó otra, o espera que se achique su foto. */
+function pdAjenas(id){ return pdGuardadas().filter(pdEsDe(id)).filter(function(x){ return !PD.l.some(function(y){ return y.op === x.op; }); }); }
+/** El cierre se arma con lo que hay en la planilla: antes de abrirlo termina de guardarse lo de ese trabajo. */
+function pdAntesDeCerrar(id, btn){
+  var sigue = ventanaPedida(), t0 = Date.now(); if (btn) btn.disabled = true; toast('Termino de guardar lo de este trabajo y abro el cierre…', 'warn'); if (PD.corte) pdReintentar();
+  return (function espera(){
+    pdSincroniza(); var aj = pdAjenas(id);
+    // Lo de otra pestaña: se le da un momento; si no avanza o fue rechazado, se resuelve desde aquí.
+    if (aj.length && (Date.now() - t0 > PD_AJENA || aj.some(function(x){ return x.falla; }))) { pdTraer(); pdPintar(); pdSeguir(); aj = pdAjenas(id); }
+    var l = pdDeTrabajo(id), mal = l.some(function(x){ return x.falla; }) || !!PD.corte;
+    if ((l.length || aj.length) && !mal && PD.u === pdUsuario()) return new Promise(function(ok){ setTimeout(ok, 100); }).then(espera);
+    if (btn) btn.disabled = false; if (!sigue()) return;
+    if (!l.length && !aj.length) return abrirCierreTrabajo(id, btn);
+    var c = l.length + aj.length; return avisar('Falta guardar algo de este trabajo', (c > 1 ? 'Hay ' + c + ' anotaciones' : 'Hay 1 anotación') + ' que todavía no está en la planilla y el cierre no la vería. ' + (l.some(pdEdita) ? 'Guarda lo que estás corrigiendo y vuelve a cerrar. Si ya no va, sal de esta ventana y quítalo abajo a la izquierda.' : 'Tócala abajo a la izquierda, resuélvela y vuelve a cerrar.'));
+  })();
+}
+window.addEventListener('online', pdReintentar);
+document.addEventListener('visibilitychange', function(){ if (aLaVista()) pdReintentar(); });
+window.addEventListener('beforeunload', function(e){ if (Object.keys(PD.prep).length || Object.keys(PD.otras).some(function(u){ return PD.otras[u].some(function(x){ return !x.per || (x.img && pdFaltaFoto(x)); }); }) || PD.l.some(function(x){ return pdEdita(x) || (!x.falla && !PD.corte) || !x.per || (x.img && pdFaltaFoto(x)); })) { e.preventDefault(); e.returnValue = ''; } });
 /** Una llegada: lectura, qué pidió, daños y fotos. mas = se le pueden agregar fotos. */
 function ingresoHtml(g, mas){
   FO_VISTO[g.id] = g;
@@ -16468,7 +16751,7 @@ document.addEventListener('click', function(ev){
   var el = ev.target.closest('[data-act]'); if (!el) return;
   var a = el.getAttribute('data-act'), id = el.getAttribute('data-id');
   if (copiaDetiene(el) || fichaOtra(el) || trabajoSale(el, a)) return; // 1.58 · ronda 5
-  if (a === 'tab'){ FORM_N++; S.volverEq = null; S.tab = el.getAttribute('data-tab'); vistaCerrar('clientes'); vistaCerrar('listar'); renderTabs(); render(); } // 1.17.1 (R3-2)
+  if (a === 'tab'){ FORM_N++; S.volverEq = null; S.tab = el.getAttribute('data-tab'); vistaCerrar('clientes'); vistaCerrar('listar'); renderTabs(); render(); if (PD.viejo && (S.tab === 'trabajos' || S.tab === 'vehiculos')) cargar().catch(function(){}); /* 1.58.8 */ } // 1.17.1 (R3-2)
   else if (a === 'trabajo') { S.volverEq = null; abrirTrabajo(id); }
   else if (a === 'trabajo-f') abrirTrabajo(id);
   else if (a === 'np-ficha') pedirPresupuestoFicha();
@@ -16487,7 +16770,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'nr-abrir') abrirNotaRapida();
   else if (a === 'nr-cancelar') { if (NR.rec) { try { NR.rec.stop(); } catch (e) {} } cerrarHoja(); }
   else if (a === 'nr-dictar') dictarNota(el);
-  else if (a === 'nr-enviar') enviarNota(el);
+  else if (a === 'nr-enviar') enviarNota();
   else if (a === 'pl-abrir') abrirPendientesLote();
   else if (a === 'nov-ps') revisarYConfirmar(id, el.getAttribute('data-r'));
   else if (a === 'nov-visto') call('respuesta_estado', { id: id, estado: 'Revisada', op_id: opId() }).then(function(){ toast('Marcada como vista. El presupuesto no cambia.'); porHacer(true); }).catch(function(){});
@@ -16741,6 +17024,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'ig-denuevo') preguntar('Empezar de nuevo', 'Se borra lo que escribiste y las fotos que sacaste para este ingreso.', { si: 'Sí, borrar', peligro: true }).then(function(si){ if (si) abrirIngreso(id, null, null, true); });
   else if (a === 'ig-quitar') { IG.fotos.splice(Number(el.getAttribute('data-i')), 1); igFotosPintar(); igPintar(); }
   else if (a === 'ig-guardar') guardarIngreso();
+  else if (a === 'pd-ver') pdVer(el.getAttribute('data-op')); // 1.58.8
   else if (a === 'fo-reintentar') foReintentar();
   else if (a === 'fo-quitar') preguntar('Quitar las fotos sin subir', 'Se pierden las fotos de este ingreso que no se alcanzaron a subir. Las ya guardadas quedan.', { si: 'Sí, quitarlas', peligro: true }).then(function(si){ if (si) { FO.l = FO.l.filter(function(x){ return x.ing !== id || !x.falla; }); foPintar(); } });
   else if (a === 'sv-abrir') abrirServicios();
