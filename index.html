@@ -6956,6 +6956,7 @@ function paqueteForma_(pq) {
   }
   // 1.58.5: a qué paquete anterior reemplaza (nombre de su archivo). Solo sirve para avisar y ofrecer descartarlo: no cambia lo que se guarda.
   if (pq.reemplaza !== undefined && (!(typeof pq.reemplaza === 'string' || Array.isArray(pq.reemplaza)) || [].concat(pq.reemplaza).length > PAQUETE_MAX_REEMPLAZA || [].concat(pq.reemplaza).some(function (x) { return typeof x !== 'string' || !x.trim() || x.length > 200; }))) fail_('PAQUETE', '"reemplaza" debe ser el nombre del archivo anterior (ej. "PQ 2026-10-22 KFDG29.json") o una lista de hasta ' + PAQUETE_MAX_REEMPLAZA + '.');
+  if (pq.completo !== undefined) paqueteCompletoForma_(pq.completo); // 1.61
   if (ops.length > PAQUETE_MAX_OPS) fail_('PAQUETE', 'Demasiadas operaciones (' + ops.length + '). Máximo ' + PAQUETE_MAX_OPS + ': divide el paquete.');
   var refs = {};
   ops.forEach(function (o, i) {
@@ -7344,8 +7345,8 @@ function paqueteHuella_(pq) {
   try { return 'sha256:' + sha256hex_(t); } catch (e) { return 'h:' + hashTxt_(t); }
 }
 
-/** 1.58.5: huella de lo que trae, sin "reemplaza" (que no cambia lo que se guarda). */
-function paqueteHuellaBase_(pq) { var c = {}; Object.keys(pq).forEach(function (k) { if (k !== 'reemplaza') c[k] = pq[k]; }); return paqueteHuella_(c); }
+/** 1.58.5: huella de lo que trae, sin "reemplaza" (que no cambia lo que se guarda). 1.61: tampoco "completo": el mismo paquete, con o sin eso, se aplica una sola vez. */
+function paqueteHuellaBase_(pq) { var c = {}; Object.keys(pq).forEach(function (k) { if (k !== 'reemplaza' && k !== 'completo') c[k] = pq[k]; }); return paqueteHuella_(c); }
 /** ¿Ese registro de PAQUETES es de este mismo contenido? p0 = como llegó, pq = con las decisiones. Los de antes de 1.58.5 guardaban la de pq. */
 function paqueteMismo_(p0, pq) {
   var h = {}; [paqueteHuellaBase_(p0), paqueteHuella_(p0), paqueteHuella_(pq)].forEach(function (k) { h[k] = true; });
@@ -7440,6 +7441,7 @@ function paqueteValidar_(ctx, p) {
     out.imagenes = paqueteImagenes_(c, pq, null);
     out.faltan = paqueteFaltan_(out.resultados);
     out.vistas = paqueteVistas_(ctx, pq, out.resultados);
+    if (pq.completo !== undefined) out.completo = paqueteCompletoVer_(c, pq, out.resultados); // 1.61: al final, porque sigue escribiendo en la prueba
   } catch (e) {
     if (!(e && e.name === 'AppError')) throw e;
     out.valido = false;
@@ -7781,7 +7783,8 @@ function paqueteSinRegistrar_(ctx, pq, otros) {
     if (!im || activeRows_(ctx, 'CAPTURAS').some(function (r) { return !isEmpty_(im.archivo_id) && r.archivo_id === im.archivo_id; })) return;
     sin.push({ n: 0, tabla: 'CAPTURAS', que: 'otro', etiqueta: segCorto_('Imagen: ' + (im.descripcion || im.archivo_id || ''), 160) });
   });
-  return { sin: sin, ya: ya, cola: cola ? cola.filas : [] };
+  var pedia = completoDecisiones_(ctx, pq); // 1.61 ronda 2
+  return { sin: sin.concat(pedia.sin), ya: ya.concat(pedia.ya), cola: cola ? cola.filas : [] };
 }
 
 /* ───────── 1.30: paquete de agenda (solo crear recordatorios) que se aplica solo ─────────
@@ -7793,6 +7796,7 @@ var AGENDA_CAMPOS = ['tipo', 'texto', 'cuando', 'duracion_min', 'responsable_id'
 function paqueteAgendaMotivo_(pq, ahora) {
   if (!pq || typeof pq !== 'object' || Array.isArray(pq)) return 'no es un paquete';
   if (pq.capturas && pq.capturas.length) return 'trae capturas';
+  if (pq.completo !== undefined) return 'trae plata para aceptar de una vez';
   if (pq.imagenes && pq.imagenes.length) return 'trae imágenes';
   var ops = pq.operaciones;
   if (!Array.isArray(ops) || !ops.length) return 'sin operaciones';
@@ -7824,8 +7828,217 @@ function paqueteYaAplicado_(ctx, pq, reg) {
     l.push({ n: l.length + 1, ref: o.ref || '', tabla: m[2], accion: o.accion || 'crear', resultado: m[4], id: r ? r.id : '', codigo: m[3], etiqueta: m[5] || '', avisos: [] });
   });
   var cuenta = function (q) { return l.filter(function (x) { return x.resultado === q; }).length; };
-  return { data: { id: reg.id, codigo: reg.codigo, resultados: l, nuevos: cuenta('Nuevo'), modificados: cuenta('Modificado'), por_revisar: Object.keys(cola).length, capturas: rows_(ctx, 'CAPTURAS').filter(function (x) { return x.paquete_id === reg.id; }).map(function (x) { return x.codigo; }) }, warnings: [], duplicate: true };
+  return { data: { id: reg.id, codigo: reg.codigo, resultados: l, nuevos: cuenta('Nuevo'), modificados: cuenta('Modificado'), por_revisar: Object.keys(cola).length, completo: paqueteCompletoLee_(reg.notas), capturas: rows_(ctx, 'CAPTURAS').filter(function (x) { return x.paquete_id === reg.id; }).map(function (x) { return x.codigo; }) }, warnings: [], duplicate: true };
 }
+
+/* ───────── 1.61: el paquete completo, una sola aprobación ─────────
+ * pq.completo = { cliente: 'C-…' o '@ref', saldo: en cuánto queda el cliente, acepta: [{ codigo, cambios }], elimina: [{ codigo, motivo }] }.
+ * acepta y elimina son cobros o pagos que YA esperan en "Plata por revisar": hay que pedirlos, no basta con nombrarlos en una operación. Los que el paquete crea o corrige se aceptan solos.
+ * La persona ve en la vista previa todo lo que va a quedar y lo aprueba una vez. Usa las mismas reglas de "Plata por revisar" (plataAceptar_, plataEliminar_).
+ * Tiene que cuadrar al peso. Si algo no calza no se adivina: la vista previa dice por qué y el paquete sigue el camino de siempre (la plata queda por revisar).
+ * Ronda 2: hay una sola lista de lo que se mueve (completoMueve_), sacada de lo que quedó escrito en la prueba y no de lo que el paquete dice: con ella se revisa de quién es,
+ * se arma lo que la persona ve y se arma la firma. Así, algo que se guarda por otro camino (un pago ya registrado que va a un cobro ya registrado) no queda sin mirar.
+ * Al aplicar se hace todo de nuevo y se compara la firma: si algo cambió desde la vista previa, no se guarda nada. */
+var COMPLETO_MUEVE = ['CONCEPTOS', 'PAGOS', 'IMPUTACIONES', 'DOC_VENTA', 'DOC_CONCEPTOS'], COMPLETO_MAX = 20, COMPLETO_CAMBIOS = { CONCEPTOS: ['monto_cliente', 'iva', 'descripcion', 'factura'], PAGOS: ['monto', 'fecha', 'medio'] };
+function completoNo_(m) { fail_('COMPLETO_NO_CUADRA', m); }
+function paqueteCompletoForma_(q) {
+  var mal = function (m) { fail_('PAQUETE', '"completo": ' + m); }, vistos = {};
+  if (!q || typeof q !== 'object' || Array.isArray(q)) mal('debe ser un objeto con cliente y saldo.');
+  Object.keys(q).forEach(function (k) { if (['cliente', 'saldo', 'acepta', 'elimina'].indexOf(k) < 0) mal('campo desconocido "' + k + '" (se aceptan: cliente, saldo, acepta, elimina).'); });
+  if (typeof q.cliente !== 'string' || !/^(C-\d{4,}|@[A-Za-z][A-Za-z0-9_]{0,40})$/.test(q.cliente)) mal('"cliente" debe ser un código C-… o la @ref del cliente.');
+  if (typeof q.saldo !== 'number' || !(q.saldo >= 0) || Math.floor(q.saldo) !== q.saldo) mal('"saldo" debe ser lo que queda debiendo el cliente, en pesos enteros (0 si queda al día).');
+  ['acepta', 'elimina'].forEach(function (k) {
+    if (q[k] === undefined) return; if (!Array.isArray(q[k]) || q[k].length > COMPLETO_MAX) mal('"' + k + '" debe ser una lista de hasta ' + COMPLETO_MAX + '.');
+    q[k].forEach(function (x) {
+      if (!x || typeof x !== 'object' || Array.isArray(x) || typeof x.codigo !== 'string' || !/^(CO|MV)-\d{4,}$/.test(x.codigo)) mal('cada "' + k + '" lleva "codigo" (CO-… o MV-…).');
+      if (vistos[x.codigo]) mal(x.codigo + ' está repetido.'); vistos[x.codigo] = true;
+      Object.keys(x).forEach(function (y) { if (y !== 'codigo' && y !== (k === 'acepta' ? 'cambios' : 'motivo')) mal(x.codigo + ': campo desconocido "' + y + '".'); });
+      if (k === 'elimina') { if (typeof x.motivo !== 'string' || x.motivo.trim().length < 4) mal(x.codigo + ': falta "motivo".'); return; }
+      if (x.cambios === undefined) return; if (!x.cambios || typeof x.cambios !== 'object' || Array.isArray(x.cambios)) mal(x.codigo + ': "cambios" debe ser un objeto.');
+      var puede = COMPLETO_CAMBIOS[x.codigo.slice(0, 2) === 'MV' ? 'PAGOS' : 'CONCEPTOS'];
+      Object.keys(x.cambios).forEach(function (y) { if (puede.indexOf(y) < 0) mal(x.codigo + ': no se puede cambiar "' + y + '" (se aceptan: ' + puede.join(', ') + ').'); });
+    });
+  });
+}
+/** Toda la plata que cambió en esta transacción, una vez cada fila: { t, id, r: cómo queda, a: cómo estaba en la base (null = nueva) }. */
+function completoMueve_(ctx) {
+  var vistos = {}, l = []; ctx.store.log.forEach(function (e) {
+    var k = e.table + '|' + e.id; if (COMPLETO_MUEVE.indexOf(e.table) < 0 || vistos[k]) return; vistos[k] = true;
+    l.push({ t: e.table, id: e.id, r: getRow_(ctx, e.table, e.id), a: ctx.store.base.get(e.table, e.id) || null });
+  });
+  return l;
+}
+/** De qué clientes es una fila: lo que dice ella y lo que dicen el pago, el cobro o el documento que une. */
+function completoDuenos_(ctx, t, r) {
+  var l = [r.cliente_id], de = function (tabla, id) { var x = getRow_(ctx, tabla, id); if (x) l.push(x.cliente_id); };
+  if (t === 'IMPUTACIONES') de('PAGOS', r.pago_id); if (t === 'DOC_CONCEPTOS') de('DOC_VENTA', r.documento_id); if (t === 'IMPUTACIONES' || t === 'DOC_CONCEPTOS') de('CONCEPTOS', r.concepto_id);
+  return l.filter(function (x) { return !isEmpty_(x); });
+}
+function completoDoc_(d) { return d.tipo + (d.folio ? ' ' + d.folio : ''); }
+/** Una fila de la lista, en palabras. */
+function completoNombra_(ctx, t, r, nuevas) {
+  if (PLATA_TABLAS.indexOf(t) >= 0) return completoNombre_(t, r, nuevas); if (t === 'DOC_VENTA') return 'La ' + completoDoc_(r).toLowerCase();
+  var co = getRow_(ctx, 'CONCEPTOS', r.concepto_id), que = co ? completoNombre_('CONCEPTOS', co, nuevas).replace(/^El /, 'el ') : 'un cobro';
+  return t === 'IMPUTACIONES' ? 'La asignación de $' + numTexto_(r.monto) + ' a ' + que : 'Lo facturado de ' + que;
+}
+/** Un reparto como se muestra: de qué pago sale, a qué cobro va, de qué trabajo y vehículo es. */
+function completoReparto_(ctx, pg, co, monto, nuevas) {
+  var t = isEmpty_(co.trabajo_id) ? null : getRow_(ctx, 'TRABAJOS', co.trabajo_id), e = cobroEquipo_(ctx, co), cod = function (r) { return nuevas[r.id] ? '' : r.codigo; };
+  return { pago: cod(pg), pago_texto: completoTexto_('PAGOS', pg), cobro: cod(co), texto: completoTexto_('CONCEPTOS', co), donde: [t ? [cod(t), segCorto_(t.descripcion, 60)].filter(Boolean).join(' ') : '', e ? e.nombre_corto : ''].filter(Boolean).join(' · '), monto: Number(monto) };
+}
+/** Los que se aceptan, mirados todos con su valor final. Uno que se corrigió ya no cuenta como "llegó junto y es otra cosa": eso se decidió con el valor de antes. Ronda 3: un pago nunca, aunque no se corrija. */
+function completoVista_(ctx, por) {
+  var v = Object.create(ctx), s = ctx.store; v.store = { list: function (t) { return s.list(t).map(function (r) { return por[r.id] || r; }); }, get: function (t, id) { return por[id] || s.get(t, id); } }; return v;
+}
+function completoNuevas_(resultados) { var o = {}; resultados.forEach(function (x) { if (x.resultado === 'Nuevo') o[x.id] = '#' + x.n; }); return o; }
+function completoCliente_(ctx, q, resultados) {
+  var cl = q.cliente.charAt(0) === '@' ? resultados.filter(function (x) { return x.tabla === 'CLIENTES' && x.ref === q.cliente.slice(1); })[0] : null;
+  return cl ? getRow_(ctx, 'CLIENTES', cl.id) : activeRows_(ctx, 'CLIENTES').filter(function (x) { return x.codigo === q.cliente; })[0];
+}
+/** Acepta y elimina todo, y revisa que cuadre. Escribe en ctx: en la vista previa es una prueba que se bota; al aplicar, si falla, no se guarda nada. */
+function paqueteCompleto_(ctx, pq, resultados, op) {
+  var q = pq.completo, nuevas = completoNuevas_(resultados), pide = {}, dice = {}, set = [], ya = {}, n = 0, nom = function (id) { return nuevas[id] || id || ''; }, pesos = function (v) { return '$' + numTexto_(v); };
+  var cli = completoCliente_(ctx, q, resultados);
+  if (!cli) completoNo_('No se encuentra al cliente ' + q.cliente + '.');
+  var suma = function (t, r, cam, mod) { if (ya[r.id]) { if (mod) set.forEach(function (y) { if (y.id === r.id) y.mod = true; }); return; } ya[r.id] = true; if (r.cliente_id !== cli.id) completoNo_(completoNombre_(t, r, nuevas) + ' es de otro cliente.'); set.push({ t: t, id: r.id, cam: cam || {}, mod: mod }); };
+  // Ronda 2: todo lo que se movió, también lo que no pasa por la cola, tiene que ser de este cliente: antes y después.
+  var duenos = function () {
+    completoMueve_(ctx).forEach(function (m) {
+      if (completoDuenos_(ctx, m.t, m.r).concat(m.a ? completoDuenos_(ctx, m.t, m.a) : []).some(function (c) { return c !== cli.id; })) completoNo_(completoNombra_(ctx, m.t, m.r, nuevas) + ' es de otro cliente. Un paquete completo es de un solo cliente: lo del otro va en un paquete aparte.');
+    });
+  };
+  var espera = function (x) {
+    var t = x.codigo.slice(0, 2) === 'MV' ? 'PAGOS' : 'CONCEPTOS', r = rows_(ctx, t).filter(function (y) { return y.codigo === x.codigo && !nuevas[y.id]; })[0];
+    if (!r) completoNo_('No existe ' + x.codigo + '.'); if (!plataPend_(t, r)) completoNo_(x.codigo + ' ya no está en "Plata por revisar".'); return { t: t, r: r };
+  };
+  (q.acepta || []).forEach(function (x) { var y = espera(x); pide[y.r.id] = true; suma(y.t, y.r, x.cambios); });
+  var fuera = (q.elimina || []).map(function (x) { var y = espera(x); if (y.r.cliente_id !== cli.id) completoNo_(x.codigo + ' es de otro cliente.'); return { t: y.t, id: y.r.id, v: y.r.version, codigo: x.codigo, motivo: x.motivo.trim() }; });
+  resultados.forEach(function (x) {
+    if (PLATA_TABLAS.indexOf(x.tabla) < 0) return; var r = getRow_(ctx, x.tabla, x.id), o = pq.operaciones[x.n - 1] || {}, d = (o.accion === 'editar' ? o.cambios : o.datos) || {};
+    if (x.tabla === 'PAGOS' && x.resultado !== 'Existente' && d.confirmado !== undefined && dice[r.id] !== 'no') dice[r.id] = d.confirmado === true ? 'si' : 'no'; // lo que dice el paquete: la cola deja todos en false
+    if (fuera.some(function (y) { return y.id === r.id; })) completoNo_(r.codigo + ' se usa en el paquete y también se pide eliminar.');
+    if (plataPend_(x.tabla, r) && (x.resultado === 'Nuevo' || x.resultado === 'Modificado')) suma(x.tabla, r, null, !nuevas[r.id]); // ronda 2: nombrarlo, o "corregirlo" sin cambiar nada, no es pedir que se acepte
+  });
+  duenos();
+  set.forEach(function (y) {
+    if (y.t === 'PAGOS' && (dice[y.id] === 'no' || (!dice[y.id] && !pide[y.id]))) completoNo_(completoNombre_(y.t, getRow_(ctx, y.t, y.id), nuevas) + ' no viene confirmado: el paquete tiene que decir "confirmado": true. Si la plata todavía no llega, no se acepta.');
+  });
+  // Lo que se elimina va primero: libera el tiempo y los pagos que tenía tomados.
+  var salen = fuera.map(function (y) {
+    var r = getRow_(ctx, y.t, y.id), o = { codigo: y.codigo, tabla: y.t, texto: completoTexto_(y.t, r), monto: completoMonto_(y.t, r), motivo: y.motivo }, res;
+    try { res = plataEliminar_(ctx, { tabla: y.t, id: y.id, version: r.version, motivo: y.motivo, op_id: op + '#c' + (++n) }); } finally { ctx._plata = false; }
+    var av = (res.warnings || []).filter(function (w) { return w.code !== 'SESIONES_LIBERADAS'; }).map(function (w) { return w.message; }); if (av.length) o.aviso = av.join(' '); return o;
+  });
+  // Antes de aceptar: qué se cobra de verdad y que nada se parezca a algo que ya está.
+  var dentro = {}, codigos = [], por = {}; set.forEach(function (y) { var r = Object.assign({}, getRow_(ctx, y.t, y.id), y.cam); if (y.t === 'PAGOS' || y.mod || ['monto', 'monto_cliente', 'fecha', 'descripcion'].some(function (k) { return k in y.cam; })) r.plata = ''; dentro[r.codigo] = por[r.id] = r; codigos.push(r.codigo); });
+  var final = completoVista_(ctx, por);
+  set.forEach(function (y) {
+    var r = Object.assign({}, getRow_(ctx, y.t, y.id), y.cam), que = completoNombre_(y.t, r, nuevas); y.pago = y.t === 'PAGOS';
+    if (!y.pago) {
+      if ((plataLee_(r).era || 'Confirmado') !== 'Confirmado') completoNo_(que + ' viene solo cotizado: todavía no se cobra.');
+      if (isEmpty_(r.monto_cliente)) completoNo_(que + ' no tiene monto.');
+      if (r.iva !== 'Incluido' && r.iva !== 'Exento') completoNo_(que + ' tiene el IVA "' + (r.iva || 'sin decir') + '". Para cuadrar al peso tiene que venir con el IVA incluido o exento.');
+    }
+    plataParecidos_(final, y.t, por[y.id]).forEach(function (z) {
+      var o = dentro[z.codigo], k = y.pago ? 'monto' : 'monto_cliente';
+      if (o && Number(o[k]) !== Number(r[k])) return; // los dos se aprueban aquí y son montos distintos
+      completoNo_(que + ' se parece a ' + (o ? 'otro de este mismo paquete' : z.codigo + (z.por_revisar ? ', que sigue por revisar' : ', que ya está registrado')) + ' (' + z.motivo + ').');
+    });
+  });
+  // Ronda 3: un pago ya confirmado que se corrige no pasa por la cola, pero también puede quedar igual a otro.
+  completoMueve_(ctx).forEach(function (m) {
+    if (m.t !== 'PAGOS' || !m.a || por[m.id] || m.r.anulado === true || m.r.confirmado !== true || Number(m.a.monto) === Number(m.r.monto)) return;
+    var z = pagosIguales_(final, m.r.cliente_id, m.r.monto).filter(function (x) { return x.id !== m.id; })[0];
+    if (z) completoNo_('El pago ' + m.r.codigo + ', con el monto corregido, se parece a ' + (nuevas[z.id] ? 'otro de este mismo paquete' : z.codigo) + ' (mismo cliente y mismo monto).');
+  });
+  var entran = set.sort(function (a, b) { return a.pago === b.pago ? 0 : a.pago ? 1 : -1; }).map(function (y) {
+    var r = getRow_(ctx, y.t, y.id), o = { codigo: nuevas[y.id] ? '' : r.codigo, tabla: y.t }, de = clone_(r), res; if (nuevas[y.id]) o.n = Number(nuevas[y.id].slice(1));
+    try { res = plataAceptar_(ctx, { tabla: y.t, id: y.id, version: r.version, destino: plataDestino_(ctx, y.t, r), cambios: y.cam, confirmar: codigos, op_id: op + '#c' + (++n) }); } finally { ctx._plata = false; }
+    var malo = (res.warnings || []).filter(function (w) { return /^REPARTO_/.test(w.code); })[0], f = getRow_(ctx, y.t, y.id); if (malo) completoNo_(malo.message);
+    if (y.pago && res.data.sin_asignar > 0) completoNo_('Del pago de ' + pesos(f.monto) + ' quedan ' + pesos(res.data.sin_asignar) + ' sin asignar a un cobro.');
+    o.texto = completoTexto_(y.t, f); o.monto = completoMonto_(y.t, f); if (!y.pago) o.iva = f.iva;
+    o.cambios = COMPLETO_CAMBIOS[y.t].filter(function (k) { return k in y.cam && String(f[k]) !== String(de[k]); }).map(function (k) { var col = colMap_(y.t)[k]; return { k: k, de: paqueteLeer_(ctx, col, de[k], {}), a: paqueteLeer_(ctx, col, f[k], {}) }; });
+    return o;
+  });
+  // Lo que el paquete mandó asignar tiene que haber quedado asignado, también en un pago que ya estaba registrado.
+  resultados.forEach(function (x) { if (x.resultado === 'En espera' && plataReservado_(ctx, getRow_(ctx, 'PAGOS', x.id)) > 0) completoNo_('Un pago quedó esperando a otro cobro que no se acepta en este paquete.'); });
+  var docs = {}; resultados.forEach(function (x) { if (x.tabla === 'DOC_VENTA' && x.resultado !== 'Existente') docs[x.id] = true; if (x.tabla === 'DOC_CONCEPTOS') docs[getRow_(ctx, 'DOC_CONCEPTOS', x.id).documento_id] = true; });
+  // Ronda 3: si una línea se saca de una boleta o factura, la de origen también tiene que seguir cuadrando.
+  completoMueve_(ctx).forEach(function (m) { var d = m.t === 'DOC_CONCEPTOS' && m.a ? getRow_(ctx, 'DOC_VENTA', m.a.documento_id) : null; if (d && d.anulado !== true && d.estado !== 'Anulado') docs[d.id] = true; });
+  var papeles = Object.keys(docs).map(function (id) {
+    var d = getRow_(ctx, 'DOC_VENTA', id), que = 'La ' + String(d.tipo).toLowerCase() + (d.folio ? ' ' + d.folio : ''), lleva = sumBy_(activeRows_(ctx, 'DOC_CONCEPTOS').filter(function (x) { return x.documento_id === id; }), 'monto');
+    if (d.tipo !== 'Factura' && d.tipo !== 'Boleta') completoNo_('Un documento "' + d.tipo + '" se revisa aparte.');
+    if (d.cliente_id !== cli.id) completoNo_(que + ' es de otro cliente.');
+    if (isEmpty_(d.total) || Number(d.total) !== lleva) completoNo_(que + ' dice ' + (isEmpty_(d.total) ? 'que no tiene total' : pesos(d.total)) + ' y sus cobros suman ' + pesos(lleva) + '.');
+    if (!isEmpty_(d.neto) && !isEmpty_(d.iva) && Number(d.neto) + Number(d.iva) !== Number(d.total)) completoNo_(que + ': el neto más el IVA no da el total.');
+    return { tipo: d.tipo, folio: d.folio || '', total: Number(d.total), estado: d.estado };
+  });
+  // Ronda 2: otra vez sobre todo lo que se movió, ya aceptado.
+  duenos(); var mueve = completoMueve_(ctx), tocados = {}, reparte = [];
+  var alDia = function (pg) { if (pg && pg.anulado !== true && (!isIsoDate_(String(pg.fecha)) || String(pg.fecha) > today_(ctx))) completoNo_(completoNombre_('PAGOS', pg, nuevas) + ' tiene una fecha futura o que no es válida (' + (isEmpty_(pg.fecha) ? 'sin fecha' : contabDMA_(pg.fecha)) + '): todavía no se puede dar por recibido.'); };
+  mueve.forEach(function (m) {
+    if (m.t === 'PAGOS') alDia(m.r); if (m.t === 'CONCEPTOS') tocados[m.id] = true; if (m.t === 'DOC_CONCEPTOS') tocados[m.r.concepto_id] = true; if (m.t !== 'IMPUTACIONES' || m.r.anulado === true) return;
+    var pg = getRow_(ctx, 'PAGOS', m.r.pago_id), co = getRow_(ctx, 'CONCEPTOS', m.r.concepto_id); alDia(pg);
+    if (co.etapa !== 'Confirmado') completoNo_('El pago ' + (nuevas[pg.id] ? 'de ' + pesos(pg.monto) : pg.codigo) + ' va a ' + (nuevas[co.id] ? '"' + segCorto_(co.descripcion, 60) + '"' : co.codigo) + ', que está ' + (co.etapa === 'Cotizado' ? 'solo cotizado' : String(co.etapa).toLowerCase()) + ': eso es un anticipo y se aprueba aparte.');
+    tocados[co.id] = true; reparte.push(completoReparto_(ctx, pg, co, m.r.monto, nuevas));
+  });
+  activeRows_(ctx, 'DOC_CONCEPTOS').forEach(function (x) { if (docs[x.documento_id]) tocados[x.concepto_id] = true; });
+  var ce = vistaControlEconomico_(ctx, { cliente_id: cli.id }).data, T = ce.totales; if (ce.estado !== 'OK') completoNo_('El control económico del cliente no cuadra: ' + (ce.errores[0] || 'hay cobros sin monto (' + T.montos_desconocidos.join(', ') + ')') + '.');
+  ce.conceptos.forEach(function (c) { var hay = c.cuenta_como_venta ? c.monto || 0 : 0; if (tocados[c.concepto_id] && c.documentado > hay) completoNo_('Lo facturado supera lo cobrado: ' + completoNombre_('CONCEPTOS', getRow_(ctx, 'CONCEPTOS', c.concepto_id), nuevas).replace(/^El /, 'el ') + ' suma ' + pesos(c.documentado) + ' en boletas o facturas y se cobran ' + pesos(hay) + '.'); });
+  // Ronda 3: el control económico suma lo anotado. Con "Más IVA" o sin saber, el cliente debe otra cosa: ni el saldo ni el pago serían ciertos.
+  ce.conceptos.forEach(function (c) {
+    if (!c.cuenta_como_venta || !(tocados[c.concepto_id] || c.por_cubrir > 0)) return; var r = getRow_(ctx, 'CONCEPTOS', c.concepto_id); if (r.iva === 'Incluido' || r.iva === 'Exento') return;
+    completoNo_(completoNombre_('CONCEPTOS', r, nuevas) + (nuevas[r.id] ? '' : ' (' + segCorto_(r.descripcion, 60) + ')') + ', ya registrado en ' + pesos(c.monto) + ', tiene el IVA "' + (r.iva || 'sin decir') + '": no se sabe cuánto debe de verdad el cliente. Primero hay que dejarlo con su precio final, con IVA incluido o exento.');
+  });
+  if (T.saldo_por_cobrar !== q.saldo) completoNo_('El cliente quedaría debiendo ' + pesos(T.saldo_por_cobrar) + ' y el paquete dice ' + pesos(q.saldo) + '.');
+  var quedan = plataPendientes_(ctx).filter(function (x) { return x.r.cliente_id === cli.id; }).map(function (x) { return x.r.codigo; });
+  // Ronda 2: la firma. De cada cosa que se mueve, qué es y en qué versión estaba, con las dos puntas de cada reparto. Una fila nueva no tiene un id que se repita al aplicar: va por su contenido.
+  var punta = function (t, id) { var a = ctx.store.base.get(t, id); return [a ? id : nom(id), a ? a.version : 0]; }, sitio = function (id) { return punta('CONCEPTOS', id).concat(plataLugar_(ctx, getRow_(ctx, 'CONCEPTOS', id)).map(function (v) { return typeof v === 'string' ? nom(v) : v; })); };
+  var firma = [nom(cli.id), mueve.map(function (m) {
+    return [m.t, m.a ? m.id : nuevas[m.id] || '', m.a ? m.a.version : 0, m.r.anulado === true].concat(m.t === 'IMPUTACIONES' ? [Number(m.r.monto), punta('PAGOS', m.r.pago_id), sitio(m.r.concepto_id)] : m.t === 'DOC_CONCEPTOS' ? [Number(m.r.monto), punta('DOC_VENTA', m.r.documento_id), sitio(m.r.concepto_id)] : m.t === 'CONCEPTOS' ? sitio(m.id) : []);
+  })];
+  var o = { listo: true, cliente: cli.nombre, saldo: T.saldo_por_cobrar, cobrado: T.cobrado_confirmado, pagado: T.pagado_confirmado, a_favor: T.pago_sin_imputar, acepta: entran, elimina: salen, reparte: reparte, documentos: papeles, quedan: quedan };
+  firma.push(o); o.firma = hashTxt_(stableJson_(firma)); return o; // y todo lo que la persona ve
+}
+function completoTexto_(t, r) { return t === 'PAGOS' ? 'Pago del ' + contabDMA_(r.fecha) + (r.medio ? ' · ' + r.medio : '') : segCorto_(r.descripcion, 80); }
+function completoMonto_(t, r) { var v = t === 'PAGOS' ? r.monto : r.monto_cliente; return isEmpty_(v) ? null : Number(v); }
+/** Cómo nombrar uno: lo nuevo todavía no tiene código definitivo. */
+function completoNombre_(t, r, nuevas) { return (t === 'PAGOS' ? 'El pago' : 'El cobro') + ' ' + (nuevas[r.id] ? t === 'PAGOS' ? 'de $' + numTexto_(r.monto) : '"' + segCorto_(r.descripcion, 60) + '"' : r.codigo); }
+/**
+ * Ronda 2: lo que un paquete completo pedía aceptar (con sus correcciones) o eliminar, comparado con lo que hay hoy. Al descartarlo se muestra lo que no quedó igual.
+ * No va en la huella del paquete: con o sin "completo" es el mismo paquete y no se aplica dos veces.
+ */
+function completoDecisiones_(ctx, pq) {
+  var q = (pq && pq.completo) || {}, o = { sin: [], ya: [] };
+  ['acepta', 'elimina'].forEach(function (k) { (Array.isArray(q[k]) ? q[k] : []).forEach(function (x) {
+    var t = String(x.codigo).slice(0, 2) === 'MV' ? 'PAGOS' : 'CONCEPTOS', cols = colMap_(t), r = rows_(ctx, t).filter(function (y) { return y.codigo === x.codigo; })[0], pide = k === 'acepta' ? 'Pedía aceptarlo' : 'Pedía eliminarlo (' + segCorto_(x.motivo, 120) + ')';
+    if (!r) { o.sin.push({ n: 0, tabla: t, que: 'dinero', codigo: x.codigo, etiqueta: '', nota: pide + ', pero no existe.' }); return; }
+    var fuera = r.anulado === true || r.etapa === 'Anulado' || plataEliminada_(t, r), pend = plataPend_(t, r), c = getRow_(ctx, 'CLIENTES', r.cliente_id), et = paqueteEtiqueta_(t, r) || completoTexto_(t, r);
+    var dif = Object.keys(x.cambios || {}).filter(function (y) { return cols[y] && !paqueteMismoValor_(t, cols[y], y, r[y], x.cambios[y]); }).map(function (y) { return { k: y, de: paqueteLeer_(ctx, cols[y], r[y], {}), a: paqueteLeer_(ctx, cols[y], x.cambios[y], {}) }; });
+    if (k === 'acepta' ? !fuera && !pend && !dif.length : fuera) { o.ya.push({ tabla: t, codigo: r.codigo, etiqueta: et }); return; }
+    var y = { n: 0, tabla: t, que: 'dinero', codigo: r.codigo, etiqueta: et, nota: pide + (fuera ? ', pero está eliminado.' : pend ? ' y sigue por revisar.' : k === 'acepta' ? ' con otros datos.' : ', pero está registrado.'), quien: c ? c.nombre : '' }; if (dif.length) y.cambios = dif; o.sin.push(y);
+  }); });
+  return o;
+}
+/** En la vista previa: si cuadra, los resultados dicen cómo va a quedar todo; si no, por qué no se puede de una vez. */
+function paqueteCompletoVer_(ctx, pq, resultados) {
+  var o; try { o = paqueteCompleto_(ctx, pq, resultados, 'previa'); } catch (e) { if (!(e && e.name === 'AppError')) throw e; return { listo: false, motivo: e.message }; }
+  resultados.forEach(function (x) {
+    if (x.resultado === 'En espera') { x.directo = true; return; } if (!x.cola || plataPend_(x.tabla, getRow_(ctx, x.tabla, x.id))) return; delete x.cola; x.directo = true;
+    (x.campos || []).forEach(function (y) { if (y.k === 'etapa') y.v = 'Confirmado'; if (y.k === 'confirmado') y.v = 'Sí'; });
+    if (x.suma) { if (x.tabla === 'PAGOS') x.suma.confirmado = true; else x.suma.etapa = 'Confirmado'; }
+  });
+  return o;
+}
+function paqueteCompletoHacer_(ctx, pq, resultados, op, firma) {
+  if (pq.completo === undefined) fail_('PAQUETE', 'Este paquete no viene como completo.');
+  var o; try { o = paqueteCompleto_(ctx, pq, resultados, op); } catch (e) { if (e && e.name === 'AppError') fail_('COMPLETO_CAMBIO', 'Ya no se puede guardar todo de una vez. ' + e.message + ' No se guardó nada.'); throw e; }
+  if (o.firma !== firma) fail_('COMPLETO_CAMBIO', 'La plata de este cliente cambió después de que lo revisaste. No se guardó nada: míralo de nuevo.');
+  resultados.forEach(function (x) { if (x.cola && !plataPend_(x.tabla, getRow_(ctx, x.tabla, x.id))) delete x.cola; }); return o;
+}
+/** Queda en las notas del paquete; de ahí se lee si se perdió la respuesta. */
+function paqueteCompletoTxt_(o) { return 'Paquete completo, aceptado de una vez: ' + o.cliente + ' queda debiendo $' + numTexto_(o.saldo) + '.' + (o.elimina.length ? ' Se eliminó de "Plata por revisar": ' + o.elimina.map(function (x) { return x.codigo; }).join(', ') + '.' : ''); }
+function paqueteCompletoLee_(notas) { var m = /Paquete completo, aceptado de una vez: (.*) queda debiendo \$([\d.]+)\./.exec(String(notas || '')); return m ? { cliente: m[1], saldo: Number(m[2].replace(/\./g, '')) } : undefined; }
 
 /** Aplica el paquete: todo junto o nada (la transacción la abre handle_). */
 function paqueteAplicar_(ctx, p) {
@@ -7850,6 +8063,8 @@ function paqueteAplicar_(ctx, p) {
   if (previo) fail_('YA_PROCESADO', (previo.archivo_id && previo.archivo_id === String(p.archivo_id) ? 'Este archivo' : 'Este mismo paquete') + ' ya se aplicó como ' + previo.codigo + '.', { codigo: previo.codigo, archivo_id: previo.archivo_id || '' });
   var re = paqueteReemplazado_(ctx, ctx._archivoPq);
   if (re && p.reemplazado !== re.codigo) fail_('YA_REEMPLAZADO', 'Este paquete ya fue reemplazado por otro que se aplicó como ' + re.codigo + '. Si igual quieres aplicarlo, confírmalo en la vista previa.', { codigo: re.codigo });
+  // Ronda 3: un paquete completo se guarda entero o no se guarda. Sin la firma de lo que se vio (no cuadra, o una página anterior) no hay nada que guardar.
+  if (pq.completo !== undefined && isEmpty_(p.completo)) fail_('COMPLETO_NO_CUADRA', 'Este paquete se guarda todo de una vez o no se guarda. No se guardó nada: cierra y abre la app, y revísalo de nuevo.');
   var vistas = p.vistas && typeof p.vistas === 'object' && !Array.isArray(p.vistas) ? p.vistas : {};
   paqueteVistasAlDia_(ctx, pq, vistas, p.op_id);
   var capturas = paqueteCapturas_(ctx, pq);
@@ -7862,6 +8077,7 @@ function paqueteAplicar_(ctx, p) {
     fail_('DECISION_REQUERIDA', 'Falta confirmar en la vista previa: ' + faltan.map(function (x) { return 'operación ' + x.n + ' (' + txt[x.requiere] + ')'; }).join(', ') + '.', { faltan: faltan });
   }
   paqueteVistasMismas_(ctx, pq, r.resultados, vistas);
+  var comp = isEmpty_(p.completo) ? null : paqueteCompletoHacer_(ctx, pq, r.resultados, p.op_id, String(p.completo)); // 1.61
   var decTxt = Object.keys(D.dec).map(function (k) { return k + ' → ' + D.dec[k]; }).join('; ');
   var nuevos = r.resultados.filter(function (x) { return x.resultado === 'Nuevo'; }).length;
   var modificados = r.resultados.filter(function (x) { return x.resultado === 'Modificado'; }).length, suyos = {}; r.resultados.forEach(function (x) { if (x.cola && (x.resultado === 'Nuevo' || x.resultado === 'Modificado')) suyos[x.id] = true; }); var enCola = Object.keys(suyos).length; // por fila, como en paqueteYaAplicado_
@@ -7871,7 +8087,7 @@ function paqueteAplicar_(ctx, p) {
     archivo_id: isEmpty_(p.archivo_id) ? '' : String(p.archivo_id), huella: paqueteHuellaBase_(p.paquete), huella_final: huella, reemplaza: paqueteReemplaza_(p.paquete).join('\n'),
     fuente: String(pq.fuente).slice(0, 500), autor_ia: String(pq.autor_ia || '').slice(0, 100), operaciones: pq.operaciones.length,
     resumen: resumen, dudas: [].concat(pq.dudas || []).join('\n'), texto_original: tt.texto,
-    notas: (p.automatico === true ? 'APLICADO AUTOMÁTICO (agenda IA, solo recordatorios). ' : '') + 'Aplicado por ' + ctx.user.correo + '. ' + nuevos + ' registro(s) nuevo(s)' + (modificados ? ', ' + modificados + ' corregido(s)' : '') + (enCola ? ', ' + enCola + ' por aceptar en Plata por revisar' : '') + '.' + (decTxt ? ' Decisiones: ' + decTxt + '.' : '') + (tt.cortado ? ' Texto original cortado.' : '') + (p.archivo_id ? ' Archivo de la Bandeja EG: ' + p.archivo_id + '.' : '')
+    notas: (p.automatico === true ? 'APLICADO AUTOMÁTICO (agenda IA, solo recordatorios). ' : '') + 'Aplicado por ' + ctx.user.correo + '. ' + nuevos + ' registro(s) nuevo(s)' + (modificados ? ', ' + modificados + ' corregido(s)' : '') + (enCola ? ', ' + enCola + ' por aceptar en Plata por revisar' : '') + '.' + (comp ? ' ' + paqueteCompletoTxt_(comp) : '') + (decTxt ? ' Decisiones: ' + decTxt + '.' : '') + (tt.cortado ? ' Texto original cortado.' : '') + (p.archivo_id ? ' Archivo de la Bandeja EG: ' + p.archivo_id + '.' : '')
   }, { opId: opPq });
   var avisos = [];
   r.resultados.forEach(function (x) { (x.avisos || []).forEach(function (w) { avisos.push({ code: w.code, message: 'Op. ' + x.n + ' ' + x.tabla + ': ' + w.message }); }); });
@@ -7879,7 +8095,7 @@ function paqueteAplicar_(ctx, p) {
   capturas.forEach(function (cp) { if (cp.estado !== 'Procesada' || cp.paquete_id !== reg.id) sysUpdate_(ctx, 'CAPTURAS', cp.id, { estado: 'Procesada', paquete_id: reg.id }, 'Procesada con el paquete ' + reg.codigo); });
   // 1.39: imágenes de diagnóstico (u otras) guardadas por la IA: quedan como capturas Procesadas del trabajo.
   var imgs = paqueteImagenes_(ctx, pq, reg);
-  return { data: { id: reg.id, codigo: reg.codigo, resultados: r.resultados, nuevos: nuevos, modificados: modificados, por_revisar: enCola, capturas: capturas.map(function (x) { return x.codigo; }).concat(imgs.map(function (x) { return x.codigo; })) }, warnings: avisos };
+  return { data: { id: reg.id, codigo: reg.codigo, resultados: r.resultados, nuevos: nuevos, modificados: modificados, por_revisar: enCola, completo: comp ? { cliente: comp.cliente, saldo: comp.saldo } : undefined, capturas: capturas.map(function (x) { return x.codigo; }).concat(imgs.map(function (x) { return x.codigo; })) }, warnings: avisos };
 }
 
 /**
@@ -16696,11 +16912,12 @@ document.addEventListener('change', function(ev){ var id = ev.target.getAttribut
 
 /* Descartar: primero dice qué se perdería. DS es de la ventana abierta. */
 var DS = null, DS_MOTIVOS = ['Duplicado', 'Reemplazado por otro', 'Datos equivocados'], DS_QUE = [['dinero', 'Cobros, pagos y gastos'], ['km', 'Kilómetros y horas'], ['pendiente', 'Lo que queda por hacer'], ['otro', 'Lo demás']];
-function abrirDescarte(ids, motivo){
+/** completo (1.61) = código del paquete completo recién aceptado que reemplaza a estos: su plata no pasa a la cola. */
+function abrirDescarte(ids, motivo, completo){
   if (!ids.length) return; if (ids.length > BJ_MAX) { toast('Máximo ' + BJ_MAX + ' por vez: marcaste ' + ids.length + '.', 'err'); return; }
   var n = ids.length, nom = function(id){ return (bjDe(id) || (PQ.archivo && PQ.archivo.id === id ? PQ.archivo : {})).nombre || 'Paquete'; };
   var ks = ids.map(function(id){ var x = bjDe(id); return x && x.grupo ? x.grupo.clave : ''; }).filter(Boolean);
-  DS = { ids: ids.slice(), nombres: ids.map(nom), quedan: BJ.l.filter(function(x){ return ids.indexOf(x.id) < 0 && x.grupo && ks.indexOf(x.grupo.clave) >= 0; }).slice(0, 10).map(function(x){ return x.id; }), d: null, op: opId() };
+  DS = { ids: ids.slice(), nombres: ids.map(nom), quedan: BJ.l.filter(function(x){ return ids.indexOf(x.id) < 0 && x.grupo && ks.indexOf(x.grupo.clave) >= 0; }).slice(0, 10).map(function(x){ return x.id; }), d: null, op: opId(), completo: completo || '' };
   abrirHoja(n > 1 ? 'Descartar ' + n + ' paquetes' : 'Descartar paquete', '<div id="dsLista" data-libre></div>' +
     '<label class="f"><span>Motivo *' + (n > 1 ? ' (el mismo para todos)' : '') + '</span><input class="i" id="dsMotivo" maxlength="300" autocomplete="off" value="' + esc(motivo || '') + '" placeholder="Ej. duplicado o datos equivocados"></label>' +
     '<div class="chips" style="margin:0 0 14px">' + DS_MOTIVOS.map(function(m){ return '<button type="button" class="chip pgC" data-act="ds-motivo">' + m + '</button>'; }).join('') + '</div>' +
@@ -16714,7 +16931,7 @@ function dsComparar(){
   apiMira('bandeja_comparar', { archivos: yo.ids, quedan: yo.quedan }).then(function(r){
     if (DS !== yo || HOJA_N !== n || !$('dsLista')) return;
     if (r.ok) yo.d = r.data; else yo.error = (r.error && r.error.message) || 'Error';
-    $('dsLista').innerHTML = r.ok ? dsHtml(r.data) : '<div class="pqC duda"><b>No se pudo comparar</b><p>' + esc(yo.error) + ' No se sabe si estos paquetes traen algo que falte registrar.</p><p><button class="btn ghost" type="button" data-act="ds-comparar">Intentar de nuevo</button></p>' + dsCasilla('Descartar igual, sin comparar') + '</div>';
+    $('dsLista').innerHTML = r.ok ? dsHtml(r.data) : '<div class="pqC duda"><b>No se pudo comparar</b><p>' + esc(yo.error) + ' No se sabe si estos paquetes traen algo que falte registrar.' + (yo.completo ? ' Si traen cobros o pagos distintos, quedan en Plata por revisar.' : '') + '</p><p><button class="btn ghost" type="button" data-act="ds-comparar">Intentar de nuevo</button></p>' + dsCasilla('Descartar igual, sin comparar') + '</div>';
     dsBoton();
   });
 }
@@ -16739,13 +16956,13 @@ function dsHtml(d){
     else if (!solo.length) t += '<p>✓ ' + (otro.length ? 'Lo que falta registrar viene también en otro paquete por revisar.' : 'Todo lo que trae ya está registrado.') + '</p>';
     else t += '<p class="pqA"><b>⚠ Esto no está registrado (' + solo.length + '):</b></p>' + DS_QUE.map(function(q){ var l = solo.filter(function(y){ return y.que === q[0]; }); if (!l.length) return '';
       var c = '<h4>' + q[1] + '</h4>' + l.map(dsDato).join(''); return q[0] === 'otro' && l.length > 4 && l.length < solo.length ? '<details><summary>' + q[1] + ' (' + l.length + ')</summary>' + l.map(dsDato).join('') + '</details>' : c; }).join('');
-    if (va.length) t += '<p><b>💰 Queda en Plata por revisar (' + va.length + '):</b></p>' + va.map(dsDato).join('');
+    if (va.length) t += (DS.completo ? '<p><b>Trae esta plata distinta (' + va.length + '). No se guarda:</b> vale la del paquete que acabas de aceptar.</p>' : '<p><b>💰 Queda en Plata por revisar (' + va.length + '):</b></p>') + va.map(dsDato).join('');
     if (otro.length) t += '<details><summary>Viene también en otro paquete por revisar (' + otro.length + ')</summary>' + otro.map(function(y){ return '<p class="s">En ' + esc(y.en) + ':</p>' + dsDato(y); }).join('') + '</details>';
     if (x.ya.length) t += '<details><summary>Ya está registrado (' + x.ya.length + ')</summary><ul style="margin:0;padding-left:18px">' + x.ya.map(function(y){ return '<li>' + esc(pqMayus(pqCosa(y.tabla, 1)) + ' ' + y.codigo) + (y.etiqueta ? ' · ' + esc(y.etiqueta) : '') + '</li>'; }).join('') + '</ul></details>';
     return t + '</div>';
   }).join('');
   DS.faltan = faltan;
-  return h + (van ? '<div class="block">' + (van > 1 ? 'Esos ' + van + ' cobros o pagos no se pierden: quedan' : 'Ese cobro o pago no se pierde: queda') + ' en <b>Plata por revisar</b> hasta que ' + (van > 1 ? 'los aceptes o los elimines' : 'lo aceptes o lo elimines') + '.</div>' : '') +
+  return h + (van && !DS.completo ? '<div class="block">' + (van > 1 ? 'Esos ' + van + ' cobros o pagos no se pierden: quedan' : 'Ese cobro o pago no se pierde: queda') + ' en <b>Plata por revisar</b> hasta que ' + (van > 1 ? 'los aceptes o los elimines' : 'lo aceptes o lo elimines') + '.</div>' : '') +
     (noVan ? '<div class="block" style="border-color:var(--freno)"><b>' + (noVan > 1 ? noVan + (asig ? ' cobros, pagos o asignaciones no pueden' : ' cobros o pagos no pueden') : asig ? 'Una asignación de pago no puede' : 'Un cobro o pago no puede') + ' quedar en Plata por revisar.</b> Si descartas, ' + (noVan > 1 ? 'se pierden' : 'se pierde') + ' del registro.' + dsCasilla(noVan > 1 ? 'Sí, perder esa plata' : asig ? 'Sí, perder esa asignación' : 'Sí, perder ese cobro o pago', 'dsSinCola') + '</div>' : '') + (faltan ? '<div class="block" style="border-color:#E9C46A;background:#FFF6DD">Si descartas, ' + (faltan > 1 ? 'esos datos no quedan' : 'eso no queda') + ' en el registro.' + dsCasilla('Ya lo vi. Descartar igual') + '</div>' : '');
 }
 function dsBoton(){
@@ -16758,19 +16975,32 @@ function descartarPaquetes(btn){
   var yo = DS, m = $('dsMotivo').value.trim(); if (!yo) return;
   if (!m) { toast('Escribe el motivo antes de descartar.', 'err'); $('dsMotivo').focus(); return; }
   // 1.58.5: va la firma de lo que se vio. Si a un paquete le falta ahora algo distinto, el servidor no lo descarta y se vuelve a mostrar.
-  var g = hojaGuarda(btn), hechos = [], fallas = [], cola = 0, envio = { quedan: yo.quedan, motivo: m, op_id: yo.op, sin_cola: ctOn('dsSinCola') }, firmas = {}; btn.textContent = 'Descartando…';
+  var g = hojaGuarda(btn), hechos = [], fallas = [], cola = 0, envio = { quedan: yo.quedan, motivo: m, op_id: yo.op, sin_cola: ctOn('dsSinCola'), completo: yo.completo || undefined }, firmas = {}; btn.textContent = 'Descartando…';
   if (yo.d) yo.d.forEach(function(x){ firmas[x.id] = x.firma || ''; }); else envio.sin_comparar = true;
   var paso = function(i){ return i >= yo.ids.length ? null : call('bandeja_descartar', Object.assign({ archivos: yo.ids.slice(i, i + 5), firmas: firmas }, envio)).then(function(r){ cola += r.data.cola || 0; hechos = hechos.concat(r.data.hechos || []); fallas = fallas.concat(r.data.fallas || []); return paso(i + 5); }); };
   var fin = function(){
     hechos.forEach(function(id){ delete BJ.sel[id]; }); if (PQ.archivo && hechos.indexOf(PQ.archivo.id) >= 0) PQ = { texto:'', paquete:null, op:null, archivo:null };
     BJ.l = BJ.l.filter(function(x){ return hechos.indexOf(x.id) < 0; }); if (cola) porHacer(true);
     var otra = fallas.filter(function(x){ return x.code === 'DESCARTE_CAMBIO' || x.code === 'PLATA_SIN_COLA'; }).map(function(x){ return x.id; }); if (otra.length && hechos.length) contarBandeja();
-    if (!g.sigue()) { if (hechos.length) contarBandeja(); } else if (otra.length) abrirDescarte(otra, m); else abrirPaquete(true);
+    if (!g.sigue()) { if (hechos.length) contarBandeja(); } else if (otra.length) abrirDescarte(otra, m, yo.completo); else abrirPaquete(true);
   };
   g.fin(Promise.resolve(paso(0)).then(function(){
     if (hechos.length) toast((hechos.length > 1 ? hechos.length + ' paquetes descartados.' : 'Paquete descartado.') + (cola ? ' ' + cola + (cola > 1 ? ' cobros o pagos quedaron' : ' cobro o pago quedó') + ' en Plata por revisar.' : '')); fin();
     if (fallas.length) avisar(fallas.length > 1 ? fallas.length + ' no se descartaron' : 'Uno no se descartó', fallas.map(function(x){ return (x.nombre || 'Archivo') + ': ' + x.mensaje; }).join('\n\n'));
   }, function(e){ if (hechos.length) contarBandeja(); if (g.sigue()) { btn.disabled = false; dsBoton(); } throw e; }));
+}
+/** 1.61: después de un paquete completo, los que reemplaza se descartan solos si todo lo que traen ya quedó registrado. Si no, se muestra qué traen distinto. */
+function descartarReemplazados(ids, motivo, completo){
+  var n = HOJA_N, op = opId(), ver = function(){ if (HOJA_N === n) abrirDescarte(ids, motivo, completo); else toast('Falta descartar ' + (ids.length > 1 ? 'los paquetes reemplazados' : 'el paquete reemplazado') + ': está en Datos → Cargar desde IA.', '', 8000); };
+  if (ids.length > 5) { ver(); return Promise.resolve(); }
+  return apiMira('bandeja_comparar', { archivos: ids, quedan: [] }).then(function(r){
+    if (!r.ok || r.data.length !== ids.length || r.data.some(function(x){ return x.error || x.aplicado || x.fuera || x.sin.length; })) { ver(); return; }
+    var firmas = {}; r.data.forEach(function(x){ firmas[x.id] = x.firma || ''; });
+    return call('bandeja_descartar', { archivos: ids, quedan: [], firmas: firmas, motivo: motivo, op_id: op, completo: completo }).then(function(q){
+      var h = q.data.hechos || []; BJ.l = BJ.l.filter(function(x){ return h.indexOf(x.id) < 0; }); contarBandeja();
+      if ((q.data.fallas || []).length) { ids = q.data.fallas.map(function(x){ return x.id; }); ver(); } else toast(h.length > 1 ? h.length + ' paquetes anteriores descartados: todo lo que traían ya está registrado.' : 'Paquete anterior descartado: todo lo que traía ya está registrado.');
+    }, ver);
+  });
 }
 function abrirDescartados(){
   abrirHoja('Paquetes descartados', '<div id="bjDesc" class="block">Buscando…</div><button class="btn ghost" type="button" data-act="pq-abrir">Volver a la Bandeja</button>', null, true); var n = HOJA_N;
@@ -16884,7 +17114,7 @@ function pqTarjeta(x, com){
   // Si arriba se dijo "Cliente: tal" y este no lo lleva, se dice aquí.
   var falta = x.campos ? Object.keys(com).filter(function(k){ return k !== 'equipo_id' && !c.some(function(y){ return y.k === k; }) && ((CONTRACT.tables[x.tabla] || {}).columns || []).some(function(z){ return z.k === k && !z.calc; }); }).map(function(k){ return { k: k, v: 'Sin anotar' }; }) : [];
   var resto = c.filter(function(y){ return y.k !== t.k && y !== monto && !(com[y.k] && com[y.k].ref === y.ref); }), menor = resto.filter(function(y){ return y.auto || PQ_MENOR.test(y.k); });
-  var chip = x.resultado === 'Modificado' ? '<span class="chip warn">Corrige · ' + esc(x.codigo) + '</span>' : x.resultado === 'Existente' ? '<span class="chip">Ya existe · ' + esc(x.codigo) + '</span>' : x.resultado === 'En espera' ? '<span class="chip">Se hace al aceptar</span>' : '<span class="chip ok">Nuevo</span>';
+  var chip = x.resultado === 'Modificado' ? '<span class="chip warn">Corrige · ' + esc(x.codigo) + '</span>' : x.resultado === 'Existente' ? '<span class="chip">Ya existe · ' + esc(x.codigo) + '</span>' : x.resultado === 'En espera' ? x.directo ? '<span class="chip ok">Queda asignado</span>' : '<span class="chip">Se hace al aceptar</span>' : '<span class="chip ok">Nuevo</span>';
   if (x.cola) chip += ' <span class="chip warn">Queda por aceptar</span>'; // 1.58.5
   chip += ({ duplicado: ' <span class="chip warn">Puede que ya exista</span>', lista: ' <span class="chip warn">Nueva opción de lista</span>', aproximado: ' <span class="chip warn">Cobro en trabajo con fecha aproximada</span>' })[x.requiere] || '';
   return '<div class="pqC' + (x.requiere ? ' duda' : '') + '"><div class="s">' + esc(pqMayus(pqCosa(x.tabla, 1))) + '</div><div class="pqT"><b>' + esc(t.v) + '</b>' + (monto ? '<b>' + esc(monto.v) + '</b>' : '') + '</div><div class="chips">' + chip + '</div>' +
@@ -16929,16 +17159,41 @@ function pqResumen(d){
   var mod = r.filter(function(x){ return x.resultado === 'Modificado'; }), pr = mod.filter(function(x){ return x.propio; }).length, c = mod.length - pr, o = pqOtros(r), cp = (d.capturas || []).length, im = (d.imagenes || []).length;
   if (c) li.push('<b>Se corrige' + (c > 1 ? 'n ' + c + ' registros que ya existían' : ' 1 registro que ya existía') + '</b>: más abajo está el antes y el después');
   if (pr) li.push('Se corrige' + (pr > 1 ? 'n ' + pr + ' registros' : ' 1 registro') + ' que este mismo paquete crea: lo de arriba ya es el valor final'); // ronda 4
-  var esp = r.filter(function(x){ return x.resultado === 'En espera'; }).length; if (esp) li.push('El pago se asigna al cobro cuando aceptes los dos'); // 1.58.5
+  var esp = r.filter(function(x){ return x.resultado === 'En espera' && !x.directo; }).length; if (esp) li.push('El pago se asigna al cobro cuando aceptes los dos'); // 1.58.5
   var cc = mod.filter(function(x){ return x.cola && !x.propio; }).length; if (cc) li.push((cc > 1 ? cc + ' de lo que se corrige quedan' : 'Un cobro o pago que se corrige queda') + ' en <b>Plata por revisar</b>');
   if (o) li.push('Además cambia solo: ' + esc(o));
   if (im) li.push('Se guarda' + (im > 1 ? 'n ' + im + ' imágenes' : ' 1 imagen'));
   if (cp) li.push(cp > 1 ? cp + ' capturas quedan como procesadas' : '1 captura queda como procesada');
   return li;
 }
+/** 1.61 ronda 3: no cuadra: no se guarda nada. Dice por qué y deja copiarlo para la IA. */
+function pqNoCuadra(q){
+  return '<div class="block" id="pqNoCuadra" style="border-color:#E9C46A;background:#FFF6DD"><h3>⚠️ No cuadra: no se puede guardar</h3><p style="margin:0">' + esc(q.motivo) + '</p><p style="margin:8px 0 12px"><b>No se guardó nada.</b> Copia el motivo y pégalo en el chat de la IA para que lo corrija.</p><button class="btn go" type="button" data-act="pq-motivo" id="pqMotivo">Copiar el motivo para la IA</button></div>';
+}
+function pqNoOk(d){ return !!(d && d.valido && d.completo && !d.completo.listo); }
+function pqMotivoTxt(){
+  var n = PQ.archivo ? PQ.archivo.nombre : '';
+  return 'El paquete completo' + (n ? ' "' + n + '"' : '') + ' no se guardó en EG Registro porque no cuadra: ' + PQ.vista.completo.motivo + ' Corrígelo y ' + (n ? 'déjalo de nuevo, completo, en la Bandeja EG, con "reemplaza": "' + n + '"' : 'entrégalo de nuevo, completo') + '. Si te falta un dato, pregúntame antes. Si los datos están bien y es un caso que se aprueba por partes (dos pagos del mismo monto, un anticipo), mándalo sin "completo".';
+}
+/** 1.61: cómo queda la cuenta si se acepta un paquete completo, o por qué no se puede de una vez. */
+function pqCompletoOk(d){ return !!(d && d.valido && d.completo && d.completo.listo); }
+function pqCompleto(d, boton){
+  var q = d.completo; if (!d.valido || !q) return '';
+  if (!q.listo) return pqNoCuadra(q);
+  var plata = function(x){ return '<div class="pqT" style="font-size:16px"><span>' + (x.tabla === 'PAGOS' ? '↓ ' : '') + esc(x.texto) + (x.codigo ? ' <span class="s">' + esc(x.codigo) + '</span>' : '') + '</span><b>' + (x.monto === null ? 'Sin monto' : pesos(x.monto)) + '</b></div>'; };
+  var lista = function(t, l){ return l.length ? '<h4 style="margin:12px 0 4px">' + t + '</h4>' + l.join('') : ''; }, de = function(t){ return q.acepta.filter(function(x){ return x.tabla === t; }).map(function(x){ return plata(x) + pqFilas(x.cambios || []); }); };
+  var ant = PQ.archivo ? bjAnteriores(bjDe(PQ.archivo.id)) : [];
+  return '<div class="block" id="pqCompleto" style="border:2px solid var(--ok)"><h3>Queda todo listo con un toque</h3><p style="margin:0">' + esc(q.cliente) + ' queda debiendo</p><div style="font-size:30px;font-weight:800">' + pesos(q.saldo) + '</div><p class="s" style="margin:0">Cobrado ' + pesos(q.cobrado) + ' · Pagado ' + pesos(q.pagado) + (q.a_favor > 0 ? ' · <b>A favor, sin asignar: ' + pesos(q.a_favor) + '</b>' : '') + '</p>' +
+    lista('Cobros que se aceptan', de('CONCEPTOS')) + lista('Pagos que se aceptan', de('PAGOS')) +
+    lista('A dónde va cada pago', (q.reparte || []).map(function(x){ return '<div class="pqT" style="font-size:16px;margin-bottom:8px"><span>' + esc(x.pago_texto) + (x.pago ? ' <span class="s">' + esc(x.pago) + '</span>' : '') + ' → <b>' + esc(x.texto) + '</b>' + (x.cobro ? ' <span class="s">' + esc(x.cobro) + '</span>' : '') + (x.donde ? '<br><span class="s">' + esc(x.donde) + '</span>' : '') + '</span><b>' + pesos(x.monto) + '</b></div>'; })) +
+    lista('Boleta o factura', q.documentos.map(function(x){ return '<div class="pqT" style="font-size:16px"><span>' + esc(x.tipo + (x.folio ? ' ' + x.folio : '')) + ' <span class="s">' + esc(x.estado) + '</span></span><b>' + pesos(x.total) + '</b></div>'; })) +
+    lista('Se elimina de Plata por revisar', q.elimina.map(function(x){ return plata(x) + '<div class="s">' + esc(x.motivo) + '</div>' + (x.aviso ? '<p class="pqA">⚠ ' + esc(x.aviso) + '</p>' : ''); })) +
+    (ant.length ? lista('Después se descarta' + (ant.length > 1 ? 'n' : ''), ant.map(function(id){ return '<div>' + esc((bjDe(id) || {}).nombre || 'Paquete anterior') + '</div>'; })) : '') +
+    (q.quedan.length ? '<p class="pqA">⚠ De este cliente sigue' + (q.quedan.length > 1 ? 'n' : '') + ' por revisar, sin sumar al saldo: ' + esc(q.quedan.join(', ')) + '.</p>' : '') + (boton ? '<button class="btn go big" type="button" data-act="pq-aplicar" id="pqAplicar" style="margin-top:14px">Aplicar</button>' : '') + '</div>';
+}
 function pqVista(d){
   var r = d.resultados, decide = r.filter(function(x){ return x.requiere || (x.decision && x.decision !== 'nuevo' && x.decision !== 'ok'); }), nuevos = r.filter(function(x){ return (x.resultado === 'Nuevo' || x.resultado === 'En espera') && decide.indexOf(x) < 0; });
-  var igual = r.filter(function(x){ return x.resultado === 'Existente' || x.resultado === 'Sin cambios'; }), com = pqComunes(r), li = pqResumen(d), amarillo = 'style="border-color:#E9C46A;background:#FFF6DD"', h = '';
+  var igual = r.filter(function(x){ return (x.resultado === 'Existente' || x.resultado === 'Sin cambios') && !x.directo; }), com = pqComunes(r), li = pqResumen(d), amarillo = 'style="border-color:#E9C46A;background:#FFF6DD"', h = '';
   if (PQ.archivo) h += bjAvisos(bjDe(PQ.archivo.id)).map(function(t){ return '<div class="block" ' + amarillo + '>⚠ ' + esc(t) + '</div>'; }).join(''); // 1.58.5
   if (d.reemplazado) h += '<div class="block" style="border-color:var(--freno)"><h3>⚠️ Este paquete ya fue reemplazado</h3><p style="margin:0">Otro que lo reemplaza ya se aplicó como <b>' + esc(d.reemplazado) + '</b>. Si aplicas también este, puede quedar repetido.</p><label class="f inline" style="gap:8px;margin:12px 0 0"><input type="checkbox" id="pqReem"> Aplicarlo igual</label></div>'; // 1.58.5
   if (!d.valido) { var q = (d.error.details || {}).tabla; h += '<div class="block" style="border-color:var(--freno)"><h3 style="color:var(--freno)">No se puede aplicar</h3>' + (q ? '<p style="margin:0 0 4px"><b>El problema está en: ' + esc(pqCosa(q, 1)) + '</b></p>' : '') + '<p style="margin:0">' + esc(d.error.message) + '</p><p class="s" style="margin:8px 0 0;color:var(--acero)">No se guardó nada. Pídele a la IA que corrija eso y vuelve a revisar el paquete.</p></div>'; }
@@ -16946,7 +17201,19 @@ function pqVista(d){
   var corr = cam.filter(function(x){ return ((PQ.vistas || {})[String(x.n)] || {}).usa === undefined; });
   if (cam.length) h += '<div class="block" id="pqCambio" ' + amarillo + '><h3>⚠️ Cambió mientras lo revisabas</h3>' + (PQ.nada ? '<p style="margin:0">No se guardó nada.</p>' : '') + (corr.length ? '<p style="margin:6px 0 0">Después de que lo viste, se modificó ' + corr.map(function(x){ return '<b>' + esc(pqCosa(x.tabla, 1) + ' ' + x.codigo) + '</b>'; }).join(', ') + '. Mira de nuevo el antes y el después, y confírmalo si sigue estando bien.</p>' : '') +
     cam.filter(function(x){ return corr.indexOf(x) < 0; }).map(function(x){ var c = '<b>' + esc(pqCosa(x.tabla, 1)) + '</b>'; return '<p style="margin:6px 0 0">' + (x.resultado === 'Nuevo' ? 'Antes decía que ya existía (' + c + '), pero ese registro cambió y ya no calza. <b>Si aceptas, se crea otro: ' + esc(x.etiqueta) + '.</b> Si es el mismo, no aceptes: quedaría repetido.' : 'Ahora ya existe: ' + c + ' <b>' + esc(x.codigo) + '</b> ' + esc(x.etiqueta) + '. Se usa ese y no se crea otro.') + '</p>'; }).join('') + '</div>';
-  h += '<div class="block"><h3>' + (d.valido ? 'Si aceptas, va a pasar esto' : 'Lo que se alcanzó a revisar') + '</h3>' + (li.length ? '<ul class="pqR">' + li.map(function(x){ return '<li>' + x + '.</li>'; }).join('') + '</ul>' : '<p style="margin:0">' + (d.valido ? 'No cambia nada: todo esto ya estaba registrado.' : 'Nada todavía.') + '</p>') +
+  // 1.61: el botón va en el cuadro solo si más abajo no hay nada que mirar antes.
+  var nc = pqNoOk(d), arriba = pqCompletoOk(d) && !d.reemplazado && !decide.length && !cam.length && !(d.dudas || []).length && !(PQ.archivo && bjAvisos(bjDe(PQ.archivo.id)).length) && !r.some(function(x){ return (x.distinto || []).length || pqAvisos(x).length; });
+  h += pqCompleto(d, arriba);
+  if (pqCompletoOk(d)) { // ronda 2: las decisiones de "completo" también son cosas que pasan
+    var ace = d.completo.acepta.filter(function(x){ return x.codigo; }).length, eli = d.completo.elimina.length;
+    if (ace) li.push('Se acepta' + (ace > 1 ? 'n ' + ace + ' cobros o pagos que esperaban' : ' 1 cobro o pago que esperaba') + ' en Plata por revisar');
+    if (eli) li.push('Se elimina' + (eli > 1 ? 'n ' + eli + ' cobros o pagos' : ' 1 cobro o pago') + ' de Plata por revisar');
+  }
+  // Ronda 3: si no cuadra no pasa nada de esto. Solo se puede decir que algo es un registro que ya existe, y revisar de nuevo.
+  if (nc) {
+    decide = decide.filter(function(x){ return x.requiere === 'duplicado' || (x.decision && x.decision !== 'nuevo' && x.decision !== 'ok'); });
+    nuevos = r.filter(function(x){ return decide.indexOf(x) < 0 && igual.indexOf(x) < 0; }).map(function(x){ var y = Object.assign({}, x); y.cola = y.requiere = undefined; if (y.resultado === 'En espera') y.resultado = 'Nuevo'; return y; });
+  } else h += '<div class="block"><h3>' + (d.valido ? 'Si aceptas, va a pasar esto' : 'Lo que se alcanzó a revisar') + '</h3>' + (li.length ? '<ul class="pqR">' + li.map(function(x){ return '<li>' + x + '.</li>'; }).join('') + '</ul>' : '<p style="margin:0">' + (d.valido ? 'No cambia nada: todo esto ya estaba registrado.' : 'Nada todavía.') + '</p>') +
     (igual.length ? '<p style="margin:10px 0 0"><b>Ya existe' + (igual.length > 1 ? 'n' : '') + ' y no se cambia' + (igual.length > 1 ? 'n' : '') + ':</b> ' + igual.map(function(x){ return esc(x.etiqueta + ' (' + pqCosa(x.tabla, 1) + ' ' + x.codigo + ')'); }).join(', ') + '.</p>' : '') +
     (Object.keys(com).length ? '<div style="border-top:1px solid var(--linea);margin-top:10px;padding-top:10px"><div class="s">Lo nuevo queda en:</div>' + pqFilas(Object.keys(com).map(function(k){ return com[k]; })) + '</div>' : '') +
     '<p class="s" style="margin:10px 0 0">' + (d.autor_ia ? 'Armado por ' + esc(d.autor_ia) + '. ' : '') + 'Sale de: ' + esc(d.fuente) + '</p></div>';
@@ -16954,11 +17221,13 @@ function pqVista(d){
   if (dif.length) h += '<div class="block" ' + amarillo + '><h3>La IA trae algo distinto a lo que ya tienes</h3><p style="margin:0 0 6px">Se deja lo que ya está. Si lo de la IA es lo correcto, cámbialo después en la app.</p>' + dif.map(function(x){
     return '<div style="margin-top:8px"><b>' + esc(x.etiqueta) + '</b>' + ((x.distinto || []).length ? '<ul style="margin:4px 0 0;padding-left:18px">' + x.distinto.map(function(y){ return '<li>' + esc(pqCampoNombre(y.k)) + ': tienes <b>' + esc(y.de) + '</b> y la IA dice ' + esc(y.a) + '</li>'; }).join('') + '</ul>' : '') + pqAvisos(x).map(function(w){ return '<div>' + esc(w.message) + '</div>'; }).join('') + '</div>'; }).join('') + '</div>';
   if (d.dudas && d.dudas.length) h += '<div class="block" ' + amarillo + '><h3>La IA no está segura de esto</h3><ul style="margin:0;padding-left:18px">' + d.dudas.map(function(x){ return '<li style="margin-bottom:6px">' + esc(x) + '</li>'; }).join('') + '</ul></div>';
-  if (decide.length) h += '<h3 class="pqG">Decide tú (' + decide.length + ')</h3><p class="s" style="margin:0 0 8px">Sin esto no se puede guardar.</p>' + decide.map(function(x){ return pqTarjeta(x, com); }).join('');
+  if (decide.length) h += (nc ? '<h3 class="pqG">¿Es uno que ya existe?</h3><p class="s" style="margin:0 0 8px">Si lo es, elígelo y revisa de nuevo: puede que así cuadre.</p>' : '<h3 class="pqG">Decide tú (' + decide.length + ')</h3><p class="s" style="margin:0 0 8px">Sin esto no se puede guardar.</p>') + decide.map(function(x){ return pqTarjeta(x, com); }).join('');
+  if (nc && nuevos.length) h += '<details class="block" id="pqTrae"><summary style="cursor:pointer">Ver qué trae el paquete (sin guardar)</summary>';
   PQ_GRUPOS.forEach(function(g, i){ var l = nuevos.filter(function(x){ return (PQ_COSA[x.tabla] || [0, 0, 6])[2] === i; }); if (l.length) h += '<h3 class="pqG">' + g + '</h3>' + l.map(function(x){ return pqTarjeta(x, com); }).join(''); });
-  if (d.imagenes && d.imagenes.length) h += '<h3 class="pqG">Imágenes</h3><div class="pqC"><p class="s" style="margin:0 0 6px">Quedan guardadas' + (d.imagenes[0].trabajo ? ' en el trabajo ' + esc(d.imagenes[0].trabajo) : '') + '. Al cerrar la cuenta pasan al Archivo EG del vehículo.</p><ul style="margin:0;padding-left:18px">' + d.imagenes.map(function(x){ return '<li>' + esc(x.tipo) + ' · ' + esc(x.descripcion || x.nombre) + ' <span class="s">(' + esc(x.captura) + (x.trabajo ? ' · ' + esc(x.trabajo) : x.cliente ? ' · ' + esc(x.cliente) : '') + ')</span>' + (x.titulo_conservado ? '<br><span class="s">Se conserva tu título "' + esc(x.titulo) + '"; esta descripción va a notas.</span>' : '') + '</li>'; }).join('') + '</ul></div>';
-  if (d.capturas && d.capturas.length) h += '<h3 class="pqG">Capturas de donde salió</h3><div class="pqC"><ul style="margin:0;padding-left:18px">' + d.capturas.map(function(x){ return '<li>' + esc([x.titulo || x.tipo, x.codigo].join(' · ')) + '</li>'; }).join('') + '</ul></div>';
-  h += '<div class="inline" style="flex-wrap:wrap;margin-top:12px">' + (d.valido ? '<button class="btn go" data-act="pq-aplicar" id="pqAplicar">Aplicar</button>' : '') + '<button class="btn ghost" data-act="pq-abrir">Volver sin guardar</button></div>';
+  if (nc && nuevos.length) h += '</details>';
+  if (!nc && d.imagenes && d.imagenes.length) h += '<h3 class="pqG">Imágenes</h3><div class="pqC"><p class="s" style="margin:0 0 6px">Quedan guardadas' + (d.imagenes[0].trabajo ? ' en el trabajo ' + esc(d.imagenes[0].trabajo) : '') + '. Al cerrar la cuenta pasan al Archivo EG del vehículo.</p><ul style="margin:0;padding-left:18px">' + d.imagenes.map(function(x){ return '<li>' + esc(x.tipo) + ' · ' + esc(x.descripcion || x.nombre) + ' <span class="s">(' + esc(x.captura) + (x.trabajo ? ' · ' + esc(x.trabajo) : x.cliente ? ' · ' + esc(x.cliente) : '') + ')</span>' + (x.titulo_conservado ? '<br><span class="s">Se conserva tu título "' + esc(x.titulo) + '"; esta descripción va a notas.</span>' : '') + '</li>'; }).join('') + '</ul></div>';
+  if (!nc && d.capturas && d.capturas.length) h += '<h3 class="pqG">Capturas de donde salió</h3><div class="pqC"><ul style="margin:0;padding-left:18px">' + d.capturas.map(function(x){ return '<li>' + esc([x.titulo || x.tipo, x.codigo].join(' · ')) + '</li>'; }).join('') + '</ul></div>';
+  h += '<div class="inline" style="flex-wrap:wrap;margin-top:12px">' + (d.valido && !arriba ? '<button class="btn go" data-act="pq-aplicar" id="pqAplicar"' + (nc ? ' hidden' : '') + '>Aplicar</button>' : '') + '<button class="btn ghost" data-act="pq-abrir">Volver sin guardar</button></div>';
   if (r.length || PQ.archivo) h += '<details class="block" style="margin-top:12px"><summary style="cursor:pointer">Detalle técnico</summary>' + (PQ.archivo ? '<p class="s">Archivo: ' + esc(PQ.archivo.nombre) + '</p>' : '') + '<ol class="s" style="padding-left:22px">' + r.map(function(x){ return '<li value="' + x.n + '">' + esc(x.tabla + ' · ' + x.accion + ' · ' + x.resultado + (x.resultado === 'Nuevo' ? '' : ' ' + x.codigo) + ' · ' + x.etiqueta) + (x.avisos || []).map(function(w){ return '<br>' + esc(w.message); }).join('') + '</li>'; }).join('') + '</ol></details>';
   if (PQ.archivo) h += '<div class="block" style="margin-top:12px"><p style="margin:0 0 10px">¿No corresponde? Antes de descartarlo, la app te muestra qué trae que no esté registrado.</p><button class="btn danger" type="button" data-act="pq-descartar">Descartar este paquete…</button></div>';
   return h;
@@ -16990,6 +17259,7 @@ function decisionPendiente(){
 function estadoAplicar(){
   var b = $('pqAplicar'); if (!b) return;
   var e = decisionPendiente();
+  if (pqNoOk(PQ.vista)) { b.hidden = !e.revisar; if (!e.revisar) { b.disabled = true; b.removeAttribute('data-revisar'); return; } } // ronda 3: no cuadra, no se guarda
   if (e.revisar) { b.disabled = false; b.textContent = 'Revisar de nuevo con mis decisiones'; b.setAttribute('data-revisar', '1'); return; }
   b.removeAttribute('data-revisar');
   if ($('pqReem') && !$('pqReem').checked) { b.disabled = true; b.textContent = 'Ya fue reemplazado: márcalo arriba'; return; }
@@ -17015,20 +17285,22 @@ document.addEventListener('input', function(ev){ if (ev.target.hasAttribute && e
 function aplicarPaquete(btn){
   if (!PQ.paquete && !PQ.archivo) return;
   if (btn.getAttribute('data-revisar')) return validarPaquete(btn, null, true);
+  if (pqNoOk(PQ.vista)) return toast('Este paquete no cuadra: no se puede guardar.', 'err');
   if (decisionPendiente().faltan) return toast('Falta decidir lo que está en "Decide tú".', 'err');
   // vistas (ronda 3): sobre qué registro y qué versión se revisó cada corrección. Si cambió, el servidor no guarda nada.
   var op = PQ.op, g = hojaGuarda(btn), envio = { op_id: op, huella: PQ.huella, decisiones: PQ.dec || {}, vistas: PQ.vistas || {} };
   if (PQ.archivo) envio.archivo_id = PQ.archivo.id; else envio.paquete = PQ.paquete;
   if (PQ.vista && PQ.vista.reemplazado && ctOn('pqReem')) envio.reemplazado = PQ.vista.reemplazado;
+  if (pqCompletoOk(PQ.vista)) envio.completo = PQ.vista.completo.firma; // 1.61: lo que se vio es lo que se guarda
   call('paquete_aplicar', envio).then(function(r){
-    toast('Paquete ' + r.data.codigo + ' aplicado: ' + r.data.nuevos + ' nuevo(s)' + (r.data.modificados ? ', ' + r.data.modificados + ' corregido(s)' : '') + '.' + (r.data.por_revisar ? ' ' + r.data.por_revisar + ' por aceptar en Plata por revisar.' : '') + (r.data.contextos && r.data.contextos.length ? ' Contexto IA actualizado en Drive.' : ''));
+    toast('Paquete ' + r.data.codigo + ' aplicado: ' + r.data.nuevos + ' nuevo(s)' + (r.data.modificados ? ', ' + r.data.modificados + ' corregido(s)' : '') + '.' + (r.data.por_revisar ? ' ' + r.data.por_revisar + ' por aceptar en Plata por revisar.' : '') + (r.data.completo ? ' ' + r.data.completo.cliente + ' queda debiendo ' + pesos(r.data.completo.saldo) + '.' : '') + (r.data.contextos && r.data.contextos.length ? ' Contexto IA actualizado en Drive.' : ''));
     // 1.58.5: si este reemplaza a otro que sigue por revisar, ofrece descartarlo (ya comparado con lo recién guardado).
     var x = PQ.op === op && PQ.archivo && g.sigue() ? bjDe(PQ.archivo.id) : null, ant = bjAnteriores(x);
     if (x) BJ.l = BJ.l.filter(function(y){ return y !== x; });
     if (PQ.op === op) PQ = { texto:'', paquete:null, op:null, archivo:null };
-    g.cerrar(); if (ant.length) abrirDescarte(ant, 'Reemplazado por ' + x.nombre); if (S.tab === 'datos') { cargarDatos(); contarBandeja(); } cargar().catch(function(){}); if (r.data.por_revisar) porHacer(true);
+    g.cerrar(); if (ant.length) (r.data.completo ? descartarReemplazados : abrirDescarte)(ant, 'Reemplazado por ' + x.nombre, r.data.completo ? r.data.codigo : ''); if (S.tab === 'datos') { cargarDatos(); contarBandeja(); } cargar().catch(function(){}); if (r.data.por_revisar || r.data.completo) porHacer(true); if (r.data.completo) S.clientes = null;
   }, function(e){
-    g.suelta(); if (e.code === 'YA_REEMPLAZADO' && g.sigue() && PQ.op === op) { validarPaquete(btn, null, true); return; }
+    g.suelta(); if ((e.code === 'YA_REEMPLAZADO' || e.code === 'COMPLETO_CAMBIO') && g.sigue() && PQ.op === op) { validarPaquete(btn, null, true); return; }
     if (e.code !== 'VISTA_CAMBIO' || !g.sigue() || PQ.op !== op) return;
     var l = (e.details && e.details.operaciones) || []; l.forEach(function(k){ delete PQ.dec[String(k)]; });
     validarPaquete(btn, null, true, l.slice());
@@ -17277,6 +17549,7 @@ document.addEventListener('click', function(ev){
         .then(function(c){ guardadoCon('Cobro ' + c.data.codigo + ' creado como Cotizado por $' + Number(c.data.monto_cliente).toLocaleString('es-CL') + '. Revísalo y confírmalo.', c.warnings); cerrarSi(hj); });
     }).catch(function(){});
   }
+  else if (a === 'pq-motivo') { if (pqNoOk(PQ.vista)) { var mt = pqMotivoTxt(); (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(mt) : Promise.reject()).then(function(){ toast('Motivo copiado. Pégalo en el chat de la IA.'); }, function(){ pedirDato('Copia el motivo', '', { valor: mt, soloLeer: true }, 'Listo'); }); } }
   else if (a === 'pq-abrir') abrirPaquete($('sheetBody').contains(el)); // al volver desde otra ventana, lo marcado sigue marcado
   else if (a === 'bj-todos') bjTodos(id);
   else if (a === 'bj-descartar') abrirDescarte(bjMarcados(), '');
