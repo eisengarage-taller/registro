@@ -11488,7 +11488,7 @@ function copiasBorrar(){ COPIAS = {}; ACTIVA = {}; syncPintar(); }
 // al cerrar la vista (hoja cerrada, otra pestaña) se quita su aviso y sus respuestas tardías ya no la marcan.
 var ACTIVA = {};
 function vistaCerrar(vista){ delete ACTIVA[vista]; copiaQuitar(vista); }
-function esAccesoPerdido(e){ return e && (e.code === 'NO_AUTENTICADO' || e.code === 'NO_AUTORIZADO'); }
+function esAccesoPerdido(e){ return e && (e.code === 'NO_AUTENTICADO' || e.code === 'NO_AUTORIZADO' || e.rol === true); } // e.rol (1.59.1): perdió la administración; call ya cerró todo
 /**
  * Lectura rápida: si hay una copia vigente, se muestra al tiro (render(r, true)) y se pide la versión nueva por detrás;
  * si cambió, se vuelve a mostrar (render(r, false, true)). Sin copia, espera la respuesta como siempre.
@@ -11569,9 +11569,26 @@ function rolDuda(){
   ROL_DUDA = true; pdBorrador(); rolBorrar(); dlgCerrar(null);
   S.inicio = null; S.ficha = null; S.tab = 'trabajos'; PD.gs = -1; // PD.gs: al volver se ofrece lo que quedó anotado
   cerrarHoja(); ['clientes', 'resumen', 'listar', 'por_cobrar'].forEach(vistaCerrar);
-  $('tabs').hidden = true; $('toast').className = 'toast'; renderRun(); pdPintar(); rolComprobar();
+  $('tabs').hidden = true; $('toast').className = 'toast'; hojaVaciar(); renderRun(); pdPintar(); rolComprobar();
   return true;
 }
+/* 1.59.1 (V59-07, V59-08): si a quien está en administración le niegan algo, ya no lo está: se cierra todo con ese primer rechazo, sin confirmar antes con otra consulta.
+ * La excepción es ROL_SIGUE, lo único que el servidor también le niega a quien conserva su rol: lo que es solo de Víctor, lo que escribe el sistema y lo del reloj,
+ * más las tablas que son solo de Víctor. Una prueba compara esta lista con todos los rechazos del servidor. Un paquete les antepone "Operación 2 (TABLA ref): ". */
+var ROL_SIGUE = ['Solo el Administrador crea o cambia usuarios.', 'Solo Víctor ve el pago a trabajadores.', 'Las llaves del reloj las maneja solo el Administrador.', 'Las rectificaciones las escribe el sistema.', 'Lo enviado a contabilidad lo anota el sistema.',
+  'Esa acción la hace el sistema al descartar un paquete.', 'El lote del reloj se envía solo (no dentro de otra acción).', 'El reloj no puede hacer esa acción.', 'Acción solo para EG Reloj.', 'Esa acción no va en un lote del reloj.'];
+function rolPerdido(msj){
+  var s = String(msj || '').replace(/^Operación \d+(?: \([^)]*\))?: /, ''), m = /^No tienes acceso a ([A-Z_]+)\.$/.exec(s), x = m && CONTRACT.tables[m[1]];
+  return ROL_SIGUE.indexOf(s) < 0 && !(m && (!x || x.soloAdministrador));
+}
+/** Mira una respuesta. true = se cerró todo por el cambio de rol, ahora o mientras esta venía: quien la pidió no avisa ni dibuja nada más. */
+function rolNiega(action, r, gs, gr){
+  if (!r || r.ok || !r.error || r.error.code !== 'NO_PERMITIDO' || gs !== GEN.s || action === 'inicio') return false; // inicio es la que dice el rol: su error siempre se muestra
+  if (gr !== GEN.r || !S.inicio) return true;
+  return isAdmin() && rolPerdido(r.error.message) && rolDuda();
+}
+/** Como api, para lo que maneja sus propios errores sin pasar por call. */
+function apiMira(action, payload){ var gs = GEN.s, gr = GEN.r; return api(action, payload).then(function(r){ rolNiega(action, r, gs, gr); return r; }); }
 function rolComprobar(){
   $('main').innerHTML = '<div class="empty">Comprobando tu acceso…</div>';
   cargar().catch(function(e){
@@ -11672,10 +11689,11 @@ function call(action, payload, hoja){
       var e = r.error || {}, msj = e.message || 'Error', bo = 0;
       // 1.16 (R-4): sesión vencida o cuenta dada de baja: se borra todo lo guardado y se vuelve al inicio de sesión.
       if (e.code === 'NO_AUTENTICADO' || (e.code === 'NO_AUTORIZADO' && action !== 'acceso_abrir')) {
-        bo = pdBorrador(); S.token = null; borrarAcceso(); S.inicio = null; cerrarHoja(); renderLogin(); // 1.58.10: una anotación a medio escribir queda guardada para esa persona
+        bo = pdBorrador(); S.token = null; borrarAcceso(); S.inicio = null; cerrarHoja(); hojaVaciar(); renderLogin(); // 1.58.10: una anotación a medio escribir queda guardada para esa persona
         if (bo) toast('Se cerró la sesión. Lo que estabas escribiendo quedó en este equipo: entra de nuevo para seguir.', 'warn');
       }
-      if (e.code === 'NO_PERMITIDO' && action === 'clientes' && gr === GEN.r && rolDuda()) bo = 1; // 1.59 ronda 3
+      var rol = rolNiega(action, r, gs, gr); // 1.59.1
+      if (rol) { bo = 1; if (payload && payload.op_id && !fondo) toast('Cambiaron tus permisos. Lo último que tocaste ' + (r.perdido ? 'puede haber quedado hecho.' : 'no se hizo.'), 'warn'); }
       // 1.58.1: guardado en duda (se cortó la señal, o no se pudo confirmar): pudo quedar hecho, así que lo leído antes ya no se da por actual.
       // También si se perdió la respuesta de un intento y el reintento terminó en error (por ejemplo OCUPADO).
       if (DUDA[e.code] === 2 || (payload && payload.op_id && (DUDA[e.code] || r.perdido))) {
@@ -11685,7 +11703,7 @@ function call(action, payload, hoja){
       if (!fondo && !bo && e.code !== 'ROL_CAMBIADO' && !(e.code === 'ACCION' && action === 'listar_varias')) toast(msj, 'err'); // 1.58.2: con un servidor anterior, refsPedir las pide de a una
       // Guardado cortado o no verificado: se recarga para no repetir sobre datos viejos.
       if (!fondo && (e.code === 'GUARDADO_INTERRUMPIDO' || e.code === 'NO_VERIFICADO')) { if (HOJA_N === hn) cerrarHoja(); setTimeout(function(){ cargar(); }, 1500); }
-      var err = new Error(msj); err.code = e.code; err.details = e.details;
+      var err = new Error(msj); err.code = e.code; err.details = e.details; err.rol = rol;
       err.duda = !!(payload && payload.op_id && (DUDA[e.code] || r.perdido)); // ronda 4: pudo quedar guardado
       throw err;
     }
@@ -11753,7 +11771,7 @@ function salir(todas, el){
   }
   if (el) el.disabled = true;
   var fin = function(){
-    borrarAcceso(); S.token = null; S.inicio = null; cerrarHoja();
+    borrarAcceso(); S.token = null; S.inicio = null; cerrarHoja(); hojaVaciar();
     try { google.accounts.id.disableAutoSelect(); } catch (e) {}
     renderLogin(); toast(todas ? 'Sesión cerrada en todos tus equipos.' : 'Sesión cerrada en este equipo.');
   };
@@ -11776,7 +11794,7 @@ function cargar(){
       var rol = S.inicio && S.inicio.rol; S.inicio = r.data;
       // 1.58.1: le cambiaron el rol: lo guardado con el rol anterior se borra y, si ahora es técnico, sale de lo que ya no puede ver.
       var otroRol = !!rol && rol !== r.data.rol;
-      if (otroRol) { rolBorrar(); if (!isAdmin()) { cerrarHoja(); vistaCerrar('clientes'); vistaCerrar('resumen'); vistaCerrar('listar'); if (['trabajos', 'vehiculos', 'horas'].indexOf(S.tab) < 0) S.tab = 'trabajos'; } }
+      if (otroRol) { if (!isAdmin() && pdBorrador()) PD.gs = -1; rolBorrar(); if (!isAdmin()) { dlgCerrar(null); cerrarHoja(); hojaVaciar(); /* 1.59.1 (V59-09): lo escrito queda como borrador y pdRestaurar lo ofrece */ vistaCerrar('clientes'); vistaCerrar('resumen'); vistaCerrar('listar'); if (['trabajos', 'vehiculos', 'horas'].indexOf(S.tab) < 0) S.tab = 'trabajos'; } }
       if (ROL_DUDA) { ROL_DUDA = false; if (isAdmin()) ROL_VISTO = Date.now(); } // ronda 3
       vehPone(r, copia); // 1.59 ronda 2
       $('who').textContent = r.data.usuario.nombre;
@@ -11912,7 +11930,7 @@ function porHacer(forzar){
     if (gs !== GEN.s || !S.inicio || !isAdmin()) return;
     PORHACER.f = Date.now(); gr = GEN.r;
     api('por_hacer', { dias: cierreDias() }).then(function(r){
-      if (!r.ok && gs === GEN.s && gr === GEN.r && r.error && r.error.code === 'NO_PERMITIDO') rolDuda(); // 1.59 ronda 3
+      rolNiega('por_hacer', r, gs, gr); // 1.59 ronda 3
       if (!r.ok || gs !== GEN.s || !S.inicio) return;
       PORHACER.d = r.data;
       var el = $('porHacer'); if (el) el.innerHTML = porHacerHtml();
@@ -12133,7 +12151,7 @@ function avisoBandeja(forzar){
   enFondo('bandeja', function(){ // 1.58: es la consulta más lenta (lee Drive): siempre al final, y sirve para el aviso y para el botón de Datos
     if (gs !== GEN.s || !S.inicio || !isAdmin()) return;
     BANDEJA.f = Date.now();
-    api('bandeja_listar', {}).then(function(r){
+    apiMira('bandeja_listar', {}).then(function(r){
       if (!r.ok || gs !== GEN.s || !S.inicio) return;
       BANDEJA.l = r.data;
       var el = $('bandejaAviso'); if (el) el.innerHTML = avisoBandejaHtml();
@@ -13013,6 +13031,12 @@ function abrirHoja(titulo, html, id, arriba){
 }
 var HOJA_ID = null, HOJA_PEDIDA = null, HOJA_N = 0; // HOJA_N (1.51): cambia cada vez que se abre o cierra una hoja
 function cerrarHoja(){ hojaNueva(); pgFormCerrar(); HOJA_N++; HOJA_ID = null; HOJA_PEDIDA = null; vistaCerrar('ficha'); vistaCerrar('presupuestos'); $('sheet').className = 'sheet'; $('sheetBack').className = 'sheet-back'; foPintar(); if (PE && PE.alVolver) refrescarEditor(); /* 1.49 */ setTimeout(datosAlCerrar, 0); /* 1.58.2 */ }
+/** 1.59.1 (V59-06): al perder el acceso o la sesión, la ventana y la pregunta ya cerradas no conservan su texto. Va después de rescatar lo escrito (pdBorrador). */
+function hojaVaciar(){
+  if (!/\bon\b/.test($('sheet').className)) { $('sheetTitle').textContent = ''; $('sheetBody').innerHTML = ''; }
+  if (!DLG) { $('dlgTitulo').textContent = ''; $('dlgTexto').textContent = ''; $('dlgCampo').innerHTML = ''; }
+  if (!/\bon\b/.test($('toast').className)) $('toast').textContent = '';
+}
 
 /* 1.47: del vehículo a sus trabajos abiertos y de vuelta. */
 function trabajosAbiertos(f){ return f.trabajos.filter(function(tt){ return tt.trabajo.estado_ejecucion !== 'Ejecutado' && tt.trabajo.estado_comercial !== 'Anulado'; }); }
@@ -13855,7 +13879,7 @@ function asegurarClientes(otra){
 function renderWeb(){
   $('main').innerHTML = '<h2 class="section-title">Web</h2><p style="margin:-6px 0 12px;color:var(--acero)">Lo que llega de los clientes por los enlaces: solicitudes de trabajo y respuestas a presupuestos. Nada cambia en el registro hasta que lo confirmes.</p><div id="webBody" class="empty">Cargando…</div>';
   asegurarClientes().catch(function(){});
-  call('web', {}).then(function(r){ WEB.data = r.data; pintarWeb(); }).catch(function(){ $('webBody').textContent = 'No se pudo cargar.'; });
+  call('web', {}).then(function(r){ WEB.data = r.data; pintarWeb(); }).catch(function(){ var b = $('webBody'); if (b) b.textContent = 'No se pudo cargar.'; });
 }
 function chipEstadoSol(e){ return '<span class="chip' + (e === 'Nueva' ? ' warn' : e === 'Convertida' ? ' live' : '') + '">' + esc(e) + '</span>'; }
 function pintarWeb(){
@@ -14871,7 +14895,7 @@ function renderCierre(){
     }, '');
     $('ciBody').outerHTML = '<div id="ciBody">' + h + '</div>';
     cierrePedidosLote(peds);
-  }).catch(function(e){ $('ciBody').outerHTML = '<div id="ciBody" class="empty">' + esc(e.message || 'No se pudo cargar.') + '</div>'; });
+  }).catch(function(e){ if ($('ciBody')) $('ciBody').outerHTML = '<div id="ciBody" class="empty">' + esc(e.message || 'No se pudo cargar.') + '</div>'; });
 }
 
 /* 1.36: pedidos en lote desde Cierre */
@@ -15724,14 +15748,21 @@ window.addEventListener('storage', function(e){ if (!e.key || !PD.u || e.key.ind
 /** Se está corrigiendo ahora, en la ventana que está a la vista. */
 function pdEdita(x){ return !!HE.corr && HE.corr[x.t] === x; }
 /** 1.59: se está descartando su recordatorio. Mientras, no se ofrece; si el descarte falla, vuelve a estar a la vista. */
-function pdSeVa(x){ return PD.l.some(function(y){ return y.quita === x.op && !y.falla; }); }
+function pdSeVa(x){
+  var va = function(y){ return y.quita === x.op && !y.falla; };
+  if (PD.l.some(va)) return true;
+  if (!x.falla || !x.per || !pdGuardadas().some(va)) return false;
+  // 1.59.1 (V59-03): lo está descartando otra pestaña. Se le da un momento; si no termina (se cerró a medias), se termina desde aquí: es la misma operación.
+  if (!PD.t3) PD.t3 = setTimeout(function(){ PD.t3 = null; if (PD.l.some(function(z){ return z.falla && !PD.l.some(function(y){ return y.quita === z.op; }) && pdSeVa(z); })) { pdTraer(); pdPintar(); pdSeguir(); } }, PD_AJENA);
+  return true;
+}
 function pdDe(t){ var x = HE.corr && HE.corr[t]; return x ? x.op : undefined; }
 function pdCorrTxt(){ return HE.corr && PD.l.some(pdEdita) ? ' Lo que no se pudo guardar antes sigue abajo a la izquierda, sin estos cambios.' : ''; }
 /** Al guardar una corrección: si otra pestaña ya resolvió lo mismo, pregunta antes. true = se detuvo. */
 function pdRevisa(t, btn){
   var x = HE.corr && HE.corr[t], yo = HE, y = null; if (!x || !x.per || DEMO) return false;
   try { y = JSON.parse(localStorage.getItem(pdClave(x))); } catch (e) { return false; }
-  if (y && y.falla) return false;
+  if (y && y.falla && !pdSeVa(x)) return false;
   preguntar('Esto ya se resolvió en otra pestaña', 'Puede que ya esté guardado. Si lo guardas ahora, podría quedar dos veces.', { si: 'Guardar igual', no: 'No guardar', peligro: true }).then(function(si){ if (!si || HE !== yo || !btn || !btn.isConnected) return; yo.corr[t] = null; btn.click(); });
   return true;
 }
@@ -15849,7 +15880,7 @@ function pdVer(op){
   if (op && !x) { toast('Eso ya se resolvió.'); pdSeguir(); return; }
   if (!x) { if (PD.corte) { toast('Reintentando…'); pdReintentar(); } else if (PD.l.length) { toast('Se está guardando. Puedes seguir.'); pdSeguir(); } return; }
   var sinFoto = !x.bor && pdFaltaFoto(x) && !x.img, ops = (x.bor ? ['Seguir escribiendo'] : [sinFoto ? 'Guardarlo sin la foto' : 'Reintentar'].concat(x.cam ? ['Corregir'] : [])).concat(['Copiar el texto', 'Quitar']);
-  var vale = function(){ if (PD.u !== pdUsuario()) return false; pdSincroniza(); if (PD.l.indexOf(x) >= 0 && x.falla) return true; toast(PD.l.indexOf(x) < 0 ? 'Eso ya se resolvió en otra pestaña.' : 'Se está guardando desde otra pestaña.', 'warn'); pdSeguir(); return false; };
+  var vale = function(){ if (PD.u !== pdUsuario()) return false; pdSincroniza(); if (PD.l.indexOf(x) >= 0 && x.falla && !pdSeVa(x)) return true; toast(PD.l.indexOf(x) < 0 ? 'Eso ya se resolvió en otra pestaña.' : x.falla ? 'Se está descartando desde otra pestaña.' : 'Se está guardando desde otra pestaña.', 'warn'); pdPintar(); pdSeguir(); return false; };
   return elegir(PD_NOM[x.t] + (x.bor ? ' a medio escribir' : ' sin guardar') + (m.length > 1 ? ' (hay ' + m.length + ')' : ''), '"' + x.txt + '". ' + x.falla + (x.duda ? ' Puede haber quedado guardado: revisa antes de escribirlo de nuevo.' : ''), ops).then(function(o){
     if (!o || !vale()) return;
     if (o === 'Corregir' || o === 'Seguir escribiendo') return pdCorregir(x);
@@ -15868,7 +15899,7 @@ function pdCorregir(x){
   return Promise.resolve(abre).then(function(h){
     // Solo en la ventana que se abrió para esto y si nadie ha escrito en ella: que el campo exista no basta.
     if (gs !== GEN.s || HOJA_N !== (x.tr ? h : n) || hojaCambios().length || HE.foto) return;
-    pdSincroniza(); if (PD.l.indexOf(x) < 0 || !x.falla) { toast('Eso ya se resolvió en otra pestaña.', 'warn'); pdSeguir(); return; }
+    pdSincroniza(); if (PD.l.indexOf(x) < 0 || !x.falla || pdSeVa(x)) { toast('Eso ya se resolvió en otra pestaña.', 'warn'); pdSeguir(); return; }
     var ks = PD_CAMPOS[x.t].filter(function(k){ return x.cam[k] !== undefined; }), url = (x.p.datos && x.p.datos.foto_url) || '', cam = x.cam, rc = x.id && HE.rc ? (S.inicio.recordatorios || []).filter(function(r){ return r.id === x.id; })[0] : null, otro = !!rc && x.v !== rc.version;
     if (otro) cam = rcJunta(rc, x.b, x.cam); // ronda 2: cambió desde que se escribió
     SUG.pausa = true;
@@ -16213,7 +16244,7 @@ function ctbClic(a, id, el){
 /** Aviso dentro del gasto o documento de venta. */
 function ctbDocVer(tabla, id){
   var hoja = HOJA_N;
-  return api('contab_estado', { tabla: tabla, id: id }).then(function(r){
+  return apiMira('contab_estado', { tabla: tabla, id: id }).then(function(r){
     var c = $('ctbDoc'); if (!c || HOJA_N !== hoja || !r || !r.ok || !r.data.texto) return; var d = r.data;
     c.innerHTML = '<div class="block"><div>🧾 ' + esc(d.texto) + '</div>' + (d.revisar || d.no_enviar || d.volver ? '<div class="inline" style="flex-wrap:wrap;margin-top:8px">' + (d.revisar ? '<button class="btn ghost" type="button" data-act="ctb-ver">Ver en Contabilidad</button>' : '') +
       (d.no_enviar ? '<button class="btn ghost" type="button" data-act="ctb-doc-no" data-t="' + tabla + '" data-id="' + esc(id) + '">No enviar este</button>' : '') + (d.volver ? '<button class="btn ghost" type="button" data-act="ctb-doc-volver" data-t="' + tabla + '" data-id="' + esc(id) + '">Volver a pendientes</button>' : '') + '</div>' : '') + '</div>';
@@ -16442,7 +16473,7 @@ function abrirPaquete(conservar){
     '<label class="f"><span>Paquete</span><textarea class="i" id="pqTexto" style="min-height:220px;font-family:ui-monospace,Menlo,monospace;font-size:13px" placeholder="{ &quot;formato&quot;: &quot;EG-PAQUETE-1&quot;, … }">' + esc(PQ.texto) + '</textarea></label>' +
     '<div class="inline" style="flex-wrap:wrap"><button class="btn" data-act="pq-validar">Revisar</button><button class="btn ghost" data-act="pq-limpiar">Limpiar</button></div>';
   abrirHoja('Cargar desde IA', h, null, true); var n = HOJA_N, gs = GEN.s;
-  api('bandeja_listar', { completo: true }).then(function(r){
+  apiMira('bandeja_listar', { completo: true }).then(function(r){
     if (r.ok && gs === GEN.s) { BANDEJA.l = r.data; BANDEJA.f = Date.now(); var av = $('bandejaAviso'); if (av) av.innerHTML = avisoBandejaHtml(); bandejaBoton(); }
     var el = $('bjEspera'); if (!el || HOJA_N !== n) return;
     if (!r.ok) { el.textContent = r.error && r.error.code === 'CONFIG' ? 'La Bandeja aún no está creada.' : (DEMO ? 'La Bandeja no está disponible en modo demostración.' : (r.error && r.error.message) || 'No se pudo leer la Bandeja.'); return; }
@@ -16526,7 +16557,7 @@ function abrirDescarte(ids, motivo){
 function dsComparar(){
   var yo = DS, n = HOJA_N, el = $('dsLista'); if (!yo || !el) return;
   el.innerHTML = '<div class="block" id="dsEspera">Comparando con lo que ya está registrado…</div>'; dsBoton();
-  api('bandeja_comparar', { archivos: yo.ids, quedan: yo.quedan }).then(function(r){
+  apiMira('bandeja_comparar', { archivos: yo.ids, quedan: yo.quedan }).then(function(r){
     if (DS !== yo || HOJA_N !== n || !$('dsLista')) return;
     if (r.ok) yo.d = r.data; else yo.error = (r.error && r.error.message) || 'Error';
     $('dsLista').innerHTML = r.ok ? dsHtml(r.data) : '<div class="pqC duda"><b>No se pudo comparar</b><p>' + esc(yo.error) + ' No se sabe si estos paquetes traen algo que falte registrar.</p><p><button class="btn ghost" type="button" data-act="ds-comparar">Intentar de nuevo</button></p>' + dsCasilla('Descartar igual, sin comparar') + '</div>';
@@ -16589,7 +16620,7 @@ function descartarPaquetes(btn){
 }
 function abrirDescartados(){
   abrirHoja('Paquetes descartados', '<div id="bjDesc" class="block">Buscando…</div><button class="btn ghost" type="button" data-act="pq-abrir">Volver a la Bandeja</button>', null, true); var n = HOJA_N;
-  api('bandeja_descartados', {}).then(function(r){
+  apiMira('bandeja_descartados', {}).then(function(r){
     var el = $('bjDesc'); if (!el || HOJA_N !== n) return;
     if (!r.ok) { el.textContent = DEMO ? 'La Bandeja no está disponible en modo demostración.' : (r.error && r.error.message) || 'No se pudo leer la Bandeja.'; return; }
     var l = r.data.lista; if (!l.length) { el.textContent = 'No hay paquetes descartados.'; return; }
