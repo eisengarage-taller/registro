@@ -1559,7 +1559,7 @@ function updateRow_(ctx, table, id, version, changes, meta) {
   var prev = mustGet_(ctx, table, id);
   // Lo que el usuario no puede ver no se edita ni se confirma que exista (ni en mensajes de conflicto).
   if (!meta.system && !rowVisible_(ctx, table, prev)) fail_('NO_EXISTE', table + ' no existe: ' + id);
-  if (meta.opId && prev.ultima_op === meta.opId) { checkSameOp_(ctx, prev, meta.opId); return { row: prev, duplicate: true, warnings: [] }; }
+  if (meta.opId && prev.ultima_op === meta.opId) { checkSameOp_(ctx, prev, meta.opId); return { row: prev, duplicate: true, warnings: plataAvisosDe_(ctx, table, prev) }; } // 1.59.2: el aviso de la respuesta que se perdió
   if (prev.anulado === true && !meta.system) fail_('ANULADO', 'El registro ' + prev.codigo + ' está anulado.');
   if (!meta.skipVersion && !versionAlDia_(prev, version)) {
     fail_('CONFLICTO', 'Otra persona modificó ' + prev.codigo + ' mientras lo editabas. Revisa la versión actual.', { actual: project_(ctx, table, prev) });
@@ -2062,7 +2062,7 @@ var RULES_ = {
         var imputado = sumBy_(activeRows_(ctx, 'IMPUTACIONES').filter(function (i) { return i.concepto_id === row.id; }), 'monto');
         // 1.14 (Q-1): un cobro con pagos imputados o en un documento no cambia de cliente.
         if (prev.cliente_id !== row.cliente_id && (imputado > 0 || activeRows_(ctx, 'DOC_CONCEPTOS').some(function (d) { return d.concepto_id === row.id; }))) fail_('CLIENTE_DISTINTO', 'Este cobro ya tiene pagos imputados o está en un documento: no se puede pasar a otro cliente.');
-        if (prev.cliente_id !== row.cliente_id) plataCobroCambia_(ctx, row, w); // ronda 5
+        if (prev.cliente_id !== row.cliente_id) plataCobroCambia_(ctx, row, prev, w); // ronda 5
         // 1.14 (Q-2): en boleta o factura emitida no se anula, ni cambia su monto o su cliente (vale para la app, la edición y los paquetes).
         // 1.58.5: tampoco deja de cobrarse, ni cambia su total por el IVA (salvo que así quede igual a lo que se facturó).
         var retira = prev.aportante === 'Taller' && ((prev.etapa === 'Confirmado' && ['Confirmado', 'Por revisar'].indexOf(row.etapa) < 0) || (row.aportante !== 'Taller' && (prev.etapa === 'Confirmado' || prev.etapa === 'Por revisar')));
@@ -7621,14 +7621,47 @@ function paqueteSinRegistrar_(ctx, pq, otros) {
   var que = function (x, ks) { return COMPARA_DINERO.indexOf(x.tabla) >= 0 ? 'dinero' : x.tabla === 'PENDIENTES' || x.tabla === 'RECORDATORIOS' ? 'pendiente' : x.tabla === 'TRABAJOS' && ks.some(function (k) { return COMPARA_KM.indexOf(k) >= 0; }) ? 'km' : 'otro'; };
   // ¿Lo trae también otro paquete que sigue por revisar? Un registro nuevo tiene que venir igual; una corrección, sobre el mismo registro y con el mismo valor.
   // Ronda 5: plata de alguien que no se sabe bien quién es: solo la respalda otro archivo con el mismo contenido.
+  // 1.59.2 (R5-C): tampoco si el que no se sabe bien de quién es es el otro.
+  var sirve = function (x, y, i) { return !y.mal && y.tabla === x.tabla && !((dudosa(x) || dudosa(y)) && mirados[i].h !== huella); };
   var enOtro = function (x, ks) {
+    if (!x.fila) { if (!(x.n in respaldo)) respalda(x); return respaldo[x.n]; }
     for (var i = 0; i < mirados.length; i++) for (var j = 0; j < mirados[i].l.length; j++) {
-      var y = mirados[i].l[j]; if (y.mal || y.tabla !== x.tabla || (dudosa(x) && mirados[i].h !== huella)) continue;
-      if (x.fila) { if (y.editar && y.fila && y.fila.id === x.fila.id && ks.every(function (c) { return c.k in y.datos && valorIgual(x, y, c); })) return mirados[i].nombre; continue; }
-      if (y.editar || y.fila || usoOtro[i + '|' + j] || y.equipo !== x.equipo || y.cliente !== x.cliente || (x.tabla === 'PAGOS' && !mismosDestinos(x, y, mirados[i].l))) continue;
-      if (ks.every(function (c) { return valorIgual(x, y, c); }) && claves(y).every(function (c) { return !isEmpty_(x.datos[c.k]) || COMPARA_DINERO.indexOf(x.tabla) < 0; })) { usoOtro[i + '|' + j] = true; return mirados[i].nombre; }
+      var y = mirados[i].l[j]; if (sirve(x, y, i) && y.editar && y.fila && y.fila.id === x.fila.id && ks.every(function (c) { return c.k in y.datos && valorIgual(x, y, c); })) return mirados[i].nombre;
     }
     return '';
+  };
+  // Un registro nuevo de este paquete (x) y uno de otro (y, de la lista m): ¿son el mismo?
+  var mismoNuevo = function (x, y, m) {
+    if (y.editar || y.fila || y.equipo !== x.equipo || y.cliente !== x.cliente || (x.tabla === 'PAGOS' && !mismosDestinos(x, y, m)) || (x.tabla === 'IMPUTACIONES' && !(mismoPago(x, y) && mismoCobro(x, y)))) return false;
+    return claves(x).every(function (c) { return valorIgual(x, y, c); }) && claves(y).every(function (c) { return !isEmpty_(x.datos[c.k]) || COMPARA_DINERO.indexOf(x.tabla) < 0; });
+  };
+  // Ronda 2: en plata, los repetidos de este paquete se deciden juntos. Los respalda un archivo que los traiga todos; si a cada uno le falta alguno, ninguno se va: el que quedara
+  // en la cola se confundiría después con el que se dejó en el otro archivo, y se perdería uno.
+  var respaldo = {}, respalda = function (x) {
+    var g = repetidos(x), l2 = g.slice().sort(function (a, b) { return destinosDe(l, b).length - destinosDe(l, a).length; }); g.forEach(function (z) { respaldo[z.n] = ''; });
+    if (g.some(function (z) { return (z.tabla === 'PAGOS' ? destinosDe(l, z) : z.tabla === 'IMPUTACIONES' ? [z] : []).some(function (i) { var k = i.enlaces.concepto_id; return !!k && !!k.op && !k.op.fila && !respaldo[k.op.n]; }); })) return; // ronda 3: si el cobro nuevo al que va queda en la cola, el pago queda con él: en el otro archivo iría a un cobro que solo se parece
+    for (var i = 0; i < mirados.length; i++) {
+      var u = {}, son = l2.map(function (z) { for (var j = 0; j < mirados[i].l.length; j++) { var y = mirados[i].l[j]; if (!usoOtro[i + '|' + j] && !u[j] && sirve(z, y, i) && mismoNuevo(z, y, mirados[i].l)) { u[j] = true; return y; } } return null; });
+      if (son.indexOf(null) >= 0) continue;
+      Object.keys(u).forEach(function (j) { usoOtro[i + '|' + j] = true; }); l2.forEach(function (z, k) { respaldo[z.n] = mirados[i].nombre; if (z.tabla === 'PAGOS') pareja[z.n] = son[k]; }); return;
+    }
+  };
+  // x y los que, ya registrados, se podrían confundir con él: uno puede traer menos datos (sin comprobante, o sin decir a qué cobro va).
+  var repetidos = function (x) {
+    if (PLATA_TABLAS.indexOf(x.tabla) < 0 && x.tabla !== 'IMPUTACIONES') return [x];
+    var g = [x], dentro = function (a, b) { return claves(a).every(function (c) { return valorIgual(a, b, c); }); }, cabe = function (a, b) { b = b.slice(); return a.every(function (i) { var k = -1; b.forEach(function (z, n) { if (k < 0 && mismoCobro(i, z)) k = n; }); if (k < 0) return false; b.splice(k, 1); return true; }); };
+    var junta = function (a, b) {
+      if (a.cliente !== b.cliente || (x.tabla === 'CONCEPTOS' && a.equipo && b.equipo && a.equipo !== b.equipo)) return false;
+      if (x.tabla === 'IMPUTACIONES') { var p = a.enlaces.pago_id, q = b.enlaces.pago_id; return !!p && !!q && (idDe(p) || idDe(q) ? idDe(p) === idDe(q) : p.op === q.op) && mismoCobro(a, b); }
+      if (!dentro(a, b) && !dentro(b, a)) return false; var d = destinosDe(l, a), e = destinosDe(l, b); return x.tabla !== 'PAGOS' || mismoComprobante(a, b.datos) || cabe(d, e) || cabe(e, d);
+    };
+    for (var k = 0; k < g.length; k++) l.forEach(function (z) { if (z.tabla === x.tabla && !z.mal && !z.editar && !z.fila && g.indexOf(z) < 0 && junta(g[k], z)) g.push(z); });
+    return g;
+  };
+  // 1.59.2 (R5-B): dos abonos iguales a un mismo cobro tienen asignaciones iguales. Una respalda a la otra solo si son del mismo pago: el mismo ya registrado, o el que se emparejó en ese archivo.
+  var pareja = {}, mismoPago = function (x, y) {
+    var a = x.enlaces.pago_id, b = y.enlaces.pago_id; if (!a || !b) return false; var p = idDe(a), q = idDe(b);
+    return p || q ? p === q : !!b.op && pareja[a.op.n] === b.op;
   };
   var valorIgual = function (x, y, c) {
     var a = x.enlaces[c.k], b = y.enlaces[c.k]; if (!a && !b) return mismo(x.tabla, c, y.datos[c.k], x.datos[c.k]); if (!a || !b) return false;
@@ -7642,9 +7675,10 @@ function paqueteSinRegistrar_(ctx, pq, otros) {
   var mismoComprobante = function (x, r) { return x.tabla === 'PAGOS' && /\d/.test(String(x.datos.comprobante || '')) && normTxt_(x.datos.comprobante) === normTxt_(r.comprobante); };
   // ¿Este pago registrado es el del paquete? Lo que el paquete le asigna tiene que estar ya en él. Que quepa en lo que le queda libre no basta (ronda 5):
   // también pueden ser dos transferencias. Solo vale con el mismo número de comprobante.
+  var vaA = function (r) { return activeRows_(ctx, 'IMPUTACIONES').filter(function (i) { return i.pago_id === r.id; }).concat(plataReservas_(ctx, r)).map(function (i) { return { c: i.concepto_id, m: Number(i.monto) }; }); }; // a qué cobros va un pago registrado
   var cabePago = function (x, r) {
     var j = plataLee_(r); if (j.h === huella && j.n === x.n) return true;
-    var tiene = activeRows_(ctx, 'IMPUTACIONES').filter(function (i) { return i.pago_id === r.id; }).concat(plataReservas_(ctx, r)).map(function (i) { return { c: i.concepto_id, m: Number(i.monto) }; }), libre = Number(r.monto) - sumBy_(tiene, 'm'), pide = 0;
+    var tiene = vaA(r), libre = Number(r.monto) - sumBy_(tiene, 'm'), pide = 0;
     destinosDe(l, x).forEach(function (i) {
       var c = i.enlaces.concepto_id ? idDe(i.enlaces.concepto_id) : '', m = Number(i.datos.monto) || 0, k = -1; tiene.forEach(function (z, n) { if (k < 0 && c && z.c === c && z.m === m) k = n; });
       if (k >= 0) tiene.splice(k, 1); else pide += m;
@@ -7657,18 +7691,29 @@ function paqueteSinRegistrar_(ctx, pq, otros) {
     return !!p.op && !!q.op && p.op.equipo === q.op.equipo && Number(p.op.datos.monto_cliente) === Number(q.op.datos.monto_cliente) && normTxt_(titulo(p.op.datos)) === normTxt_(titulo(q.op.datos)) && (!p.op.enlaces.trabajo_id && !q.op.enlaces.trabajo_id || valorIgual(p.op, q.op, tr));
   };
   var mismosDestinos = function (x, y, m) {
-    var a = destinosDe(l, x), b = destinosDe(m, y); if (!a.length || !b.length) return true;
+    var a = destinosDe(l, x), b = destinosDe(m, y); if (!a.length) return true; // 1.59.2, ronda 2: el que no trae el reparto no respalda al que lo trae
     return a.length === b.length && a.every(function (i) { var k = -1; b.forEach(function (z, n) { if (k < 0 && mismoCobro(i, z)) k = n; }); if (k < 0) return false; b.splice(k, 1); return true; });
   };
   // 1.58.5: primero se apartan los registros que el paquete cita por su código: no pueden servir también para otro dato igual.
   var aparta = function (m, u) { m.forEach(function (x) { if (x.fila) u[x.tabla + '|' + x.fila.id] = true; }); };
   var libres = function (x, u) { return activeRows_(ctx, x.tabla).filter(function (r) { return !u[x.tabla + '|' + r.id] && ambito(x, r); }); };
-  var exacto = function (x, filas) { return claves(x).length ? filas.filter(function (r) { return !distinto(x, r).length; })[0] : null; };
+  var exactos = function (x, filas) { return claves(x).length ? filas.filter(function (r) { return !distinto(x, r).length; }) : []; };
+  // Ronda 3: si calza con varios cobros, no da lo mismo cuál. Primero, el que también dice (o tampoco dice) el vehículo; después, el que ya tiene los mismos pagos y no otros. m = la lista de x · u = lo ya contado.
+  var exacto = function (x, filas, m, u) {
+    var e = exactos(x, filas); if (x.tabla !== 'CONCEPTOS' || e.length < 2) return e[0] || null;
+    var suyas = m.filter(function (i) { return i.tabla === 'IMPUTACIONES' && !i.mal && !i.editar && i.enlaces.pago_id && i.enlaces.concepto_id && i.enlaces.concepto_id.op === x; }), pagos = activeRows_(ctx, 'PAGOS').map(function (p) { return { p: p, va: vaA(p) }; });
+    var nota = function (r) {
+      var van = pagos.filter(function (q) { return q.va.some(function (z) { return z.c === r.id; }); }), son = 0;
+      suyas.forEach(function (i) { var y = i.enlaces.pago_id, id = idDe(y), k = -1; van.forEach(function (q, n) { if (k < 0 && q.va.some(function (z) { return z.c === r.id && z.m === Number(i.datos.monto); }) && (id ? q.p.id === id : !u['PAGOS|' + q.p.id] && !!y.op && !distinto(y.op, q.p).length)) k = n; }); if (k >= 0) { van.splice(k, 1); son++; } });
+      return (!x.equipo === !de('CONCEPTOS', r).equipo ? 1e6 : 0) + 2 * son - van.length;
+    };
+    return e.map(function (r, n) { return { r: r, n: n, v: nota(r) }; }).sort(function (a, b) { return b.v - a.v || a.n - b.n; })[0].r;
+  };
   var dudosa = function (x) { return !!x.dudoso && (PLATA_TABLAS.indexOf(x.tabla) >= 0 || x.tabla === 'IMPUTACIONES'); };
   l.forEach(function (x) { if (x.fila && !x.editar && PLATA_TABLAS.indexOf(x.tabla) >= 0 && dudosa(x) && !seguro(x, x.fila)) x.fila = null; }); // ronda 5: buscado por un cliente dudoso, tampoco "ya está"
   aparta(l, usados);
   // Y de los otros paquetes, lo que ya está en la base no respalda nada: es ese mismo registro.
-  mirados.forEach(function (o) { var u = {}; aparta(o.l, u); o.l.forEach(function (y) { if (y.mal || y.editar || y.fila) return; var r = exacto(y, libres(y, u)); if (r) { u[y.tabla + '|' + r.id] = true; y.fila = r; } }); });
+  mirados.forEach(function (o) { var u = {}; aparta(o.l, u); o.l.forEach(function (y) { if (y.mal || y.editar || y.fila) return; var r = exacto(y, libres(y, u), o.l, u); if (r) { u[y.tabla + '|' + r.id] = true; y.fila = r; } }); });
   // Los pagos se miran después de los cobros, y las asignaciones al final: para saber si un pago es el mismo hay que saber a qué cobro va.
   var turno = function (x) { return x.tabla === 'PAGOS' ? 1 : x.tabla === 'IMPUTACIONES' ? 2 : 0; };
   l.slice().sort(function (a, b) { return turno(a) - turno(b) || a.n - b.n; }).forEach(function (x) {
@@ -7695,11 +7740,11 @@ function paqueteSinRegistrar_(ctx, pq, otros) {
       if (esp) { usados[esp] = true; ya.push({ tabla: x.tabla, codigo: pg.codigo, etiqueta: 'Se asigna al aceptar el pago' }); return; }
     }
     var filas = libres(x, usados), choca = x.choca && COMPARA_DINERO.indexOf(x.tabla) >= 0, duda = dudosa(x) && x.tabla !== 'IMPUTACIONES'; // una asignación solo calza si su pago y su cobro ya se reconocieron
-    var ex = choca ? null : exacto(x, filas.filter(function (r) { return (!duda || seguro(x, r)) && (x.tabla !== 'PAGOS' || cabePago(x, r)); })); // plata de quién sabe quién nunca "ya está"
+    var ex = choca ? null : exacto(x, filas.filter(function (r) { return (!duda || seguro(x, r)) && (x.tabla !== 'PAGOS' || cabePago(x, r)); }), l, usados); // plata de quién sabe quién nunca "ya está"
     if (ex) { usados[x.tabla + '|' + ex.id] = true; x.fila = ex; ya.push({ tabla: x.tabla, codigo: ex.codigo, etiqueta: paqueteEtiqueta_(x.tabla, ex) }); return; }
     var cerca = filas.filter(function (r) { return seParece(x, r); }).map(function (r) { return { r: r, d: distinto(x, r) }; }).sort(function (a, b) { return a.d.length - b.d.length; })[0];
     if (cerca) it.parecido = { codigo: cerca.r.codigo, etiqueta: paqueteEtiqueta_(x.tabla, cerca.r), cambios: cerca.d };
-    var gemelo = (x.tabla === 'PAGOS' || duda) && !choca ? exacto(x, filas) : null;
+    var gemelo = (x.tabla === 'PAGOS' || duda) && !choca ? exacto(x, filas, l, usados) : null;
     if (gemelo && duda) it.nota = 'Ya hay uno igual (' + gemelo.codigo + '), pero no es seguro que sea del mismo cliente: revísalo antes de descartar.';
     else if (gemelo) it.nota = 'Ya hay un pago igual (' + gemelo.codigo + '), pero no está puesto en ' + (destinosDe(l, x).length > 1 ? 'los mismos cobros' : 'este cobro') + '. Pueden ser dos pagos distintos o el mismo anotado dos veces: revísalo antes de aceptarlo.';
     var en = enOtro(x, ks); if (en) it.en = en; else nuevas.push({ x: x, it: it }); sin.push(it);
@@ -7718,7 +7763,10 @@ function paqueteSinRegistrar_(ctx, pq, otros) {
       var v = y ? idDe(y) : x.datos[k]; if (y && !v && reparte && cola.tiene(y.op.n)) v = '#' + y.op.n; if (!isEmpty_(v)) d[k] = v;
     });
     if (reparte) { // si su pago o su cobro no va, ya lo dice ese
-      if (!d.pago_id || !d.concepto_id) return;
+      if (!d.pago_id || !d.concepto_id) { // 1.59.2 (R5-B): si ese quedó respaldado en otro archivo y esta asignación no, nadie más lo dice
+        var en = ['pago_id', 'concepto_id'].map(function (k) { var y = !d[k] && x.enlaces[k], i = y && y.op ? sin.filter(function (q) { return q.n === y.op.n && q.en; })[0] : null; return i ? 'su ' + (k === 'pago_id' ? 'pago' : 'cobro') + ' viene en ' + i.en : ''; }).filter(Boolean);
+        if (en.length) z.it.no_va = 'Esta asignación no puede quedar en Plata por revisar: ' + en.join(' y ') + ', que sigue por revisar, pero ahí no viene asignado igual. Revisa primero ese archivo.'; return;
+      }
       var no = x.dudoso ? 'no se sabe con seguridad de qué cliente es (' + x.dudoso + ').' : cola.mete({ n: x.n, tabla: x.tabla, datos: d });
       if (no) z.it.no_va = 'Esta asignación no puede quedar en Plata por revisar: ' + no; else z.it.va = true; return;
     }
@@ -9055,25 +9103,51 @@ function plataReservado_(ctx, pg) { return sumBy_(plataReservas_(ctx, pg), 'mont
 function plataReservaTxt_(ctx, pg) { return plataJunta_(plataReservas_(ctx, pg)).map(function (y) { return '$' + numTexto_(y.monto) + ' para ' + getRow_(ctx, 'CONCEPTOS', y.concepto_id).codigo; }).join(' y '); }
 /** Ronda 5: una reserva nunca cruza clientes. Un pago ya aceptado no cambia de cliente mientras tenga algo reservado; uno por revisar cambia y suelta su reparto. */
 function plataPagoCambia_(ctx, row, w) {
-  var j = plataLee_(row), l = j.reparte || [], txt = plataReservaTxt_(ctx, row); if (!l.length) return;
+  var j = plataLee_(row), l = j.reparte || [], txt = plataReservaTxt_(ctx, row), n = (j.soltado || []).length; if (!l.length) return;
   if (txt && row.confirmado === true) fail_('PAGO_RESERVADO', 'El pago ' + row.codigo + ' tiene reservados ' + txt + ': no se puede pasar a otro cliente. Suelta antes lo reservado en Plata por revisar.');
   j.reparte = []; plataAnotaSoltado_(ctx, j, l); row.plata = JSON.stringify(j);
-  if (txt) w.push({ code: 'REPARTO_SUELTO', message: 'El pago ' + row.codigo + ' cambió de cliente: ya no se asignan ' + txt + '. Queda por revisar, sin reparto.' });
+  if (txt) w.push(plataAvisoCambio_(ctx, row, null, j.soltado.slice(n)));
 }
-/** Lo mismo cuando el que cambia de cliente es el cobro. */
-function plataCobroCambia_(ctx, co, w) {
+/** Lo mismo cuando el que cambia de cliente es el cobro. 1.59.2 (V9-03): cuenta también si estaba vigente antes del cambio: al eliminar una propuesta puede volver a otro cliente y a Anulado de una vez. */
+function plataCobroCambia_(ctx, co, prev, w) {
   var suyo = function (y) { return y.concepto_id === co.id; }, l = activeRows_(ctx, 'PAGOS').filter(function (pg) { return (plataLee_(pg).reparte || []).some(suyo); });
-  var firme = cobroVigente_(co) ? l.filter(function (pg) { return pg.confirmado === true; }) : [], monto = function (pg) { return '$' + numTexto_(sumBy_(plataLee_(pg).reparte.filter(suyo), 'monto')) + ' del pago ' + pg.codigo; };
+  var vale = cobroVigente_(co) || cobroVigente_(prev), firme = vale ? l.filter(function (pg) { return pg.confirmado === true; }) : [], monto = function (pg) { return '$' + numTexto_(sumBy_(plataLee_(pg).reparte.filter(suyo), 'monto')) + ' del pago ' + pg.codigo; };
   if (firme.length) fail_('PAGO_RESERVADO', co.codigo + ' tiene reservados ' + firme.map(monto).join(' y ') + ': no se puede pasar a otro cliente. Suelta antes lo reservado en Plata por revisar.');
   l.forEach(function (pg) {
-    var j = plataLee_(pg), txt = monto(pg); plataAnotaSoltado_(ctx, j, j.reparte.filter(suyo)); j.reparte = j.reparte.filter(function (y) { return !suyo(y); });
-    sysUpdate_(ctx, 'PAGOS', pg.id, { plata: JSON.stringify(j) }, co.codigo + ' cambió de cliente'); if (cobroVigente_(co)) w.push({ code: 'REPARTO_SUELTO', message: co.codigo + ' cambió de cliente: ya no se le asignan ' + txt + '.' });
+    var j = plataLee_(pg), n = (j.soltado || []).length; plataAnotaSoltado_(ctx, j, j.reparte.filter(suyo), vale); j.reparte = j.reparte.filter(function (y) { return !suyo(y); });
+    sysUpdate_(ctx, 'PAGOS', pg.id, { plata: JSON.stringify(j) }, co.codigo + ' cambió de cliente'); if (vale) w.push(plataAvisoCambio_(ctx, pg, co, j.soltado.slice(n)));
   });
 }
-function plataAnotaSoltado_(ctx, j, l) { j.soltado = (j.soltado || []).concat(plataJunta_(l).map(function (y) { return { concepto_id: y.concepto_id, monto: y.monto, por: ctx.user.correo, cuando: now_(ctx) }; })); }
-/** Para el control de integridad: reservas que cruzan clientes, o que ya no se pueden soltar porque su cobro no está por revisar. */
+/** 1.59.2: op = la operación que lo soltó · avisa = se le dijo a la persona (lo que iba a un cobro ya anulado no se dice). vale = se dice aunque el cobro haya quedado anulado. */
+function plataAnotaSoltado_(ctx, j, l, vale) {
+  j.soltado = (j.soltado || []).concat(plataJunta_(l).map(function (y) {
+    var x = { concepto_id: y.concepto_id, monto: y.monto, por: ctx.user.correo, cuando: now_(ctx) }; if (ctx._opId) x.op = ctx._opId;
+    if (vale || cobroVigente_(getRow_(ctx, 'CONCEPTOS', y.concepto_id))) x.avisa = true; return x;
+  }));
+}
+/** 1.59.2 (V7-03): el aviso de un cambio de cliente, sacado de lo que quedó anotado en el pago (l). co = el cobro que cambió; sin eso, cambió el pago. */
+function plataAvisoCambio_(ctx, pg, co, l) {
+  l = l.filter(function (y) { return y.avisa === true; });
+  if (co) return { code: 'REPARTO_SUELTO', message: co.codigo + ' cambió de cliente: ya no se le asignan $' + numTexto_(sumBy_(l, 'monto')) + ' del pago ' + pg.codigo + '.' };
+  return { code: 'REPARTO_SUELTO', message: 'El pago ' + pg.codigo + ' cambió de cliente: ya no se asignan ' + l.map(function (y) { return '$' + numTexto_(y.monto) + ' para ' + getRow_(ctx, 'CONCEPTOS', y.concepto_id).codigo; }).join(' y ') + '.' + (plataPagoPend_(pg) && !plataReservado_(ctx, pg) ? ' Queda por revisar, sin reparto.' : '') };
+}
+/** 1.59.2 (V7-03): lo que soltó esta misma operación, para un reintento: solo lo suyo, nunca lo de otro guardado. */
+function plataAvisosDe_(ctx, tabla, r) {
+  if (!ctx._opId || PLATA_TABLAS.indexOf(tabla) < 0) return []; var pago = tabla === 'PAGOS', w = [];
+  (pago ? [r] : activeRows_(ctx, 'PAGOS')).forEach(function (pg) {
+    var l = (plataLee_(pg).soltado || []).filter(function (y) { return y.op === ctx._opId && y.avisa === true && (pago || y.concepto_id === r.id); });
+    if (l.length) w.push(plataAvisoCambio_(ctx, pg, pago ? null : r, l));
+  });
+  return w;
+}
+/** Para el control de integridad: reservas que cruzan clientes, o que ya no se pueden soltar porque su cobro no está por revisar.
+ * 1.59.2 (V7-04): y lo guardado para un cobro anulado, que no ocupa nada pero vuelve si el cobro se reactiva. Lo que ya se soltó no está en reparte. */
 function plataReservasMalas_(ctx) {
-  var l = []; activeRows_(ctx, 'PAGOS').forEach(function (pg) { plataJunta_(plataReservas_(ctx, pg)).forEach(function (y) {
+  var l = []; activeRows_(ctx, 'PAGOS').forEach(function (pg) {
+    plataJunta_((plataLee_(pg).reparte || []).filter(function (y) { var k = getRow_(ctx, 'CONCEPTOS', y.concepto_id); return !!k && k.anulado !== true && !cobroVigente_(k); })).forEach(function (y) {
+      l.push('PAGOS ' + pg.codigo + ': guarda $' + numTexto_(y.monto) + ' para ' + getRow_(ctx, 'CONCEPTOS', y.concepto_id).codigo + ', que está anulado. Si ese cobro se reactiva, vuelven a ir ahí' + (plataPagoPend_(pg) ? '. Se borra al aceptar o eliminar el pago' : ''));
+    });
+    plataJunta_(plataReservas_(ctx, pg)).forEach(function (y) {
     var co = getRow_(ctx, 'CONCEPTOS', y.concepto_id), que = co.cliente_id !== pg.cliente_id ? ', que es de otro cliente' : pg.confirmado === true && !plataEnCola_(co) ? ', que ya no está por revisar' : '';
     if (que) l.push('PAGOS ' + pg.codigo + ': tiene reservados $' + numTexto_(y.monto) + ' para ' + co.codigo + que);
   }); }); return l;
@@ -9165,10 +9239,10 @@ function plataReparto_(ctx, d) {
 function plataRepartir_(ctx, cid, op, aceptado, w) {
   var trs = {}, n = 0, suma = function (k, id) { return sumBy_(activeRows_(ctx, 'IMPUTACIONES').filter(function (i) { return i[k] === id; }), 'monto'); };
   activeRows_(ctx, 'PAGOS').filter(function (x) { return x.cliente_id === cid && x.confirmado === true && (plataLee_(x).reparte || []).length > 0; }).forEach(function (pg) {
-    var j = plataLee_(pg), quedan = [];
+    var j = plataLee_(pg), quedan = [], anulados = [];
     j.reparte.forEach(function (x) {
       var co = getRow_(ctx, 'CONCEPTOS', x.concepto_id); if (!co || co.anulado === true) return;
-      if (co.etapa === 'Anulado') { if (pg.id === aceptado) w.push({ code: 'REPARTO_SUELTO', message: 'El cobro ' + co.codigo + ' está anulado: esa parte ($' + numTexto_(x.monto) + ') queda sin asignar.' }); return; }
+      if (co.etapa === 'Anulado') { anulados.push(x); return; }
       if (plataEnCola_(co)) {
         quedan.push(x);
         if (pg.id === aceptado) w.push({ code: 'REPARTO_ESPERA', message: 'La parte de ' + co.codigo + ' ($' + numTexto_(x.monto) + ') se asigna sola cuando aceptes ese cobro.' });
@@ -9178,10 +9252,16 @@ function plataRepartir_(ctx, cid, op, aceptado, w) {
       if (va > 0) { ctx._repartiendo = true; try { insertRow_(ctx, 'IMPUTACIONES', { cliente_id: pg.cliente_id, pago_id: pg.id, concepto_id: co.id, monto: va }, { opId: op + '#r' + (n++) }); } finally { ctx._repartiendo = false; } if (!isEmpty_(co.trabajo_id)) trs[co.trabajo_id] = true; }
       if (va < x.monto) w.push({ code: 'REPARTO_PARCIAL', message: 'Del pago ' + pg.codigo + ' se asignaron $' + numTexto_(va) + ' a ' + co.codigo + ', no los $' + numTexto_(x.monto) + ' que decía: ya no cabían. Revísalo en Control económico.' });
     });
+    // 1.59.2 (V7-05): se mira al final. Si esa plata ya fue a otro cobro, o espera a otro, no está sin asignar.
+    // Ronda 2: es todo lo que queda libre del pago, la misma cifra de sin_asignar, y no solo lo que iba al anulado.
+    var sobra = pg.id === aceptado && anulados.length ? Number(pg.monto) - suma('pago_id', pg.id) - sumBy_(quedan, 'monto') : 0;
+    if (sobra > 0) w.push({ code: 'REPARTO_SUELTO', message: plataAnulados_(ctx, anulados) + ': del pago ' + pg.codigo + ' quedan $' + numTexto_(sobra) + ' sin asignar.' });
     if (quedan.length !== j.reparte.length) { j.reparte = quedan; sysUpdate_(ctx, 'PAGOS', pg.id, { plata: JSON.stringify(j) }, 'Asignado al aceptar'); }
   });
   return Object.keys(trs);
 }
+/** "El cobro CO-1 está anulado" o "Los cobros CO-1 y CO-2 están anulados". */
+function plataAnulados_(ctx, l) { var c = plataJunta_(l).map(function (y) { return getRow_(ctx, 'CONCEPTOS', y.concepto_id).codigo; }); return c.length > 1 ? 'Los cobros ' + c.slice(0, -1).join(', ') + ' y ' + c[c.length - 1] + ' están anulados' : 'El cobro ' + c[0] + ' está anulado'; }
 /** El estado de pago del trabajo después de decidir. "Pagado" y "No aplica" los puso alguien: no se tocan. */
 function plataTrabajo_(ctx, tid, motivo) {
   var t = getRow_(ctx, 'TRABAJOS', tid); if (!t || t.anulado === true || ['Pagado', 'No aplica'].indexOf(t.estado_pago) >= 0) return;
@@ -9298,6 +9378,12 @@ function plataSoltar_(ctx, p) {
   return { data: plataFin_(ctx, r, { pago: pg.codigo, soltado: m }), warnings: [] };
 }
 
+/** 1.59.2 (V9-04): si lo que volvió a un cobro es un contacto de facturación anulado, lo dice. */
+function plataContactoTxt_(ctx, antes) {
+  var c = isEmpty_(antes.facturar_a_id) ? null : getRow_(ctx, 'CONTACTOS', antes.facturar_a_id);
+  return c && c.anulado === true ? ' El contacto a quien se factura, ' + c.codigo + ' (' + c.nombre + '), está anulado: cámbialo en Datos → Cobros antes de facturar.' : '';
+}
+
 /** Eliminar con motivo. Se puede recuperar. Un cobro que ya existía (cotizado) vuelve a quedar como estaba. */
 function plataEliminar_(ctx, p) {
   var r = plataFila_(ctx, p), j = plataLee_(r), motivo = String(isEmpty_(p.motivo) ? '' : p.motivo).replace(/\s+/g, ' ').trim().slice(0, 300), w = [];
@@ -9310,8 +9396,9 @@ function plataEliminar_(ctx, p) {
   var ses = activeRows_(ctx, 'SESIONES').filter(function (s) { return s.concepto_id === r.id && (!j.antes || suyas[s.id]); }).map(function (s) { return { id: s.id, min: s.min_facturables, antes: suyas[s.id] ? suyas[s.id].antes : s.min_facturables }; });
   if (j.antes) {
     var v = plataVuelve_(ctx, r, j), cols = colMap_('CONCEPTOS'), antes = {}; Object.keys(v.puesto).forEach(function (k) { antes[k] = v.puesto[k][0]; }); // 1.58.9: lo anterior vuelve aunque se haya anulado
-    var u = updateRow_(ctx, 'CONCEPTOS', r.id, r.version, v.cambios, { opId: p.op_id, allowCalc: true, motivo: motivo, fuente: PLATA_FUENTE, vuelve: antes }).row, frU = plataFreno_(ctx, 'CONCEPTOS', u); j.puesto = v.puesto;
-    w.push({ code: 'VUELVE_COMO_ESTABA', message: r.codigo + ' ya existía: queda ' + String(u.etapa).toLowerCase() + ', ' + plataMontoTxt_(u) + '.' + (v.otros.length ? ' Se conservó lo que alguien cambió después (' + v.otros.map(function (k) { return ({ monto_cliente: 'monto', iva: 'IVA', descripcion: 'descripción' })[k] || cols[k].k.replace(/_id$/, '').replace(/_/g, ' '); }).join(', ') + ').' : '') + (frU ? ' ' + frU.que + ' Así no se puede cobrar.' : '') });
+    var up = updateRow_(ctx, 'CONCEPTOS', r.id, r.version, v.cambios, { opId: p.op_id, allowCalc: true, motivo: motivo, fuente: PLATA_FUENTE, vuelve: antes }), u = up.row, frU = plataFreno_(ctx, 'CONCEPTOS', u); j.puesto = v.puesto;
+    w.push({ code: 'VUELVE_COMO_ESTABA', message: r.codigo + ' ya existía: queda ' + String(u.etapa).toLowerCase() + ', ' + plataMontoTxt_(u) + '.' + (v.otros.length ? ' Se conservó lo que alguien cambió después (' + v.otros.map(function (k) { return ({ monto_cliente: 'monto', iva: 'IVA', descripcion: 'descripción' })[k] || cols[k].k.replace(/_id$/, '').replace(/_/g, ' '); }).join(', ') + ').' : '') + (frU ? ' ' + frU.que + ' Así no se puede cobrar.' : '') + plataContactoTxt_(ctx, antes) });
+    (up.warnings || []).forEach(function (x) { if (x.code === 'REPARTO_SUELTO') w.push(x); }); // 1.59.2 (V9-03): lo que iba a este cobro y era de otro cliente
   } else w = conceptoAnularPagado_(ctx, { concepto_id: r.id, motivo: motivo, op_id: p.op_id }).warnings.filter(function (x) { return x.code !== 'SESIONES_LIBERADAS'; });
   ses.forEach(function (s) { s.v = sysUpdate_(ctx, 'SESIONES', s.id, { concepto_id: '', min_facturables: s.antes }, 'Liberada: se eliminó ' + r.codigo).version; });
   plataSuelta_(ctx, r, w);
@@ -9333,7 +9420,8 @@ function plataRecuperar_(ctx, p) {
   var libres = (j.ses || []).filter(function (s) { var x = getRow_(ctx, 'SESIONES', s.id); return !!x && x.anulado !== true && x.estado === 'Cerrada' && isEmpty_(x.concepto_id) && x.trabajo_id === r.trabajo_id && Number(x.version) === Number(s.v); }); // cambió después de liberarlo: no se pisa
   if (libres.length < (j.ses || []).length) w.push({ code: 'SESIONES_USADAS', message: 'Parte del tiempo que respaldaba este cobro ya se usó en otro o alguien lo cambió: quedó como está ahora, sin volver a ligarlo. Revisa los minutos antes de aceptar.' });
   var pone = plataPropuesto_(r); j.ses = libres; delete j.puesto;
-  updateRow_(ctx, 'CONCEPTOS', r.id, r.version, Object.assign({}, pone, { etapa: 'Por revisar', aportante: 'Taller', plata: JSON.stringify(j) }), meta);
+  var up = updateRow_(ctx, 'CONCEPTOS', r.id, r.version, Object.assign({}, pone, { etapa: 'Por revisar', aportante: 'Taller', plata: JSON.stringify(j) }), meta);
+  (up.warnings || []).forEach(function (x) { if (x.code === 'REPARTO_SUELTO') w.push(x); }); // 1.59.2, ronda 2: vuelve a otro cliente y un pago por revisar iba a este cobro
   libres.forEach(function (s) { sysUpdate_(ctx, 'SESIONES', s.id, { concepto_id: r.id, min_facturables: s.min }, 'Ligada a cobro ' + r.codigo); });
   plataReata_(ctx, getRow_(ctx, 'CONCEPTOS', r.id), w);
   if (!isEmpty_(r.trabajo_id)) plataTrabajo_(ctx, r.trabajo_id, r.codigo + ' recuperado');
@@ -10290,6 +10378,7 @@ function handle_(ctx, action, p) {
   c.store = tx;
   c._tx = tx;
   c._opHash = huella;
+  c._opId = p.op_id; // 1.59.2: para saber qué dejó anotado esta operación
   // P-15: el mismo op_id con el mismo contenido ya se aplicó (se perdió la respuesta): las acciones de flujo lo reconocen.
   c._opRepetida = !!(previo && previo.huella === huella);
   var diferido = ctx.publico ? new PublicoDiferido(ctx.publico) : null;
@@ -11261,10 +11350,10 @@ if (!DEMO) S.acceso = leerAcceso();
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
 function opId(){ return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2); }
 var toastTimer;
-function toast(msg, kind){
+function toast(msg, kind, ms){
   // 1.28: aviso flotante arriba (sobre las hojas), con ✓ o ⚠ para saber al tiro si resultó.
   var t = $('toast'); t.textContent = (kind === 'err' || kind === 'warn' ? '⚠ ' : (/^(✓|⚠)/.test(msg) ? '' : '✓ ')) + msg; t.className = 'toast on' + (kind ? ' ' + kind : '');
-  clearTimeout(toastTimer); toastTimer = setTimeout(function(){ t.className = 'toast'; }, kind === 'err' ? 6000 : 3500);
+  clearTimeout(toastTimer); toastTimer = setTimeout(function(){ t.className = 'toast'; }, ms || (kind === 'err' ? 6000 : 3500));
 }
 /* 1.28: el botón recién tocado que se desactiva mientras guarda muestra "Creando… / Guardando…" con una ruedita
  * (y no se puede tocar dos veces). Al reactivarse vuelve su texto. Vale para todos los botones .btn de la app. */
@@ -11338,6 +11427,14 @@ document.addEventListener('keydown', function(e){
   e.preventDefault(); l[(i + (e.shiftKey ? -1 : 1) + l.length) % l.length].focus();
 }, true);
 
+/** 1.60: algo se guardó y el servidor avisó de algo más: el "guardado" no lo tapa. Lo que hay que mirar abre una ventana; lo que solo cuenta qué completó el sistema va en el mismo mensaje, que dura más. */
+var AVISO_CUENTA = /^(IVA_CALCULADO|PARTE_CALCULADA|BASE_HABITUAL|DESCUENTO_HABITUAL|COSTO_CATALOGO|MATERIAL_CLIENTE|CONTEXTO)$/;
+function guardadoCon(txt, ws){
+  var l = (ws || []).filter(function(w, i, t){ return w && w.message && t.map(function(x){ return x && x.message; }).indexOf(w.message) === i; }), m = l.map(function(w){ return w.message; });
+  if (!l.length) return toast(txt);
+  if (l.every(function(w){ return AVISO_CUENTA.test(w.code); })) return toast(txt + ' ' + m.join(' '), '', 8000);
+  toast(txt); avisar(txt.replace(/\.$/, ''), m.join('\n\n'));
+}
 function showWarnings(ws){ if (ws && ws.length) toast(ws.map(function(w){ return w.message; }).join(' · '), 'warn'); }
 function plate(p, big){
   var txt = String(p || '').toUpperCase().replace(/\s+/g,'').replace(/-/g,'·');
@@ -12918,7 +13015,7 @@ function hojaAntes(el){
   return el.defaultValue;
 }
 function hojaAnota(el){
-  if (!hojaCuenta(el)) return;
+  if (!hojaCuenta(el)) return; bvPide(); // 1.60
   // De un grupo de opciones se anotan todas: vale cuál quedó marcada.
   var l = el.type === 'radio' && el.name ? [].filter.call($('sheetBody').querySelectorAll('input[type=radio]'), function(x){ return x.name === el.name; }) : [el];
   l.forEach(function(x){ if (!HE.l.some(function(y){ return y.el === x; })) HE.l.push({ el: x, antes: hojaAntes(x), va: [] }); });
@@ -13017,7 +13114,7 @@ function trabajoSale(el, a){
   return true;
 }
 /** Se abrió o se cerró una ventana: se parte de cero, y la pregunta que estuviera abierta ya no corresponde. */
-function hojaNueva(){ dictadoCorta(); var d = HE.preg; if (HE.corr) setTimeout(pdPintar, 0); /* 1.58.10 */ HE = { l: [], preg: null }; if (d && DLG === d) dlgCerrar(null); }
+function hojaNueva(){ dictadoCorta(); var d = HE.preg; if (HE.corr) setTimeout(pdPintar, 0); /* 1.58.10 */ HE = { l: [], preg: null }; if (d && DLG === d) dlgCerrar(null); bvGuarda(); /* 1.60: se cerró a propósito: no hay nada que recuperar */ }
 
 function abrirHoja(titulo, html, id, arriba){
   hojaNueva(); HOJA_ID = id || null; HOJA_PEDIDA = id || null; HOJA_N++;
@@ -13116,8 +13213,8 @@ function abrirTrabajo(id, reintento, sigue){
 function fotoVer(img){ var p = $('dPrev'); if (!p) return; $('dFotoMal').hidden = true; if (img) p.src = img; else p.removeAttribute('src'); p.style.display = img ? 'block' : 'none'; }
 function comprimirFoto(e){
   var file = e.target.files[0]; if (!file) return;
-  var yo = HE, f = { img: '', url: '' }; yo.foto = f; fotoVer('');
-  f.p = achicarFoto(file, 900, 0.72).then(function(img){ f.img = img; if (HE === yo && yo.foto === f) fotoVer(img); return true; }, function(){ if (yo.foto === f) yo.foto = null; if (HE === yo && $('dFotoMal') && !yo.foto) $('dFotoMal').hidden = false; if (HE === yo) toast('No se pudo leer esa foto.', 'err'); return false; });
+  var yo = HE, f = { img: '', url: '' }; yo.foto = f; fotoVer(''); bvPide(); // 1.60: elegir la foto no es escribir, pero la copia tiene que decir que la hay
+  f.p = achicarFoto(file, 900, 0.72).then(function(img){ f.img = img; if (HE === yo && yo.foto === f) fotoVer(img); return true; }, function(){ if (yo.foto === f) yo.foto = null; bvPide(); if (HE === yo && $('dFotoMal') && !yo.foto) $('dFotoMal').hidden = false; if (HE === yo) toast('No se pudo leer esa foto.', 'err'); return false; });
 }
 /** Lee una foto y la devuelve en JPEG con el lado más largo de max píxeles. */
 function achicarFoto(file, max, calidad){
@@ -13167,9 +13264,9 @@ function guardarDetalle(trabajoId, btn){
   // La foto puede venir achicándose todavía. Si no se pudo leer, no se guarda el detalle sin ella: ya se avisó.
   // 1.58.10: mientras tanto el texto ya queda anotado en el equipo, con la marca de que le falta la foto.
   var g = hojaGuarda(btn, false, DET_CAMPOS); if (foto.url) datos.foto_url = foto.url;
-  pdArma(x); x.foto = true; pdEscribe(x); var k = pdClave(x); PD.prep[x.op] = true;
+  pdArma(x); x.foto = true; pdEscribe(x); bvGuarda(); var k = pdClave(x); PD.prep[x.op] = true;
   foto.p.then(function(ok){
-    delete PD.prep[x.op]; g.suelta(); if (!ok && g.sigue()) return pdBorra(k); // el texto sigue en su ventana
+    delete PD.prep[x.op]; g.suelta(); if (!ok && g.sigue()) { pdBorra(k); bvGuarda(); return; } // el texto sigue en su ventana
     // Ronda 2: la ventana ya no está (se cerró, o venció la sesión): el texto no se bota por la foto. Si salió la persona, la espera a ella.
     if (!ok) { x.falla = 'No se pudo leer su foto.'; pdPara(u, x); if (pdUsuario() === u) toast('Detalle sin guardar: no se pudo leer su foto.', 'err'); return; }
     if (pdUsuario() !== u) { x.img = foto.img; return pdPara(u, x); }
@@ -15204,7 +15301,7 @@ function guardarFormulario(btn){
     if (!si || HOJA_N !== hj) return;
     if (mio) mio.st = 'curso'; else { mio = { s: GEN.s, hj: hj, clave: clave, op: opId(), st: 'curso', que: que }; dudasDe(k).push(mio); }
     g = hojaGuarda(btn);
-    return call(fila ? 'editar' : 'crear', Object.assign({ op_id: mio.op }, req)).then(function(r){ mio.st = 'listo'; dudaSacar(k, vistas.concat(mio)); toast(fila ? 'Cambios guardados.' : 'Registro creado.'); if ((r.warnings || []).some(function(w){ return w.code === 'REPARTO_SUELTO'; })) avisar('Cambios guardados', r.warnings.map(function(w){ return w.message; }).join('\n\n')); /* 1.58.7: plata que quedó sin asignar no puede pasar de largo */ cerrarSi(hj); return datosGuardado(t); });
+    return call(fila ? 'editar' : 'crear', Object.assign({ op_id: mio.op }, req)).then(function(r){ mio.st = 'listo'; dudaSacar(k, vistas.concat(mio)); guardadoCon(fila ? 'Cambios guardados.' : 'Registro creado.', r.warnings); /* 1.58.7: plata que quedó sin asignar no puede pasar de largo. 1.60: ningún otro aviso tampoco */ cerrarSi(hj); return datosGuardado(t); });
   }).catch(function(e){
       if (g) g.suelta();
       if (mio && mio.st !== 'listo') { if (e.duda || repite) mio.st = 'duda'; else dudaSacar(k, [mio]); }
@@ -15768,26 +15865,83 @@ function pdRevisa(t, btn){
 }
 /** 1.58.10: se vence la sesión con una anotación a medio escribir: queda como borrador de esa persona y se le ofrece al volver. Solo estas cuatro; lo de plata no. Devuelve cuántas. */
 function pdBorrador(){
-  var n = 0; if (DEMO || !pdUsuario() || !/\bon\b/.test($('sheet').className)) return n;
+  var l = pdMedias(false), n = 0;
+  try { l.forEach(function(x){ PD.u = pdUsuario(); pdMete(x); n++; }); } catch (e) {}
+  return n;
+}
+/** Las anotaciones a medio escribir de la ventana abierta. viva (1.60) = es la copia mientras se escribe: hace falta algo de texto, porque una foto no cabe y una lista elegida no vale la pena. */
+function pdMedias(viva){
+  var l = []; if (DEMO || !pdUsuario() || !/\bon\b/.test($('sheet').className)) return l;
   try {
     var c = $('sheetBody'), cs = hojaCambios(), dato = function(a, k){ var b = c.querySelector('[data-act="' + a + '"]'); return (b && b.getAttribute(k)) || undefined; };
     Object.keys(PD_CAMPOS).forEach(function(t){
       var ks = PD_CAMPOS[t], el = $(PD_CLAVE[t]); if (!el || !c.contains(el) || (HE.espera && HE.campos && HE.campos.indexOf(el.id) >= 0)) return; // lo que ya va en un guardado no es borrador
       var foto = t === 'detalle' ? HE.foto : null, corr = HE.corr && HE.corr[t], cam = pdCampos(t), txt = hojaTexto(el.value), d = {}, hay = cs.some(function(x){ return ks.indexOf(x.el.id) >= 0; });
       if (!foto && !hay) return;
-      if (corr && (!txt || (ks.every(function(k){ return cam[k] === corr.cam[k]; }) && (foto ? foto.img || foto.url : '') === (corr.img || (corr.p.datos && corr.p.datos.foto_url) || '')))) return; // sin cambios: sigue lo que ya estaba anotado
+      if (viva && !cs.some(function(x){ return ks.indexOf(x.el.id) >= 0 && x.el.tagName !== 'SELECT' && typeof hojaVal(x.el) !== 'boolean' && hojaTexto(x.el.value); })) return;
+      if (corr && ((!txt && hojaTexto(corr.cam[PD_CLAVE[t]])) || (ks.every(function(k){ return cam[k] === corr.cam[k]; }) && (foto ? foto.img || foto.url : '') === (corr.img || (corr.p.datos && corr.p.datos.foto_url) || '')))) return; // sin cambios, o le borraron el texto que tenía: sigue lo que ya estaba anotado
       if (t === 'detalle') d = { tipo: cam.dTipo, componente: cam.dComp, descripcion: cam.dDesc, cantidad: cam.dCant, unidad: cam.dUni }; else if (t === 'pendiente') d = { descripcion: cam.pDesc, objetivo: cam.pObj };
       if (foto && foto.url) d.foto_url = foto.url;
-      var x = { t: t, bor: true, txt: txt || '(sin descripción)', p: { op_id: opId(), datos: d }, cam: cam, img: (foto && foto.img) || '', de: corr ? corr.op : undefined };
+      var x = { t: t, bor: true, txt: txt || '(sin descripción)', p: { op_id: viva ? BV.op[t] || (BV.op[t] = opId()) : opId(), datos: d }, cam: cam, img: (foto && foto.img) || '', de: corr ? corr.op : undefined };
       if (t === 'recordatorio') { x.id = dato('rc-guardar', 'data-id'); if (HE.rc) { x.v = HE.rc.v; x.b = HE.rc.b; } } else if (t !== 'nota') x.tr = dato('guardar-detalle', 'data-id'); if (t === 'pendiente') x.eq = dato('guardar-pendiente', 'data-eq');
-      pdArma(x); x.foto = !!foto; x.falla = 'Quedó a medio escribir cuando se cerró la sesión. No se ha enviado.'; x.duda = !!(corr && corr.duda); pdMete(x); n++;
+      x.op = x.p.op_id; x.f = Date.now(); x.n = 0; x.foto = !!foto; x.duda = !!(corr && corr.duda);
+      x.falla = viva ? 'Quedó a medio escribir cuando se cerró la página. Puede faltar lo último. No se ha enviado.' : 'Quedó a medio escribir cuando se cerró la sesión. No se ha enviado.'; l.push(x);
     });
   } catch (e) {}
-  return n;
+  return l;
 }
+/* ───── 1.60: lo que se está escribiendo sobrevive si se recarga o se cierra la página, o se corta la luz ─────
+ * Mientras se escribe una de las cuatro anotaciones, su copia queda en este equipo (cada segundo, y al salir o cambiar de app). Se borra al guardar o al salir sin guardar.
+ * Al volver a entrar la misma persona pasa a ser un borrador como los de la 1.58.10: se ofrece abajo a la izquierda y nunca se envía solo.
+ * Cada página abierta tiene su número (id) y lo mantiene tomado con navigator.locks: el navegador lo suelta al cerrarse, aunque sea de golpe. Así una pestaña no ofrece lo que otra está escribiendo.
+ * k = las copias de esta página, por tipo · op = su número, el mismo mientras dure ese texto. */
+var BV_KEY = 'eg_escribiendo:', BV_CADA = 1000, BV_REPITE = 3000, BV = { id: opId(), k: {}, op: {}, t: null, viva: false };
+function bvPide(){ if (!DEMO && !BV.t) BV.t = setTimeout(bvGuarda, BV_CADA); }
+/** Deja las copias iguales a lo que hay en la ventana: escribe las que siguen y borra las que ya no. */
+function bvGuarda(){
+  if (!BV) return; clearTimeout(BV.t); BV.t = null; if (DEMO) return;
+  var hay = {};
+  pdMedias(true).forEach(function(x){
+    var k = BV_KEY + pdUsuario() + ':' + BV.id + ':' + x.t; hay[x.t] = true; delete x.img; bvMarca();
+    try { localStorage.setItem(k, JSON.stringify(x)); BV.k[x.t] = k; } catch (e) {}
+  });
+  Object.keys(BV.k).forEach(function(t){ if (hay[t]) return; pdBorra(BV.k[t]); delete BV.k[t]; delete BV.op[t]; });
+}
+function bvMarca(){
+  if (BV.viva) return; BV.viva = true;
+  try { navigator.locks.request(BV_KEY + BV.id, function(){ return new Promise(function(){}); }).catch(function(){ BV.viva = false; }); } catch (e) {} // navegador antiguo: sin esto igual se recupera
+}
+/** Los números de las páginas que siguen abiertas. */
+function bvVivas(){
+  try { return navigator.locks.query().then(function(q){ return (q.held || []).map(function(x){ return String(x.name); }).filter(function(n){ return n.indexOf(BV_KEY) === 0; }).map(function(n){ return n.slice(BV_KEY.length); }); }, function(){ return []; }); }
+  catch (e) { return Promise.resolve([]); }
+}
+/** Al entrar: lo que otra página dejó a medio escribir y ya no está abierta pasa a los borradores de esta persona. repite = ya se miró una vez (la página anterior puede demorarse en soltar su número al recargar). */
+function bvRecoge(repite){
+  var u = PD.u, pre = BV_KEY + u + ':', ks = []; if (DEMO || !u || u !== pdUsuario()) return Promise.resolve(0);
+  try { for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); if (k.indexOf(pre) === 0 && k.indexOf(pre + BV.id + ':') !== 0) ks.push(k); } } catch (e) {}
+  if (!ks.length) return Promise.resolve(0);
+  return bvVivas().then(function(v){
+    var n = 0, abiertas = false; if (PD.u !== u || pdUsuario() !== u) return 0;
+    ks.forEach(function(k){
+      if (v.indexOf(k.slice(pre.length).split(':')[0]) >= 0) { abiertas = true; return; }
+      var x = null; try { x = JSON.parse(localStorage.getItem(k)); } catch (e) {}
+      if (!x || !PD_NOM[x.t] || !x.p || !x.cam || !x.op || x.p.op_id !== x.op) { pdBorra(k); return; }
+      if (PD.l.some(function(y){ return y.op === x.op; })) { pdBorra(k); return; }
+      // Era una corrección: reemplaza a lo que corregía. Si eso ya no está, o se está usando ahora, pudo quedar guardado: se avisa y quedan las dos.
+      var de = x.de && PD.l.filter(function(y){ return y.op === x.de; })[0]; if (x.de && (!de || !de.falla || pdEdita(de))) { delete x.de; x.duda = true; }
+      x.bor = true; x.img = ''; x.n = 0; x.per = false; pdMete(x); n++; if (x.per) pdBorra(k); // sin espacio en el equipo: la copia se queda donde estaba
+    });
+    if (n) { toast('Quedó algo a medio escribir de antes. Tócalo abajo a la izquierda para seguir.', 'warn'); pdPintar(); }
+    if (abiertas && !repite) setTimeout(function(){ bvRecoge(true); }, BV_REPITE);
+    return n;
+  });
+}
+window.addEventListener('pagehide', function(){ if (BV.t) bvGuarda(); });
+document.addEventListener('visibilitychange', function(){ if (BV.t && document.visibilityState === 'hidden') bvGuarda(); });
 function pdCampos(t){ var o = {}; PD_CAMPOS[t].forEach(function(k){ var el = $(k); if (el && el.type !== 'file') o[k] = hojaVal(el); }); return o; }
 function pdPoner(x){
-  pdArma(x); x.foto = !!x.img; pdMete(x); PD.corte = ''; pdPintar(); pdSeguir();
+  pdArma(x); x.foto = !!x.img; pdMete(x); bvGuarda(); PD.corte = ''; pdPintar(); pdSeguir();
 }
 function pdArma(x){ PD.u = pdUsuario(); x.op = x.p.op_id; x.f = Date.now(); x.falla = ''; x.duda = false; x.n = 0; }
 /** Entra a la lista. Si corrige a otra, primero se anota la nueva y recién después se borra la anterior. */
@@ -15845,7 +15999,7 @@ function pdRestaurar(){
   var n = pdTraer() + m;
   if (PD.l.some(function(x){ return x.bor && !pdSeVa(x); })) toast('Quedó algo a medio escribir de antes. Tócalo abajo a la izquierda para seguir.', 'warn'); // 1.58.10
   else if (n) toast((n > 1 ? 'Había ' + n + ' cosas' : 'Había algo') + ' sin guardar en este equipo. ' + (PD.l.some(function(x){ return x.falla && !pdSeVa(x); }) ? 'Míralo abajo.' : 'Se guarda ahora.'), 'warn');
-  pdPintar(); pdSeguir();
+  pdPintar(); pdSeguir(); bvRecoge(); // 1.60
 }
 /** El recordatorio que devolvió el servidor reemplaza al de la lista, con su versión nueva. */
 function pdRecordatorio(f){
@@ -17102,7 +17256,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'dt-anular-favor'){
     var motivoF = $('fxMotivo') ? $('fxMotivo').value.trim() : '';
     if (!motivoF) { toast('Escribe el motivo en el campo "Motivo" antes de anular.', 'err'); if ($('fxMotivo')) $('fxMotivo').focus(); return; }
-    var gf = hojaGuarda(el); gf.fin(call('concepto_anular_pagado', { concepto_id: id, motivo: motivoF, op_id: opId() }).then(function(r){ toast('Cobro anulado' + (r.data.liberado ? ': $' + r.data.liberado.toLocaleString('es-CL') + ' quedan a favor del cliente' : '') + '.'); gf.cerrar(); datosGuardado('CONCEPTOS').catch(function(){}); }));
+    var gf = hojaGuarda(el); gf.fin(call('concepto_anular_pagado', { concepto_id: id, motivo: motivoF, op_id: opId() }).then(function(r){ guardadoCon('Cobro anulado' + (r.data.liberado ? ': $' + r.data.liberado.toLocaleString('es-CL') + ' quedan a favor del cliente' : '') + '.', (r.warnings || []).filter(function(w){ return w.code !== 'SALDO_A_FAVOR' || !r.data.liberado; })); gf.cerrar(); datosGuardado('CONCEPTOS').catch(function(){}); }));
   }
   else if (a === 'dt-anular'){
     var motivo = $('fxMotivo') ? $('fxMotivo').value.trim() : '';
@@ -17113,14 +17267,14 @@ document.addEventListener('click', function(ev){
   else if (a === 'dt-confirmar'){
     var evid = $('fx_evidencia') ? $('fx_evidencia').value.trim() : '';
     if (!evid) { toast('Indica la evidencia (guía, factura o foto) antes de confirmar.', 'err'); if ($('fx_evidencia')) $('fx_evidencia').focus(); return; }
-    var gc = hojaGuarda(el); gc.fin(call('recepcion_confirmar', { recepcion_id: id, version: Number(el.getAttribute('data-v')), evidencia: evid, op_id: opId() }).then(function(){ toast('Recepción confirmada: entró al inventario.'); gc.cerrar(); if ($('dtLista')) cargarDatos(); }));
+    var gc = hojaGuarda(el); gc.fin(call('recepcion_confirmar', { recepcion_id: id, version: Number(el.getAttribute('data-v')), evidencia: evid, op_id: opId() }).then(function(r){ guardadoCon('Recepción confirmada: entró al inventario.', r.warnings); gc.cerrar(); if ($('dtLista')) cargarDatos(); }));
   }
   else if (a === 'dt-cobrar-mo'){
     var hj = HOJA_N; call('listar', { tabla: 'SESIONES', filtro: { trabajo_id: id, estado: 'Cerrada' } }).then(function(r){
       var libres = r.data.filter(function(x){ return !x.concepto_id && x.actividad !== ACT_PRESUPUESTO; }); // 1.47: el tiempo de presupuesto es interno
       if (!libres.length) return toast('No hay sesiones cerradas sin cobrar en este trabajo.', 'err');
       return call('concepto_desde_sesiones', { trabajo_id: id, sesion_ids: libres.map(function(x){ return x.id; }), usar_trabajados: true, op_id: opId() })
-        .then(function(c){ toast('Cobro ' + c.data.codigo + ' creado como Cotizado por $' + Number(c.data.monto_cliente).toLocaleString('es-CL') + '. Revísalo y confírmalo.'); cerrarSi(hj); });
+        .then(function(c){ guardadoCon('Cobro ' + c.data.codigo + ' creado como Cotizado por $' + Number(c.data.monto_cliente).toLocaleString('es-CL') + '. Revísalo y confírmalo.', c.warnings); cerrarSi(hj); });
     }).catch(function(){});
   }
   else if (a === 'pq-abrir') abrirPaquete($('sheetBody').contains(el)); // al volver desde otra ventana, lo marcado sigue marcado
