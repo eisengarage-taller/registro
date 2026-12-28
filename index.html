@@ -51,6 +51,12 @@ main{padding:16px}
 .plate.big b{font-size:38px}
 .plate.big small{font-size:10px}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.cliCab,.cliVeh{appearance:none;background:none;border:0;margin:0;font:inherit;color:inherit;text-align:left;width:100%;cursor:pointer;display:block;padding:0;min-height:44px}
+.cliCab{display:flex;gap:8px;align-items:center}
+.cliVeh{display:flex;gap:12px;align-items:center;border-top:1px solid var(--linea);padding:10px 0}
+.cliVeh:last-child{padding-bottom:0}
+.cliVeh .body{flex:1;min-width:0}
+.cliMas{appearance:none;display:inline-flex;align-items:center;margin:8px 0 10px;min-height:44px;padding:2px 14px;border:1px solid var(--linea);border-radius:999px;background:var(--concreto);color:inherit;font:inherit;font-size:14px;cursor:pointer}
 .mgs{display:grid;grid-template-columns:repeat(6,1fr);gap:5px}
 .mg{min-width:0;min-height:44px;padding:6px 0;border:1px solid var(--linea);border-radius:10px;background:var(--chapa);color:inherit;font:600 15px Barlow,sans-serif;cursor:pointer;white-space:nowrap}
 .mg[aria-pressed="true"]{background:var(--asfalto);border-color:var(--asfalto);color:#fff}
@@ -72,7 +78,7 @@ main{padding:16px}
 nav.tabs{position:fixed;bottom:0;left:0;right:0;z-index:20;background:var(--chapa);border-top:1px solid var(--linea);display:flex;justify-content:center;padding-bottom:env(safe-area-inset-bottom)}
 nav.tabs .in{display:flex;max-width:760px;width:100%;overflow-x:auto;scrollbar-width:none}
 nav.tabs .in::-webkit-scrollbar{display:none}
-#ciOtro[hidden],[id^="ctSv"][hidden],#ctCerosL[hidden],.ctItD[hidden],[id^="ig"][hidden],#foAviso[hidden],#pdAviso[hidden]{display:none!important}
+#ciOtro[hidden],[id^="ctSv"][hidden],#ctCerosL[hidden],.ctItD[hidden],[id^="ig"][hidden],#foAviso[hidden],#pdAviso[hidden],nav.tabs[hidden]{display:none!important}
 .igF{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}.igF:empty{display:none}
 .igT{position:relative;width:88px;height:88px}.igT img{width:100%;height:100%;object-fit:cover;border-radius:8px;border:1px solid var(--linea)}
 .igT button{position:absolute;top:-8px;right:-8px;width:34px;height:34px;border-radius:50%;border:2px solid #fff;background:var(--freno);color:#fff;font:700 18px/1 Barlow,sans-serif;cursor:pointer;padding:0}
@@ -11438,14 +11444,14 @@ function anotarTiempo(accion, total, servidor, intentos, error, partes){
   } catch (e) {}
 }
 // Solo lectura: se pueden mostrar al tiro desde lo guardado y actualizar por detrás.
-var LECTURAS = { inicio:1, ficha:1, clientes:1, listar:1, listar_varias:1, por_cobrar:1, presupuestos:1 };
+var LECTURAS = { inicio:1, ficha:1, clientes:1, resumen:1, listar:1, listar_varias:1, por_cobrar:1, presupuestos:1 };
 var MEMO = {};               // lecturas de esta sesión (se borran al guardar cualquier cosa)
 var MEMO_PERSISTE = { inicio:1, clientes:1, por_cobrar:1 }; // estas quedan guardadas en el equipo para abrir la app al tiro
 var MEMO_TTL = 12 * 3600000; // 1.16 (R-9): ninguna copia sirve después de 12 horas (ni en memoria ni en el equipo)
 // 1.16 (R-2, R-5): "generaciones". GEN.s sube al cambiar de sesión; GEN.d sube con cada cambio guardado.
 // 1.58.1: GEN.r sube cuando a la persona le cambian el rol (ver rolBorrar).
 // Una respuesta pedida en otra generación se descarta: no pinta ni se guarda. SEQ: la respuesta más nueva por clave gana.
-var GEN = { s: 0, d: 0, r: 0 }, SEQ = {};
+var GEN = { s: 0, d: 0, r: 0 }, SEQ = {}, PEDIDA = 0; // PEDIDA (1.59 ronda 2): número de cada lectura; r.n mayor = se pidió después
 function memoClave(action, payload){ return 'egc:' + String(S.acceso || '').slice(0, 12) + ':' + action + ':' + JSON.stringify(payload || {}); }
 function memoLeer(k, action){
   var x = MEMO[k];
@@ -11461,7 +11467,7 @@ function memoGuardar(k, action, r){
 function memoBorrar(){
   // 1.17 (R2-3): SEQ no se borra: así una lectura pedida antes de un guardado sigue viva, nota el cambio (GEN.d) y pide la versión nueva.
   // 1.58.1: también la última copia de Por cobrar y Presupuestos: después de guardar, lo anterior no se vuelve a mostrar.
-  MEMO = {}; ULTIMA = {};
+  MEMO = {}; ULTIMA = {}; VEHS.l = null;
   try { Object.keys(localStorage).forEach(function(k){ if (k.indexOf('egc:') === 0) localStorage.removeItem(k); }); } catch (e) {}
 }
 // 1.17 (R2-4): el aviso "sin actualizar" es por vista (inicio, clientes, listar, ficha) y por lo que esa vista muestra (clave):
@@ -11490,7 +11496,7 @@ function esAccesoPerdido(e){ return e && (e.code === 'NO_AUTENTICADO' || e.code 
  * 1.58: con avisar = true se avisa siempre cómo terminó: render(r, false, true) aunque no haya cambiado nada, y onError aunque quede la copia.
  */
 function leer(action, payload, render, onError, avisar){
-  if (DEMO) return call(action, payload).then(function(r){ render(r, false); }).catch(onError || function(){});
+  if (DEMO) { var nd = ++PEDIDA; return call(action, payload).then(function(r){ r.n = nd; render(r, false); }).catch(onError || function(){}); }
   var k = memoClave(action, payload), m = memoLeer(k, action);
   var g = { s: GEN.s, d: GEN.d, q: (SEQ[k] = (SEQ[k] || 0) + 1) };
   var vigente = function(){ return g.s === GEN.s && g.q === SEQ[k]; };
@@ -11507,7 +11513,9 @@ function leer(action, payload, render, onError, avisar){
     if (onError) onError(e);
   };
   var traer = function(){
+    var n = ++PEDIDA;
     return call(action, payload).then(function(r){
+      r.n = n;
       if (!vigente()) return;                       // otra sesión o una respuesta más nueva: se ignora
       if (g.d !== GEN.d) { g.d = GEN.d; return traer(); } // se guardó algo mientras tanto: se pide de nuevo
       var nuevo = !m || JSON.stringify(r.data) !== m.j;
@@ -11545,13 +11553,32 @@ function leerConCopia(action, payload, pintar){
     pintar(r.data, { copia: false, f: Date.now() });
   }, function(err){
     // 1.58.1: ya no tiene permiso para verlo (le cambiaron el rol): no queda ninguna copia, ni en pantalla ni en el equipo.
-    if (err && err.code === 'NO_PERMITIDO') { u = null; copiaQuitar(action); rolBorrar(); }
+    if (err && err.code === 'NO_PERMITIDO') { u = null; copiaQuitar(action); rolBorrar(); asegurarClientes().catch(function(){}); } // 1.59 ronda 3: si es por el rol, clientes también lo niega y se cierra todo
     // Si se guardó algo mientras se pedía, la copia de antes tampoco sirve.
     if (u && gd === GEN.d) pintar(u.d, { copia: true, f: u.f, fallo: true }); else { copiaQuitar(action, k); pintar(null, { copia: true, fallo: true }); }
   }, true);
 }
 /** 1.58.1: cambió lo que la persona puede ver: se borra lo leído con el rol anterior, y lo que venga en camino no se guarda (ver api). */
 function rolBorrar(){ GEN.r++; memoBorrar(); franjaLimpiar(); S.clientes = null; CLI_P = null; }
+/* 1.59 ronda 3 (V59-04): el servidor negó algo que es solo de administración: a la persona le cambiaron el rol. No se espera a saber el nuevo: se cierra y se
+ * borra al tiro todo lo que tenía a la vista, y no vuelve hasta que "inicio" diga qué puede ver. Una anotación a medio escribir queda como borrador.
+ * ROL_VISTO = cuándo dijo que sigue en administración: por un minuto no se vuelve a comprobar, para no quedar en círculo. */
+var ROL_DUDA = false, ROL_VISTO = 0;
+function rolDuda(){
+  if (DEMO || !isAdmin() || Date.now() - ROL_VISTO < 60000) return false;
+  ROL_DUDA = true; pdBorrador(); rolBorrar(); dlgCerrar(null);
+  S.inicio = null; S.ficha = null; S.tab = 'trabajos'; PD.gs = -1; // PD.gs: al volver se ofrece lo que quedó anotado
+  cerrarHoja(); ['clientes', 'resumen', 'listar', 'por_cobrar'].forEach(vistaCerrar);
+  $('tabs').hidden = true; $('toast').className = 'toast'; renderRun(); pdPintar(); rolComprobar();
+  return true;
+}
+function rolComprobar(){
+  $('main').innerHTML = '<div class="empty">Comprobando tu acceso…</div>';
+  cargar().catch(function(e){
+    if (S.inicio) return;
+    $('main').innerHTML = '<div class="login"><h2>No se pudo comprobar tu acceso</h2><p>' + esc((e && e.message) || 'Error') + '</p><button class="btn big" type="button" data-act="rol-comprobar">Reintentar</button></div>';
+  });
+}
 function textoEspera(){ return GEN.d ? 'Actualizando…' : 'Cargando…'; }
 function copiaDe(f){ var d = new Date(f), z = function(n){ return (n < 10 ? '0' : '') + n; }; return d.toDateString() === new Date().toDateString() ? 'de las ' + z(d.getHours()) + ':' + z(d.getMinutes()) : 'del ' + fechaHora(d.toISOString()); }
 /** Envuelve lo que se dibuja: con copia, el aviso arriba y todo lo demás detenido (lo revisa el clic general). */
@@ -11634,7 +11661,7 @@ var DUDA = { RED: 1, INTERNO: 1, NO_VERIFICADO: 2, GUARDADO_INTERRUMPIDO: 2 };
 /** hoja (ronda 4) = la ventana de donde sale, si pudo cerrarse antes de este paso: así no se da por guardado lo escrito en otra.
  * PD_FONDO (1.58.8) = va por detrás: no sale de ninguna ventana, y sus avisos y reintentos los maneja la cola. */
 function call(action, payload, hoja){
-  var gs = GEN.s, hn = HOJA_N, fondo = hoja === PD_FONDO, va = payload && payload.op_id && (hoja === undefined || hoja === hn) ? hojaEnvio(payload) : null; // 1.58.4: lo escrito que va en este guardado
+  var gs = GEN.s, gr = GEN.r, hn = HOJA_N, fondo = hoja === PD_FONDO, va = payload && payload.op_id && (hoja === undefined || hoja === hn) ? hojaEnvio(payload) : null; // 1.58.4: lo escrito que va en este guardado
   return api(action, payload, fondo).then(function(r){
     if (va) va(!!(r && r.ok));
     if (gs !== GEN.s) { var ex = new Error('Respuesta de una sesión anterior.'); ex.code = 'SESION_CAMBIADA'; throw ex; } // no toca la sesión vigente
@@ -11648,6 +11675,7 @@ function call(action, payload, hoja){
         bo = pdBorrador(); S.token = null; borrarAcceso(); S.inicio = null; cerrarHoja(); renderLogin(); // 1.58.10: una anotación a medio escribir queda guardada para esa persona
         if (bo) toast('Se cerró la sesión. Lo que estabas escribiendo quedó en este equipo: entra de nuevo para seguir.', 'warn');
       }
+      if (e.code === 'NO_PERMITIDO' && action === 'clientes' && gr === GEN.r && rolDuda()) bo = 1; // 1.59 ronda 3
       // 1.58.1: guardado en duda (se cortó la señal, o no se pudo confirmar): pudo quedar hecho, así que lo leído antes ya no se da por actual.
       // También si se perdió la respuesta de un intento y el reintento terminó en error (por ejemplo OCUPADO).
       if (DUDA[e.code] === 2 || (payload && payload.op_id && (DUDA[e.code] || r.perdido))) {
@@ -11744,11 +11772,13 @@ function cargar(){
   PD.viejo = false; // 1.58.8
   return new Promise(function(ok, mal){
     CARGA_ESPERAN.push({ ok: ok, mal: mal, s: GEN.s });
-    leer('inicio', {}, function(r){
+    leer('inicio', {}, function(r, copia){
       var rol = S.inicio && S.inicio.rol; S.inicio = r.data;
       // 1.58.1: le cambiaron el rol: lo guardado con el rol anterior se borra y, si ahora es técnico, sale de lo que ya no puede ver.
       var otroRol = !!rol && rol !== r.data.rol;
-      if (otroRol) { rolBorrar(); if (!isAdmin()) { cerrarHoja(); vistaCerrar('clientes'); vistaCerrar('listar'); if (['trabajos', 'vehiculos', 'horas'].indexOf(S.tab) < 0) S.tab = 'trabajos'; } }
+      if (otroRol) { rolBorrar(); if (!isAdmin()) { cerrarHoja(); vistaCerrar('clientes'); vistaCerrar('resumen'); vistaCerrar('listar'); if (['trabajos', 'vehiculos', 'horas'].indexOf(S.tab) < 0) S.tab = 'trabajos'; } }
+      if (ROL_DUDA) { ROL_DUDA = false; if (isAdmin()) ROL_VISTO = Date.now(); } // ronda 3
+      vehPone(r, copia); // 1.59 ronda 2
       $('who').textContent = r.data.usuario.nombre;
       $('who').title = r.data.rol === 'Tecnico' ? 'Técnico' : r.data.rol === 'Administracion' ? 'Administración' : 'Administrador';
       // Si hay una hoja abierta (ficha, formulario), la pantalla de fondo se actualiza sin cerrarla.
@@ -11759,8 +11789,10 @@ function cargar(){
 }
 
 function renderTabs(){
-  var tabs = [['trabajos','Trabajos'],['vehiculos','Vehículos'],['horas','Horas']];
-  if (isAdmin()) { tabs.splice(2, 0, ['clientes','Clientes']); tabs.splice(1, 0, ['cobrar','Por cobrar']); tabs.push(['cierre','Cierre']); tabs.push(['revisar','Revisar']); tabs.push(['web','Web']); tabs.push(['datos','Datos']); }
+  // 1.59: Vehículos y Clientes son una sola pestaña. Un técnico no ve clientes: sigue con Vehículos.
+  var tabs = [['trabajos','Trabajos'], isAdmin() ? ['clientes','Clientes'] : ['vehiculos','Vehículos'], ['horas','Horas']];
+  if (isAdmin()) { tabs.splice(1, 0, ['cobrar','Por cobrar']); tabs.push(['cierre','Cierre']); tabs.push(['revisar','Revisar']); tabs.push(['web','Web']); tabs.push(['datos','Datos']); }
+  if (!tabs.some(function(t){ return t[0] === S.tab; })) S.tab = S.tab === 'vehiculos' ? 'clientes' : S.tab === 'clientes' ? 'vehiculos' : 'trabajos'; // cambió la persona o su rol
   $('tabsIn').innerHTML = tabs.map(function(t){ return '<button type="button" data-act="tab" data-tab="' + t[0] + '"' + (S.tab === t[0] ? ' aria-current="page"' : '') + '>' + t[1] + '</button>'; }).join('');
   $('tabs').hidden = false;
   var act = document.querySelector('#tabsIn [aria-current="page"]'); if (act && act.scrollIntoView) try { act.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
@@ -11773,7 +11805,7 @@ function render(alDia){
   if (S.tab === 'trabajos') return renderTrabajos();
   if (S.tab === 'cobrar' && isAdmin()) return renderPorCobrar();
   if (S.tab === 'vehiculos') return renderVehiculos();
-  if (S.tab === 'clientes') return renderClientes();
+  if (S.tab === 'clientes') return renderClientes(alDia);
   if (S.tab === 'horas') return renderHoras();
   if (S.tab === 'cierre') return renderCierre();
   if (S.tab === 'revisar') return renderRevisar();
@@ -11875,11 +11907,12 @@ function porHacerHtml(){
 function porHacer(forzar){
   if (DEMO || !isAdmin()) return;
   if (!forzar && Date.now() - PORHACER.f < 120000) return;
-  var gs = GEN.s; // 1.43 (I2): respuesta de una sesión anterior: no se pinta
+  var gs = GEN.s, gr; // 1.43 (I2): respuesta de una sesión anterior: no se pinta
   enFondo('por_hacer', function(){ // 1.58: después de lo que estás mirando
     if (gs !== GEN.s || !S.inicio || !isAdmin()) return;
-    PORHACER.f = Date.now();
+    PORHACER.f = Date.now(); gr = GEN.r;
     api('por_hacer', { dias: cierreDias() }).then(function(r){
+      if (!r.ok && gs === GEN.s && gr === GEN.r && r.error && r.error.code === 'NO_PERMITIDO') rolDuda(); // 1.59 ronda 3
       if (!r.ok || gs !== GEN.s || !S.inicio) return;
       PORHACER.d = r.data;
       var el = $('porHacer'); if (el) el.innerHTML = porHacerHtml();
@@ -12774,7 +12807,7 @@ function cuandoTxt(iso){
 function bloqueRecordatorios(){
   var rs = (S.inicio && S.inicio.recordatorios) || [], ahora = Date.now();
   // 1.58.8: lo que va en camino se ve como va a quedar, sin botones hasta que se guarde.
-  var van = PD.u && PD.u === pdUsuario() ? PD.l.filter(function(x){ return x.t === 'recordatorio' && !x.bor; }) : [];
+  var van = PD.u && PD.u === pdUsuario() ? PD.l.filter(function(x){ return x.t === 'recordatorio' && !x.bor && !pdSeVa(x); }) : [];
   rs = rs.map(function(r){ var x = van.filter(function(y){ return y.id === r.id; })[0]; return x ? Object.assign({}, r, x.falla ? {} : x.p.cambios, { _pd: x }) : r; })
     .concat(van.filter(function(x){ return !x.id; }).map(function(x){ return Object.assign({}, x.p.datos, { _pd: x }); }));
   var h = '<div class="block" id="rcBloque"><div class="inline" style="justify-content:space-between"><h3 style="margin:0">Recordatorios</h3><button class="btn ghost" type="button" data-act="rc-nuevo">+ Recordatorio</button></div>';
@@ -12839,10 +12872,13 @@ function guardarRecordatorio(btn){ // btn: trae el id si se está moviendo uno
   cerrarHoja(); pdPoner(x);
 }
 function estadoRecordatorio(btn, estado){
-  var id = btn.getAttribute('data-id'), r = (S.inicio.recordatorios || []).filter(function(x){ return x.id === id; })[0];
-  if (!r || PD.l.some(function(x){ return x.id === id && !x.bor; })) return;
-  if ($('sheetBody').contains(btn) && rcCambio(r)) return; // Descartar, con la ventana abierta desde antes
-  cerrarHoja(); pdPoner({ t: 'recordatorio', id: r.id, txt: estado + ': ' + r.texto, a: 'editar', p: { tabla: 'RECORDATORIOS', id: r.id, version: r.version, cambios: { estado: estado }, op_id: opId() } });
+  var id = btn.getAttribute('data-id'), r = (S.inicio.recordatorios || []).filter(function(x){ return x.id === id; })[0], en = $('sheetBody').contains(btn);
+  // 1.59: desde la corrección o el borrador de este mismo recordatorio, Descartar vale por los dos: su copia se va recién cuando el servidor confirma (quita).
+  var corr = en && HE.corr && HE.corr.recordatorio, mia = corr && corr.id === id ? corr : null;
+  if (!r) { if (en) toast('Ese recordatorio ya no está pendiente.', 'warn'); return; }
+  if (PD.l.some(function(x){ return x.id === id && !x.bor && x !== mia; })) { if (en) toast('Ese recordatorio tiene otro cambio sin guardar. Míralo abajo a la izquierda.', 'warn'); return; }
+  if (en && rcCambio(r)) return; // Descartar, con la ventana abierta desde antes
+  cerrarHoja(); pdPoner({ t: 'recordatorio', id: r.id, quita: mia ? mia.op : undefined, txt: estado + ': ' + r.texto, a: 'editar', p: { tabla: 'RECORDATORIOS', id: r.id, version: r.version, cambios: { estado: estado }, op_id: opId() } });
 }
 
 /* ───── 1.58.4: no perder lo escrito en una ventana ─────
@@ -13161,7 +13197,22 @@ function cerrarSesion(motivo){
     .then(function(r){ sesionLista(g, (motivo ? 'Sesión pausada: ' : 'Sesión terminada: ') + fmtMin(r.data.duracion_min) + '.'); cargar().catch(function(){}); }));
 }
 
-/* ───── pestaña Vehículos (resumen) ───── */
+/* ───── pestaña Vehículos (resumen) ───── desde la 1.59, solo para técnicos: el administrador los ve en Clientes */
+/** Último trabajo, km, próxima mantención y avisos de un vehículo: igual en las dos listas. */
+function vehInfo(v){
+  var prox = [fmtKm(v.proxima_km), v.proxima_horas ? v.proxima_horas + ' h' : '', fmtFecha(v.proxima_fecha)].filter(Boolean).join(' / ');
+  return '<div class="s">' + (v.ultima_fecha ? 'Último: ' + esc(fmtFecha(v.ultima_fecha)) + ' · ' + esc(String(v.ultima_descripcion || '').slice(0, 70)) : 'Sin trabajos terminados') + '</div>' +
+    '<div class="chips">' + (v.km !== '' && v.km != null ? '<span class="chip">' + fmtKm(v.km) + '</span>' : '') + (prox ? '<span class="chip">Próxima: ' + esc(prox) + '</span>' : '') +
+    (v.en_curso ? '<span class="chip warn">En curso</span>' : '') + (v.pendientes_vigentes ? '<span class="chip warn">' + v.pendientes_vigentes + ' pendiente' + (v.pendientes_vigentes > 1 ? 's' : '') + '</span>' : '') + '</div>';
+}
+/** Lo buscado: palabras sueltas y todo junto (patente con o sin guion). */
+function busca(q){ var s = sinTildes(q); return { ps: s.split(/\s+/).filter(Boolean), junto: s.replace(/[^a-z0-9]/g, '') }; }
+function patJunta(v){ return sinTildes(v.patente).replace(/[^a-z0-9]/g, ''); }
+/** Cada palabra debe estar en la patente (con o sin guion), nombre, marca, modelo, código o en lo que diga "mas" (su cliente). */
+function vehCalza(v, b, mas){
+  var pat = patJunta(v), txt = sinTildes([v.patente, pat, v.nombre_corto, v.marca, v.modelo, v.codigo, v.cliente, mas].join(' '));
+  return (!!b.junto && pat.indexOf(b.junto) >= 0) || b.ps.every(function(w){ return txt.indexOf(w) >= 0; });
+}
 function renderVehiculos(){
   var enfocado = document.activeElement && document.activeElement.id === 'vehBuscar';
   $('main').innerHTML = '<h2 class="section-title">Vehículos</h2><p style="margin:-6px 0 12px;color:var(--acero)">Primero el que tuvo el trabajo terminado más reciente.</p>' +
@@ -13174,70 +13225,120 @@ function renderVehiculos(){
 /* 1.46: cada palabra buscada debe estar en la patente (con o sin guion), nombre, marca, modelo, código o cliente. */
 function pintarVehiculos(){
   var cont = $('vehLista'); if (!cont) return;
-  var todos = S.inicio.resumen || [], ps = sinTildes(S.vehBuscar).split(/\s+/).filter(Boolean), junto = sinTildes(S.vehBuscar).replace(/[^a-z0-9]/g, '');
-  var rs = todos.filter(function(v){
-    if (!ps.length) return true;
-    var pat = sinTildes(v.patente).replace(/[^a-z0-9]/g, ''), txt = sinTildes([v.patente, pat, v.nombre_corto, v.marca, v.modelo, v.codigo, v.cliente].join(' '));
-    return (junto && pat.indexOf(junto) >= 0) || ps.every(function(w){ return txt.indexOf(w) >= 0; });
-  });
+  var todos = S.inicio.resumen || [], b = busca(S.vehBuscar), rs = todos.filter(function(v){ return !b.ps.length || vehCalza(v, b); });
   if (!rs.length) { cont.innerHTML = '<div class="empty">' + (todos.length ? 'Ningún vehículo coincide.' : 'No hay vehículos para mostrar.') + '</div>'; return; }
   var h = '<div class="list">' + rs.map(function(v){
-    var prox = [fmtKm(v.proxima_km), v.proxima_horas ? v.proxima_horas + ' h' : '', fmtFecha(v.proxima_fecha)].filter(Boolean).join(' / ');
-    return '<button class="item" type="button" data-act="ficha" data-id="' + esc(v.equipo_id) + '">' + plate(v.patente) + '<div class="body"><div class="t">' + esc(v.nombre_corto) + (v.cliente ? ' <span style="font-weight:400;color:var(--acero)">· ' + esc(v.cliente) + '</span>' : '') + '</div>' +
-      '<div class="s">' + (v.ultima_fecha ? 'Último: ' + esc(fmtFecha(v.ultima_fecha)) + ' · ' + esc(v.ultima_descripcion.slice(0, 70)) : 'Sin trabajos terminados') + '</div>' +
-      '<div class="chips">' + (v.km !== '' && v.km != null ? '<span class="chip">' + fmtKm(v.km) + '</span>' : '') + (prox ? '<span class="chip">Próxima: ' + esc(prox) + '</span>' : '') +
-      (v.en_curso ? '<span class="chip warn">En curso</span>' : '') + (v.pendientes_vigentes ? '<span class="chip warn">' + v.pendientes_vigentes + ' pendiente' + (v.pendientes_vigentes > 1 ? 's' : '') + '</span>' : '') + '</div></div></button>';
+    return '<button class="item" type="button" data-act="ficha" data-id="' + esc(v.equipo_id) + '">' + plate(v.patente) + '<div class="body"><div class="t">' + esc(v.nombre_corto) + '</div>' + vehInfo(v) + '</div></button>';
   }).join('') + '</div>';
   cont.innerHTML = h;
 }
 
-/* ───── pestaña Clientes (administración) ───── */
+/* ───── pestaña Clientes (administración) ─────
+ * 1.59: cada cliente con sus vehículos debajo. Los vehículos ya vienen en "inicio", así que se dibujan al tiro; "clientes" agrega contactos, estado y los
+ * clientes sin vehículos. Cada vehículo sale una sola vez y ninguno se queda afuera: sin un cliente activo, va al final en su propio grupo.
+ * Ronda 2: al entrar se piden también los vehículos ("resumen"): lo que cambió otra persona se ve sin recargar la app. Mandan los vehículos pedidos más tarde,
+ * vengan de "inicio" o de "resumen". Si las dos listas no cuadran (alguien guardó entremedio), se piden una vez más. */
+/** cli y veh: '' = sin pedir, 'va' = en camino, 'ok', 'mal' · rev = ya se volvió a pedir porque no cuadraban · n = cuándo se pidió S.clientes · sin = clientes que se confirmó que no están activos */
+var CLV = { cli: '', veh: '', rev: false, n: 0, sin: {} }, VEHS = { l: null, n: 0 };
+/** Deja a la vista los vehículos más nuevos. Una copia guardada no reemplaza a lo que ya llegó del servidor. */
+function vehPone(r, copia){
+  var l = r.data.resumen || r.data, n = copia ? 0 : r.n;
+  if (!VEHS.l || n >= VEHS.n) VEHS = { l: l, n: n };
+  S.inicio.resumen = VEHS.l; if (!copia) CLV.veh = 'ok';
+}
+var CLI_VISTOS = 3; // hasta cuántos vehículos se ven sin tocar nada
 function ultimaTxt(x){
   if (x.en_curso) return 'En curso ahora';
   return x.ultima_fecha ? 'Última intervención: ' + fmtFecha(x.ultima_fecha) : 'Sin intervenciones';
 }
-function renderClientes(){
-  $('main').innerHTML = '<h2 class="section-title">Clientes</h2><p style="margin:-6px 0 12px;color:var(--acero)">Primero el cliente con la intervención más reciente. Toca «▸ vehículos» para ver los de cada cliente.</p>' +
-    '<input id="cliBuscar" type="search" placeholder="Buscar cliente o patente" autocomplete="off" style="width:100%;margin-bottom:12px;padding:10px 12px;border:1px solid var(--linea);border-radius:var(--radio);background:var(--chapa);font-size:16px" value="' + esc(S.cliBuscar || '') + '">' +
-    '<div id="cliLista" class="empty">Cargando…</div>';
-  $('cliBuscar').addEventListener('input', function(){ S.cliBuscar = this.value; pintarClientes(); });
-  leer('clientes', {}, function(r){ S.clientes = r.data; if ($('cliLista')) pintarClientes(); }, function(){ if ($('cliLista')) $('cliLista').textContent = 'No se pudo cargar.'; });
+/** alDia = viene de una recarga de "inicio", que ya trae los vehículos: solo faltan los clientes. */
+function renderClientes(alDia){
+  if (!$('cliLista')) { // una recarga por detrás no redibuja el buscador: se puede estar escribiendo
+    $('main').innerHTML = '<h2 class="section-title">Clientes y vehículos</h2><p style="margin:-6px 0 12px;color:var(--acero)">Primero lo que está en curso y después el trabajo terminado más reciente.</p>' +
+      '<input id="cliBuscar" type="search" data-sinorto placeholder="Buscar nombre, patente, marca o contacto" aria-label="Buscar cliente o vehículo" autocomplete="off" style="width:100%;margin-bottom:12px;padding:10px 12px;border:1px solid var(--linea);border-radius:var(--radio);background:var(--chapa);font-size:16px" value="' + esc(S.cliBuscar || '') + '">' +
+      '<div id="cliLista"></div>';
+    $('cliBuscar').addEventListener('input', function(){ S.cliBuscar = this.value; S.cliAbiertos = {}; pintarClientes(); });
+  }
+  CLV.rev = false; cliPide(!alDia); pintarClientes();
+}
+function cliPide(vehs){
+  if (vehs) {
+    CLV.veh = 'va';
+    leer('resumen', {}, function(r, copia){
+      if (copia || !S.inicio) return;
+      vehPone(r); var m = MEMO[memoClave('inicio')]; if (m) m.j = ''; // lo que se ve ya no es lo de esa copia: la próxima recarga se muestra aunque venga igual a ella
+      cliLlego();
+    }, function(){ if (CLV.veh === 'va') CLV.veh = 'mal'; cliLlego(); }, true);
+  }
+  CLV.cli = 'va';
+  leer('clientes', {}, function(r, copia){
+    if (copia) { if (!S.clientes) { S.clientes = r.data; CLV.n = 0; } } else { S.clientes = r.data; CLV.n = r.n; CLV.cli = 'ok'; }
+    cliLlego();
+  }, function(){ CLV.cli = 'mal'; cliLlego(); }, true);
+}
+/** ¿Las dos listas dicen lo mismo de cada vehículo? nuevos = además, si hay un cliente que recién aparece como no activo (puede ser uno recién creado). */
+function cliDifiere(nuevos){
+  var de = {}, hay = {}, mal = false, clave = function(cid, v){ return cid + ' ' + v.patente + ' ' + (Number(v.pendientes_vigentes) || 0); }; // "En curso" no: las dos consultas lo cuentan distinto
+  S.clientes.forEach(function(c){ hay[c.cliente_id] = true; c.equipos.forEach(function(v){ de[v.equipo_id] = clave(c.cliente_id, v); }); });
+  (S.inicio.resumen || []).forEach(function(v){
+    var d = de[v.equipo_id]; delete de[v.equipo_id];
+    if (hay[v.cliente_id] ? d !== clave(v.cliente_id, v) : d !== undefined || (nuevos && v.cliente_id && !CLV.sin[v.cliente_id])) mal = true;
+  });
+  return mal || Object.keys(de).length > 0;
+}
+function cliLlego(){
+  if (CLV.cli === 'ok' && CLV.veh === 'ok' && S.clientes && S.inicio && isAdmin()) {
+    if (!CLV.rev && $('cliLista') && cliDifiere(true)) { CLV.rev = true; cliPide(true); }
+    else if (cliDifiere()) CLV.veh = 'mal';
+    else { var hay = {}; S.clientes.forEach(function(c){ hay[c.cliente_id] = true; }); CLV.sin = {}; S.inicio.resumen.forEach(function(v){ if (v.cliente_id && !hay[v.cliente_id]) CLV.sin[v.cliente_id] = true; }); }
+  }
+  if ($('cliLista')) pintarClientes();
+}
+function cliGrupos(){
+  var l = [], por = {}, van = {}, cs = S.clientes, fichas = {}; (cs || []).forEach(function(c){ fichas[c.cliente_id] = c; });
+  var grupo = function(id, nombre){ if (!por[id]) l.push(por[id] = { id: id, nombre: nombre, c: fichas[id] || null, vs: [] }); return por[id]; };
+  var mete = function(g, v){ if (!van[v.equipo_id]) { van[v.equipo_id] = true; g.vs.push(v); } };
+  (S.inicio.resumen || []).forEach(function(v){ var solo = !v.cliente_id || (cs && !fichas[v.cliente_id] && CLV.sin[v.cliente_id]); mete(solo ? grupo('', 'Sin cliente activo') : grupo(v.cliente_id, (fichas[v.cliente_id] || {}).nombre || v.cliente || 'Cliente'), v); });
+  (cs || []).forEach(function(c){ var g = grupo(c.cliente_id, c.nombre); if (CLV.n > VEHS.n) c.equipos.forEach(function(v){ mete(g, v); }); }); // uno que solo está en la lista más antigua ya no existe
+  var curso = function(a, b){ return (b.en_curso ? 1 : 0) - (a.en_curso ? 1 : 0); }; // lo demás conserva el orden en que llegó
+  l.forEach(function(g){ g.vs.sort(curso); g.en_curso = g.vs.some(function(v){ return v.en_curso; }); g.pend = g.vs.reduce(function(s, v){ return s + (Number(v.pendientes_vigentes) || 0); }, 0); });
+  return l.sort(function(a, b){ return (a.id ? 0 : 1) - (b.id ? 0 : 1) || curso(a, b); });
+}
+/** Qué calza de un cliente: null = nada; todo = calzó el cliente (van todos sus vehículos); k = el contacto por el que se encontró. */
+function cliCalza(g, b){
+  var ks = (g.c && g.c.contactos) || [], cod = g.c ? g.c.codigo : '', dueno = g.id ? sinTildes(g.nombre + ' ' + cod) : '', esta = function(txt){ return b.ps.every(function(w){ return txt.indexOf(w) >= 0; }); };
+  if (g.id && esta(dueno)) return { todo: true, vs: g.vs };
+  var k = ks.filter(function(x){ return esta(dueno + ' ' + sinTildes(x.nombre)); })[0];
+  if (k) return { todo: true, vs: g.vs, k: k };
+  var vs = g.vs.filter(function(v){ return vehCalza(v, b, dueno); });
+  return vs.length ? { todo: vs.length === g.vs.length, vs: vs } : null;
 }
 function pintarClientes(){
-  var cont = $('cliLista'); if (!cont || !S.clientes) return;
-  var q = String(S.cliBuscar || '').trim().toLowerCase(), qp = q.replace(/[\s·.-]/g, '');
-  var cs = S.clientes.filter(function(c){
-    if (!q) return true;
-    return String(c.nombre).toLowerCase().indexOf(q) >= 0 || c.equipos.some(function(v){ return qp && String(v.patente || '').toLowerCase().replace(/[\s·.-]/g, '').indexOf(qp) >= 0; });
-  });
-  cont.className = cs.length ? 'list' : 'empty';
-  if (!cs.length) { cont.innerHTML = q ? 'Ningún cliente coincide.' : 'No hay clientes.'; return; }
-  cont.innerHTML = cs.map(function(c){
-    var h = '<div class="item" style="display:block;cursor:default">' +
-      '<button type="button" data-act="cliente" data-id="' + esc(c.cliente_id) + '" style="all:unset;cursor:pointer;display:block;width:100%">' +
-      '<div class="t">' + esc(c.nombre) + ' <span style="font-weight:400;color:var(--acero)">· ' + esc(c.codigo) + '</span></div>' +
-      '<div class="s">' + esc(ultimaTxt(c)) + '</div>' +
-      '<div class="chips">' +
-      (c.en_curso ? '<span class="chip live">En curso</span>' : '') +
-      (c.pendientes_vigentes ? '<span class="chip warn">' + c.pendientes_vigentes + ' pendiente' + (c.pendientes_vigentes > 1 ? 's' : '') + '</span>' : '') +
-      (c.estado && c.estado !== 'Activo' ? '<span class="chip">' + esc(c.estado) + '</span>' : '') + '</div></button>';
-    var nv = c.equipos.length + ' vehículo' + (c.equipos.length === 1 ? '' : 's');
-    if (!c.equipos.length) return h + '<div class="chips"><span class="chip">Sin vehículos</span></div></div>';
-    // 1.9.1: vehículos contraídos por defecto; se abren con el botón. Si la búsqueda calza por patente, se abre solo.
-    var porPatente = qp && c.equipos.some(function(v){ return String(v.patente || '').toLowerCase().replace(/[\s·.-]/g, '').indexOf(qp) >= 0; });
-    var abierto = porPatente || !!(S.cliAbiertos || {})[c.cliente_id];
-    h += '<button type="button" data-act="cli-toggle" data-id="' + esc(c.cliente_id) + '" aria-expanded="' + abierto + '" style="all:unset;cursor:pointer;display:inline-flex;align-items:center;gap:6px;margin-top:8px;min-height:32px;padding:2px 12px;border:1px solid var(--linea);border-radius:999px;background:var(--concreto);font-size:14px">' +
-      (abierto ? '▾ ' : '▸ ') + nv + '</button>';
-    if (abierto) h += '<div style="margin-top:10px;display:grid;gap:6px">' + c.equipos.map(function(v){
-      return '<button type="button" data-act="ficha" data-id="' + esc(v.equipo_id) + '" style="all:unset;cursor:pointer;display:flex;gap:10px;align-items:center;padding:6px 0;border-top:1px solid var(--linea)">' + plate(v.patente) +
-        '<span style="min-width:0"><span style="display:block;font-weight:600">' + esc(v.nombre_corto) + '</span>' +
-        '<span style="display:block;font-size:14px;color:var(--acero)">' + esc(ultimaTxt(v)) + (v.km ? ' · ' + fmtKm(v.km) : '') + (v.pendientes_vigentes ? ' · ' + v.pendientes_vigentes + ' pend.' : '') + '</span></span></button>';
-    }).join('') + '</div>';
-    return h + '</div>';
-  }).join('');
+  var cont = $('cliLista'); if (!cont || !S.inicio) return;
+  var b = busca(S.cliBuscar), hay = b.ps.length > 0, ab = S.cliAbiertos || {}, l = cliGrupos().map(function(g){ return { g: g, m: hay ? cliCalza(g, b) : { todo: true, vs: g.vs } }; }).filter(function(x){ return x.m; });
+  var mal = CLV.cli === 'mal' || CLV.veh === 'mal', h3 = ['', '', ''];
+  h3[0] = mal ? '<p style="margin:0 0 12px;color:var(--acero)">⚠ ' + (S.clientes ? 'No se pudo actualizar la lista: puede faltar lo más reciente.' : 'Faltan los contactos y los clientes sin vehículos: no se pudieron cargar.') + ' <button class="btn ghost" type="button" data-act="cli-cargar">Reintentar</button></p>' : '';
+  h3[2] = mal || (S.clientes && CLV.cli !== 'va' && CLV.veh !== 'va') ? '' : '<p style="margin:12px 0;color:var(--acero)">' + (S.clientes ? 'Actualizando…' : 'Completando los datos de los clientes…') + '</p>';
+  if (!l.length) h3[1] = '<div class="empty">' + (hay ? 'Ningún cliente ni vehículo coincide.' : S.clientes ? 'No hay clientes.' : mal ? 'No se pudo cargar.' : 'Cargando…') + '</div>';
+  else h3[1] = '<div class="list">' + l.map(function(x){
+    var g = x.g, m = x.m, n = g.vs.length, parte = !m.todo, mas = n > CLI_VISTOS || parte, abierto = !mas || (ab[g.id] !== undefined ? ab[g.id] : hay ? !parte : false), vs = abierto ? g.vs : parte ? m.vs : [];
+    var cab = '<div class="t">' + esc(g.nombre) + (g.c ? ' <span style="font-weight:400;color:var(--acero)">· ' + esc(g.c.codigo) + '</span>' + (g.c.estado && g.c.estado !== 'Activo' ? ' <span class="chip">' + esc(g.c.estado) + '</span>' : '') : '') + '</div>' +
+      (m.k ? '<div class="s">Contacto: ' + esc(m.k.nombre) + '</div>' : '') +
+      (!n ? '<div class="s">Sin vehículos</div>' : !vs.length && (g.en_curso || g.pend) ? '<div class="chips">' + (g.en_curso ? '<span class="chip warn">En curso</span>' : '') + (g.pend ? '<span class="chip warn">' + g.pend + ' pendiente' + (g.pend > 1 ? 's' : '') + '</span>' : '') + '</div>' : '');
+    return '<div class="item" style="display:block;cursor:default">' + (g.id ? '<button class="cliCab" type="button" data-act="cliente" data-id="' + esc(g.id) + '"><span style="flex:1;min-width:0">' + cab + '</span><span aria-hidden="true" style="color:var(--acero);font-size:22px;line-height:1">›</span></button>' : cab) +
+      (mas ? '<button class="cliMas" type="button" data-act="cli-toggle" data-id="' + esc(g.id) + '" aria-expanded="' + abierto + '">' + (abierto ? '▾ ' : '▸ ') + (parte && !abierto ? 'Ver sus ' : '') + n + ' vehículo' + (n === 1 ? '' : 's') + '</button>' : '') +
+      vs.map(function(v){ return '<button class="cliVeh" type="button" data-act="ficha" data-id="' + esc(v.equipo_id) + '">' + plate(v.patente) + '<div class="body"><div class="t">' + esc(v.nombre_corto) + (!g.id && v.cliente ? ' <span style="font-weight:400;color:var(--acero)">· ' + esc(v.cliente) + '</span>' : '') + '</div>' + vehInfo(v) + '</div></button>'; }).join('') + '</div>';
+  }).join('') + '</div>';
+  if (!cont.firstChild) cont.innerHTML = '<div></div><div></div><div></div>';
+  h3.forEach(function(h, i){ var e = cont.children[i]; if (e._h !== h) { e._h = h; e.innerHTML = h; } }); // lo que no cambió no se redibuja
 }
-function abrirCliente(id){
-  var c = (S.clientes || []).filter(function(x){ return x.cliente_id === id; })[0]; if (!c) return;
+function abrirCliente(id, pedido){
+  var c = (S.clientes || []).filter(function(x){ return x.cliente_id === id; })[0];
+  if (!c) { // 1.59: la lista se ve antes de que lleguen los datos del cliente
+    if (pedido || (S.clientes && CLV.cli === 'ok')) { toast('Ese cliente ya no está activo.', 'warn'); return; } // ronda 2: con una lista antigua puede ser uno nuevo: se pide
+    var sigue = ventanaPedida(); toast('Abriendo…');
+    return asegurarClientes(true).then(function(){ if (sigue()) abrirCliente(id, true); }, function(e){ if (sigue() && !esAccesoPerdido(e)) toast('No se pudo abrir el cliente: ' + (e.message || e), 'err'); });
+  }
   var h = '<div class="block"><dl class="kv"><dt>Código</dt><dd>' + esc(c.codigo) + '</dd><dt>Tipo</dt><dd>' + esc(c.tipo || '') + '</dd><dt>Estado</dt><dd>' + esc(c.estado || '') + '</dd><dt>Actividad</dt><dd>' + esc(ultimaTxt(c)) + '</dd>' +
     '<dt>Historial</dt><dd>' + (c.historial_autoriza ? 'Autorizado para todos sus vehículos · ' + esc(c.historial_autoriza) : 'Sin autorización general (el titular puede activarlo en su portal)') + '</dd></dl></div>';
   if (c.contactos.length) h += '<div class="block"><h3>Contactos</h3><ul style="margin:0;padding-left:18px">' + c.contactos.map(function(k){
@@ -13743,8 +13844,8 @@ function hojaEnlace(titulo, intro, texto, url, clienteId, pie){
 }
 /** 1.58: si ya se están pidiendo (y no se ha guardado nada entremedio), se espera esa misma respuesta en vez de pedirlos otra vez. */
 var CLI_P = null;
-function asegurarClientes(){
-  if (S.clientes) return Promise.resolve(S.clientes);
+function asegurarClientes(otra){
+  if (S.clientes && !otra) return Promise.resolve(S.clientes);
   if (CLI_P && CLI_P.d === GEN.d && CLI_P.s === GEN.s) return CLI_P.p;
   var yo = CLI_P = { d: GEN.d, s: GEN.s }, fin = function(){ if (CLI_P === yo) CLI_P = null; };
   yo.p = call('clientes', {}).then(function(r){ fin(); S.clientes = r.data; return r.data; }, function(e){ fin(); throw e; });
@@ -15566,6 +15667,7 @@ window.addEventListener('beforeunload', function(e){ if (FO.l.length) { e.preven
  * Pagos, cobros, cierres, presupuestos, tiempos y correcciones NO pasan por aquí.
  * 1.58.10: corregir algo rechazado no borra su copia: queda hasta que se guarda la corrección (de = a cuál reemplaza) o la persona lo quita.
  * bor = quedó a medio escribir al vencer la sesión: no se envía solo. Antes de ofrecer algo, corregir o cerrar, se mira qué hizo otra pestaña.
+ * quita = al confirmarse, bota también esa otra (1.59: descartar un recordatorio desde su corrección o su borrador).
  * l: { op, t (tipo), txt, a (acción), p (lo que se envía), tr, eq, id, cam (campos, para corregir), img, falla, duda, n (intentos), per (anotado en el equipo) } */
 var PD = { l: [], hechos: [], vistos: { k: 0, ids: {} }, corre: false, corte: '', u: null, gs: -1, k: 0, viejo: false, listo: 0, t: null, t2: null, va: null, prep: {}, otras: {} }; // otras = lo de otra persona que entró antes en esta misma página: no se muestra ni se envía, espera a que vuelva · va = lo que se está enviando · prep = esperan que se achique su foto
 var PD_KEY = 'eg_por_guardar:', PD_FONDO = -1, PD_CADA = 30000, PD_VE = 2500, PD_INTENTOS = 3, PD_AJENA = 6000;
@@ -15621,6 +15723,8 @@ function pdSincroniza(){
 window.addEventListener('storage', function(e){ if (!e.key || !PD.u || e.key.indexOf(PD_KEY + PD.u + ':') !== 0) return; pdSincroniza(); clearTimeout(PD.t2); PD.t2 = setTimeout(pdSeguir, PD_CADA); });
 /** Se está corrigiendo ahora, en la ventana que está a la vista. */
 function pdEdita(x){ return !!HE.corr && HE.corr[x.t] === x; }
+/** 1.59: se está descartando su recordatorio. Mientras, no se ofrece; si el descarte falla, vuelve a estar a la vista. */
+function pdSeVa(x){ return PD.l.some(function(y){ return y.quita === x.op && !y.falla; }); }
 function pdDe(t){ var x = HE.corr && HE.corr[t]; return x ? x.op : undefined; }
 function pdCorrTxt(){ return HE.corr && PD.l.some(pdEdita) ? ' Lo que no se pudo guardar antes sigue abajo a la izquierda, sin estos cambios.' : ''; }
 /** Al guardar una corrección: si otra pestaña ya resolvió lo mismo, pregunta antes. true = se detuvo. */
@@ -15667,14 +15771,14 @@ function pdSeguir(){
   if (PD.corre || PD.corte || !PD.u || PD.u !== pdUsuario()) return;
   var x = PD.l.filter(function(y){ return !y.falla; })[0]; if (!x) { pdAlDia(); return; }
   // Con la app abierta dos veces en el mismo navegador: la otra ya lo guardó o lo quitó.
-  try { if (!DEMO && x.per && localStorage.getItem(pdClave(x)) === null) { PD.l = PD.l.filter(function(y){ return y !== x; }); PD.viejo = true; pdPintar(); return pdSeguir(); } } catch (e) {}
+  try { if (!DEMO && x.per && localStorage.getItem(pdClave(x)) === null) { PD.l = PD.l.filter(function(y){ return y !== x; }); PD.viejo = true; pdSincroniza(); return pdSeguir(); } } catch (e) {}
   PD.corre = true; PD.va = x; clearTimeout(PD.t); pdPintar();
   var foto = pdFaltaFoto(x) ? call('subir_foto', { trabajo_id: x.tr, base64: x.img }, PD_FONDO).then(function(r){ x.p.datos.foto_url = r.data.url; pdAnota(x); }) : Promise.resolve();
   foto.then(function(){ return call(x.a, x.p, PD_FONDO); }).then(function(r){ pdListo(x, r); }, function(e){ pdFallo(x, e); }).then(function(){ PD.corre = false; PD.va = null; pdPintar(); pdSeguir(); });
 }
 function pdListo(x, r){
   if (PD.l.indexOf(x) < 0) return; // se cerró la sesión mientras venía
-  pdSacar(x); PD.viejo = true; PD.listo = Date.now(); setTimeout(pdPintar, PD_VE + 50);
+  pdSacar(x); if (x.quita) { PD.l.filter(function(y){ return y.op === x.quita; }).forEach(pdSacar); pdBorra(PD_KEY + PD.u + ':' + x.quita); } PD.viejo = true; PD.listo = Date.now(); setTimeout(pdPintar, PD_VE + 50);
   var avisos = (r.warnings || []).filter(function(w){ return w.code !== 'SIN_HORA'; }), sinHora = avisos.length < (r.warnings || []).length;
   if (x.t === 'recordatorio') pdRecordatorio(r.data);
   else if (x.t !== 'nota') { PD.hechos.push({ t: x.t, de: x.t === 'detalle' ? x.tr : x.eq, fila: r.data, k: ++PD.k }); PD.hechos = PD.hechos.slice(-40); }
@@ -15698,7 +15802,7 @@ function pdReintentar(){ clearTimeout(PD.t); if (!PD.corte) return; PD.corte = '
 /** Terminó la cola: la lista de atrás se pone al día cuando no hay otra cosa en camino. En otras pestañas se deja anotado, para no redibujar lo que estás mirando. */
 function pdAlDia(){
   PD.aviso = false; if (!PD.viejo) return;
-  enFondo('pd', function(){ if (PD.viejo && S.inicio && (S.tab === 'trabajos' || S.tab === 'vehiculos')) cargar().catch(function(){}); });
+  enFondo('pd', function(){ if (PD.viejo && S.inicio && ['trabajos', 'vehiculos', 'clientes'].indexOf(S.tab) >= 0) cargar().catch(function(){}); });
 }
 /** Al entrar: lo que quedó anotado de esta persona se envía. Lo de otra persona no se mira ni se toca. */
 function pdRestaurar(){
@@ -15708,8 +15812,8 @@ function pdRestaurar(){
   PD.u = u; PD.gs = GEN.s; PD.corte = '';
   if (otra) { pdSincroniza(); PD.l.forEach(function(x){ if (!x.per) pdAnota(x); }); m = PD.l.length; }
   var n = pdTraer() + m;
-  if (PD.l.some(function(x){ return x.bor; })) toast('Quedó algo a medio escribir de antes. Tócalo abajo a la izquierda para seguir.', 'warn'); // 1.58.10
-  else if (n) toast((n > 1 ? 'Había ' + n + ' cosas' : 'Había algo') + ' sin guardar en este equipo. ' + (PD.l.some(function(x){ return x.falla; }) ? 'Míralo abajo.' : 'Se guarda ahora.'), 'warn');
+  if (PD.l.some(function(x){ return x.bor && !pdSeVa(x); })) toast('Quedó algo a medio escribir de antes. Tócalo abajo a la izquierda para seguir.', 'warn'); // 1.58.10
+  else if (n) toast((n > 1 ? 'Había ' + n + ' cosas' : 'Había algo') + ' sin guardar en este equipo. ' + (PD.l.some(function(x){ return x.falla && !pdSeVa(x); }) ? 'Míralo abajo.' : 'Se guarda ahora.'), 'warn');
   pdPintar(); pdSeguir();
 }
 /** El recordatorio que devolvió el servidor reemplaza al de la lista, con su versión nueva. */
@@ -15731,7 +15835,7 @@ function pdLista(t, de){
     PD.l.filter(function(x){ return x.t === t && (t === 'detalle' ? x.tr : x.eq) === de; }).map(function(x){ return '<li>' + li(x.p.datos) + pdChip(x) + '</li>'; }).join('');
 }
 function pdPintar(){
-  var b = $('pdAviso'), mia = !!PD.u && PD.u === pdUsuario(), l = PD.l.filter(function(x){ return !pdEdita(x); }), mal = l.filter(function(x){ return x.falla; }).length, n = l.length - mal, bien = Date.now() - PD.listo < PD_VE;
+  var b = $('pdAviso'), mia = !!PD.u && PD.u === pdUsuario(), l = PD.l.filter(function(x){ return !pdEdita(x) && !pdSeVa(x); }), mal = l.filter(function(x){ return x.falla; }).length, n = l.length - mal, bien = Date.now() - PD.listo < PD_VE;
   b.hidden = !mia || !(mal || n || bien); b.className = 'btn' + (mal || (n && PD.corte) ? ' danger' : n ? '' : ' go');
   b.textContent = mal ? '⚠ ' + mal + ' sin guardar · Ver' : n && PD.corte ? '⚠ ' + (PD.corte === 'red' ? 'Sin señal' : 'Servidor ocupado') + ' · ' + n + ' por guardar' : n ? (n > 1 ? 'Guardando ' + n + '…' : 'Guardando…') : 'Guardado ✓';
   if (!mia) return;
@@ -15741,7 +15845,7 @@ function pdPintar(){
 /** Tocar el aviso: si hay algo rechazado, qué hacer con eso; si no, reintenta. Es una pregunta encima: no toca lo que esté escrito en la ventana. */
 function pdVer(op){
   pdSincroniza(); // 1.58.10: otra pestaña pudo resolverlo
-  var m = PD.l.filter(function(x){ return x.falla && !pdEdita(x); }), x = op ? m.filter(function(y){ return y.op === op; })[0] : m[0];
+  var m = PD.l.filter(function(x){ return x.falla && !pdEdita(x) && !pdSeVa(x); }), x = op ? m.filter(function(y){ return y.op === op; })[0] : m[0];
   if (op && !x) { toast('Eso ya se resolvió.'); pdSeguir(); return; }
   if (!x) { if (PD.corte) { toast('Reintentando…'); pdReintentar(); } else if (PD.l.length) { toast('Se está guardando. Puedes seguir.'); pdSeguir(); } return; }
   var sinFoto = !x.bor && pdFaltaFoto(x) && !x.img, ops = (x.bor ? ['Seguir escribiendo'] : [sinFoto ? 'Guardarlo sin la foto' : 'Reintentar'].concat(x.cam ? ['Corregir'] : [])).concat(['Copiar el texto', 'Quitar']);
@@ -16751,7 +16855,7 @@ document.addEventListener('click', function(ev){
   var el = ev.target.closest('[data-act]'); if (!el) return;
   var a = el.getAttribute('data-act'), id = el.getAttribute('data-id');
   if (copiaDetiene(el) || fichaOtra(el) || trabajoSale(el, a)) return; // 1.58 · ronda 5
-  if (a === 'tab'){ FORM_N++; S.volverEq = null; S.tab = el.getAttribute('data-tab'); vistaCerrar('clientes'); vistaCerrar('listar'); renderTabs(); render(); if (PD.viejo && (S.tab === 'trabajos' || S.tab === 'vehiculos')) cargar().catch(function(){}); /* 1.58.8 */ } // 1.17.1 (R3-2)
+  if (a === 'tab'){ if (!S.inicio) return; /* 1.59 ronda 3: se está comprobando el acceso */ FORM_N++; S.volverEq = null; S.tab = el.getAttribute('data-tab'); vistaCerrar('clientes'); vistaCerrar('resumen'); vistaCerrar('listar'); renderTabs(); render(); if (PD.viejo && ['trabajos', 'vehiculos', 'clientes'].indexOf(S.tab) >= 0) cargar().catch(function(){}); /* 1.58.8 */ } // 1.17.1 (R3-2)
   else if (a === 'trabajo') { S.volverEq = null; abrirTrabajo(id); }
   else if (a === 'trabajo-f') abrirTrabajo(id);
   else if (a === 'np-ficha') pedirPresupuestoFicha();
@@ -16865,7 +16969,8 @@ document.addEventListener('click', function(ev){
   else if (a === 'ps-copiar') { var pu = PSU.actual && PSU.actual.presupuesto; call('presupuestos', { presupuesto_id: pu.id }).then(function(r){ copiarTexto(r.data[0].url, 'Enlace copiado.'); }).catch(function(){}); }
   else if (a === 'ps-retirar') abrirRetirarPs();
   else if (a === 'ps-retirar-ok') { var rm = $('psrMotivo').value.trim(); if (!rm) { toast('Indica el motivo.', 'err'); return; } var gt = hojaGuarda(el), psId = PSU.actual.presupuesto.id; gt.fin(call('presupuesto_retirar', { presupuesto_id: psId, motivo: rm, op_id: opId() }).then(function(r){ toast('Presupuesto retirado.'); if (r.warnings && r.warnings.length) avisar('Presupuesto retirado', r.warnings.map(function(w){ return w.message; }).join('\n\n')); return gt.sigue() ? abrirPresupuesto(psId) : null; })); }
-  else if (a === 'cli-toggle'){ S.cliAbiertos = S.cliAbiertos || {}; if (S.cliAbiertos[id]) delete S.cliAbiertos[id]; else S.cliAbiertos[id] = true; pintarClientes(); }
+  else if (a === 'cli-toggle'){ S.cliAbiertos = S.cliAbiertos || {}; var ct = el.getAttribute('data-id'); S.cliAbiertos[ct] = el.getAttribute('aria-expanded') !== 'true'; pintarClientes(); document.querySelectorAll('#cliLista [data-act="cli-toggle"]').forEach(function(x){ if (x.getAttribute('data-id') === ct) x.focus(); }); }
+  else if (a === 'cli-cargar') renderClientes();
   else if (a === 'nt-elegir') elegirVehiculoNT();
   else if (a === 'rc-nuevo') abrirRecordatorio();
   else if (a === 'rc-editar') abrirRecordatorio(el.getAttribute('data-id'));
@@ -17040,6 +17145,7 @@ document.addEventListener('click', function(ev){
   else if (a === 'acceso-salir') salir(false, el);
   else if (a === 'acceso-salir-todo') salir(true, el);
   else if (a === 'reintentar') arrancar();
+  else if (a === 'rol-comprobar') rolComprobar();
   else if (a === 'demo-user'){ DemoApi.login(el.getAttribute('data-u')); S.tab = 'trabajos'; cargar(); }
 });
 $('sheetBack').addEventListener('click', tocarAfuera);
